@@ -119,14 +119,18 @@ internal object PlaybackDiagnostics {
     }
 
     private fun recordLocked(name: String, detail: String, fields: Map<String, Any?>) {
-        val file = sessionFile ?: return
-        val context = appContext
+        val context = appContext ?: return
+        // 详情打开阶段可能尚未建立播放会话；单独持久化应用诊断事件，设置页仍统一读取。
+        val file = sessionFile ?: File(context.filesDir, "playback-diagnostics/app-events.log")
         val enriched = LinkedHashMap<String, Any?>()
         enriched.putAll(fields)
         if (name in setOf("PLAYER_STATE", "PLAYER_ERROR", "EPISODE_TRANSITION", "QUEUE_START", "QUEUE_READY", "PLAYER_RELEASE", "PLAYBACK_HEARTBEAT")) {
-            if (context != null) enriched["memory"] = memorySnapshot(context)
+            enriched["memory"] = memorySnapshot(context)
         }
+        val previousSession = sessionId
+        if (sessionFile == null) sessionId = "app"
         appendTo(file, name, detail, enriched)
+        sessionId = previousSession
         if (file.length() > MAX_BYTES) {
             runCatching {
                 val tail = file.readText(Charsets.UTF_8).takeLast((MAX_BYTES * 3L / 4L).toInt())
