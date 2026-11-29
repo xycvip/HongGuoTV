@@ -244,13 +244,7 @@ class HongguoJsContent(
     }
 
     private fun runBlockingCall(function: String, vararg args: Any?): JsCallResult =
-        kotlinx.coroutines.runBlocking {
-            if (function == "detail") {
-                js.call(function, *args, timeoutMillis = DETAIL_TIMEOUT_MS)
-            } else {
-                js.call(function, *args)
-            }
-        }
+        kotlinx.coroutines.runBlocking { js.call(function, *args) }
 
     companion object {
         private const val WINDOW_MS = 30_000L
@@ -259,8 +253,6 @@ class HongguoJsContent(
         private const val SUGGEST_TTL_MS = 5 * 60 * 1000L
         /** 详情里的分集与剧集信息短时间稳定；2 分钟足够覆盖「详情 → 返回 → 再进」。 */
         private const val DETAIL_TTL_MS = 2 * 60 * 1000L
-        /** 详情首屏最多等待 10 秒；超时后由宿主取消网络请求并释放 QuickJS Runtime。 */
-        private const val DETAIL_TIMEOUT_MS = 10_000L
         private const val SEASONS_TTL_MS = 10 * 60 * 1000L
         private const val RELATED_TTL_MS = 10 * 60 * 1000L
         /** 演员作品列表变动很慢，翻回上一页时直接命中，不必重跑一次脚本运行时。 */
