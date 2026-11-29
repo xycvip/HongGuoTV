@@ -124,7 +124,7 @@ internal object PlaybackDiagnostics {
         val file = sessionFile ?: File(context.filesDir, "playback-diagnostics/app-events.log")
         val enriched = LinkedHashMap<String, Any?>()
         enriched.putAll(fields)
-        if (name in setOf("PLAYER_STATE", "PLAYER_ERROR", "EPISODE_TRANSITION", "QUEUE_START", "QUEUE_READY", "PLAYER_RELEASE", "PLAYBACK_HEARTBEAT")) {
+        if (name in setOf("PLAYER_STATE", "PLAYER_ERROR", "EPISODE_TRANSITION", "QUEUE_START", "QUEUE_READY", "PLAYER_RELEASE", "PLAYBACK_HEARTBEAT", "DETAIL_OPEN", "DETAIL_FAIL")) {
             enriched["memory"] = memorySnapshot(context)
         }
         val previousSession = sessionId
