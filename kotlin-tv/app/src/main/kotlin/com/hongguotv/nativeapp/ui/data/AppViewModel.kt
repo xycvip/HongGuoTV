@@ -29,6 +29,7 @@ import com.hongguotv.core.PlaybackQuality
 import com.hongguotv.core.PlaybackSpeed
 import com.hongguotv.core.RankBoard
 import com.hongguotv.core.RankKind
+import com.hongguotv.core.RequestScope
 import com.hongguotv.core.RecentSearch
 import com.hongguotv.core.Series
 import com.hongguotv.core.SyncEngine
@@ -1533,7 +1534,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val startedAt = SystemClock.elapsedRealtime()
             try {
                 PlaybackDiagnostics.event("DETAIL_REQUEST_START", "详情接口开始", mapOf("seriesId" to series.id))
-                val data = withContext(Dispatchers.IO) { repository.detail(series.id) }
+                val data = RequestScope().runSuspending {
+                    withContext(Dispatchers.IO) { repository.detail(series.id) }
+                }
                 if (generation != detailGeneration || _state.value.detail.series?.id != series.id) {
                     PlaybackDiagnostics.event("DETAIL_RESULT_STALE", "忽略过期详情结果", mapOf("seriesId" to series.id))
                     return@launch
@@ -1632,7 +1635,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         coroutineScope {
             if (detailSeasonsReadyId != seriesId) launch {
                 val seasons = try {
-                    withContext(Dispatchers.IO) { repository.seasons(seriesId) }
+                    RequestScope().runSuspending {
+                        withContext(Dispatchers.IO) { repository.seasons(seriesId) }
+                    }
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: Throwable) {
@@ -1658,7 +1663,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
             if (detailRelatedReadyId != seriesId) launch {
                 val related = try {
-                    withContext(Dispatchers.IO) { repository.related(seriesId, relatedGenre(data.series), 12) }
+                    RequestScope().runSuspending {
+                        withContext(Dispatchers.IO) { repository.related(seriesId, relatedGenre(data.series), 12) }
+                    }
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: Throwable) {
@@ -1681,8 +1688,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
 
             if (detailPrefetchAttemptedId != seriesId) launch {
-                withContext(Dispatchers.IO) {
-                    prefetchPlayback(seriesId, data.episodes.getOrNull(resumeIndex))
+                RequestScope().runSuspending {
+                    withContext(Dispatchers.IO) {
+                        prefetchPlayback(seriesId, data.episodes.getOrNull(resumeIndex))
+                    }
                 }
                 if (generation == detailGeneration && _state.value.detail.series?.id == seriesId) {
                     detailPrefetchAttemptedId = seriesId
