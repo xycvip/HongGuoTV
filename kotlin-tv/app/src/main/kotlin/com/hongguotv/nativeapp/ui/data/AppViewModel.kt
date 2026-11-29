@@ -1588,7 +1588,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 这样播放器返回详情不会取消正在补齐的详情数据，也不会清空已显示内容。
      */
     fun setDetailContext(seriesId: String?, fallbackSeries: Series? = null) {
-        if (seriesId != null && _state.value.detail.series?.id != seriesId && fallbackSeries != null) {
+        val detailSnapshot = _state.value.detail
+        val needsReload = detailSnapshot.series?.id != seriesId ||
+            (detailSnapshot.detail == null && detailJob?.isActive != true)
+        if (seriesId != null && needsReload && fallbackSeries != null) {
             if (activeDetailId != seriesId) {
                 val previous = activeDetailId
                 activeDetailId = seriesId
