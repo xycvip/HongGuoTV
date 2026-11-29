@@ -1595,6 +1595,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 detailGeneration++
                 detailJob?.cancel()
                 socialJob?.cancel()
+                socialGeneration++
                 if (previous != null) PlaybackDiagnostics.event("DETAIL_SCOPE_END", "切换详情生命周期", mapOf("seriesId" to previous))
             }
             openDetail(fallbackSeries)
@@ -1609,6 +1610,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             detailJob = null
             socialJob?.cancel()
             socialJob = null
+            socialGeneration++
             PlaybackDiagnostics.event("DETAIL_SCOPE_END", "离开当前详情生命周期", mapOf("seriesId" to (previous ?: "")))
         }
     }
