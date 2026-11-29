@@ -126,7 +126,12 @@ class JsEngineHost(
             ?.value?.toMediaType()
         val hasBody = body.isNotEmpty() || method == "POST" || method == "PUT" || method == "PATCH"
         builder.method(method, if (hasBody) body.toRequestBody(contentType) else null)
-        val result: Map<String, Any?> = RequestScope.execute(client.newCall(builder.build())) { response ->
+        val networkStarted = android.os.SystemClock.elapsedRealtime()
+        var responseCode = -1
+        JsRuntimeDiagnostics.event("JS_HTTP_START", mapOf("method" to method, "host" to (runCatching { java.net.URI(url).host }.getOrNull() ?: "unknown")))
+        val result: Map<String, Any?> = try {
+            RequestScope.execute(client.newCall(builder.build())) { response ->
+            responseCode = response.code
             val responseBody = response.body
             val contentLength = responseBody?.contentLength() ?: 0L
             if (contentLength > limit) throw IOException("响应体超过 limit（$limit 字节）")
@@ -165,6 +170,12 @@ class JsEngineHost(
                 "body" to bodyText,
                 "url" to response.request.url.toString(),
             ).toJsObject()
+            }
+        } finally {
+            JsRuntimeDiagnostics.event(
+                "JS_HTTP_END",
+                mapOf("method" to method, "status" to responseCode, "elapsedMs" to (android.os.SystemClock.elapsedRealtime() - networkStarted)),
+            )
         }
         return result
     }
