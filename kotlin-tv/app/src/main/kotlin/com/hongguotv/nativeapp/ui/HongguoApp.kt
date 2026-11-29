@@ -262,9 +262,15 @@ fun HongguoApp(vm: AppViewModel) {
         vm.setHomeVisible(state.booted && tab == Tab.HOME && route == Route.Main)
     }
 
-    // 脚本热更新：播放中不切换（换集会重新取流），退出播放页后立刻补上。
+    // 脚本热更新与详情任务生命周期由同一路由驱动。
+    // Route.Player 与 Route.Detail 的同剧 ID 保持同一详情上下文，确保播放返回时不丢详情。
     LaunchedEffect(route) {
         vm.setPlayerVisible(route is Route.Player)
+        when (val current = route) {
+            is Route.Detail -> vm.setDetailContext(current.id, current.series)
+            is Route.Player -> vm.setDetailContext(current.series.id)
+            else -> vm.setDetailContext(null)
+        }
     }
 
     // 从播放器退回详情时，把播放器刚写进本地库的进度同步到详情页。
