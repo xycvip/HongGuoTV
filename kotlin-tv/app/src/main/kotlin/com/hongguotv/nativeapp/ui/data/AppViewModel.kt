@@ -1831,18 +1831,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // -------------------------------------------------------- 详情页作者 / 剧评
 
-    /**
-     * 详情页就绪后并发拉「发布作者」与「剧评」。
-     *
-     * 两者都走匿名设备签名，未登录可读；失败只影响对应区块，不拖累详情首屏。
-     * 用 [socialGeneration] 防止切剧后旧结果覆盖新剧。
-     */
     /** 同步 JS 数据门面运行在 IO 线程；把导航任务的取消作用域传到底层 OkHttp。 */
     private suspend fun <T> detailIoRequest(block: () -> T): T =
         RequestScope().runSuspending {
             withContext(Dispatchers.IO) { block() }
         }
 
+    /**
+     * 详情页就绪后并发拉「发布作者」与「剧评」。
+     *
+     * 两者都走匿名设备签名，未登录可读；失败只影响对应区块，不拖累详情首屏。
+     * 用 [socialGeneration] 防止切剧后旧结果覆盖新剧。
+     */
     fun loadDetailSocial(seriesId: String) {
         socialJob?.cancel()
         val generation = ++socialGeneration
