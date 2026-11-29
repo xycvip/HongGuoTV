@@ -1831,6 +1831,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 两者都走匿名设备签名，未登录可读；失败只影响对应区块，不拖累详情首屏。
      * 用 [socialGeneration] 防止切剧后旧结果覆盖新剧。
      */
+    /** 同步 JS 数据门面运行在 IO 线程；把导航任务的取消作用域传到底层 OkHttp。 */
+    private suspend fun <T> detailIoRequest(block: () -> T): T =
+        RequestScope().runSuspending {
+            withContext(Dispatchers.IO) { block() }
+        }
+
     fun loadDetailSocial(seriesId: String) {
         socialJob?.cancel()
         val generation = ++socialGeneration
@@ -1841,12 +1847,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
         socialJob = viewModelScope.launch {
-            val creatorResult = async(Dispatchers.IO) {
-                runCatching { jsAccount.creatorList(seriesId) }.getOrDefault(emptyList())
+            val creatorResult = async {
+                try {
+                    detailIoRequest { jsAccount.creatorList(seriesId) }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Throwable) {
+                    emptyList()
+                }
             }
-            val reviewResult = async(Dispatchers.IO) {
-                runCatching { jsAccount.commentList(seriesId, "", SOCIAL_PAGE_SIZE) }
-                    .getOrDefault(com.hongguotv.core.ReviewPage(emptyList(), 0, false, ""))
+            val reviewResult = async {
+                try {
+                    detailIoRequest { jsAccount.commentList(seriesId, "", SOCIAL_PAGE_SIZE) }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Throwable) {
+                    com.hongguotv.core.ReviewPage(emptyList(), 0, false, "")
+                }
             }
             val creators = creatorResult.await()
             val reviews = reviewResult.await()
@@ -1873,8 +1890,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // 带登录态时再补一次档案，拿关注状态 / 作品数。
             // 名字与头像以 creatorList 的出品方为准（脚本已带 user_avatar），
             // profile 只补空字段，绝不覆盖——避免 profile 返回异常账号时把出品方换成别人。
-            val profile = withContext(Dispatchers.IO) {
-                runCatching { jsAccount.creatorProfile(author.id, credentialsIfSignedIn()) }.getOrNull()
+            val profile = try {
+                detailIoRequest { jsAccount.creatorProfile(author.id, credentialsIfSignedIn()) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Throwable) {
+                null
             }
             if (generation != socialGeneration) return@launch
             val p = profile?.creator
@@ -1894,8 +1915,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** 拉作者作品首屏。 */
     private suspend fun loadCreatorWorks(userId: String, generation: Int = socialGeneration) {
         _state.update { it.copy(creator = it.creator.copy(loadingWorks = true)) }
-        val result = withContext(Dispatchers.IO) {
-            runCatching { jsAccount.creatorWorks(userId, "", SOCIAL_PAGE_SIZE) }.getOrNull()
+        val result = try {
+            detailIoRequest { jsAccount.creatorWorks(userId, "", SOCIAL_PAGE_SIZE) }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Throwable) {
+            null
         }
         if (generation != socialGeneration) return
         if (result == null) {
@@ -1923,8 +1948,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val generation = socialGeneration
         _state.update { it.copy(creator = it.creator.copy(loadingMore = true)) }
         socialJob = viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching { jsAccount.creatorWorks(userId, current.nextCursor, SOCIAL_PAGE_SIZE) }.getOrNull()
+            val result = try {
+                detailIoRequest { jsAccount.creatorWorks(userId, current.nextCursor, SOCIAL_PAGE_SIZE) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Throwable) {
+                null
             }
             if (generation != socialGeneration) return@launch
             if (result == null) {
@@ -1954,8 +1983,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val generation = socialGeneration
         _state.update { it.copy(reviews = it.reviews.copy(loadingMore = true)) }
         socialJob = viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching { jsAccount.commentList(seriesId, current.cursor, SOCIAL_PAGE_SIZE) }.getOrNull()
+            val result = try {
+                detailIoRequest { jsAccount.commentList(seriesId, current.cursor, SOCIAL_PAGE_SIZE) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Throwable) {
+                null
             }
             if (generation != socialGeneration) return@launch
             if (result == null) {
