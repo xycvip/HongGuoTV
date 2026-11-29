@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.js
 
+import android.os.SystemClock
+
 import com.dokar.quickjs.QuickJs
 import com.hongguotv.core.RequestScope
 import kotlinx.coroutines.CancellationException
@@ -62,6 +64,8 @@ class JsScriptRunner(
         // TimeoutCancellationException cancels a child job, not the navigation parent Job.
         // Capture the propagated scope so timeout and caller cancellation both abort OkHttp.
         val requestScope = RequestScope.currentScope()
+        val callStarted = SystemClock.elapsedRealtime()
+        JsRuntimeDiagnostics.event("JS_CALL_START", mapOf("function" to function, "timeoutMs" to timeoutMillis))
         return try {
             withTimeout(timeoutMillis) {
                 val timeoutJob = currentCoroutineContext()[kotlinx.coroutines.Job]
@@ -69,8 +73,14 @@ class JsScriptRunner(
                     requestScope.cancelOnCancellation(timeoutJob)
                 } else null
                 try {
+                    val waitStarted = SystemClock.elapsedRealtime()
                     withContext(jobDispatcher) {
+                        JsRuntimeDiagnostics.event("JS_RUNTIME_WAIT", mapOf("function" to function))
                         runtimePermits.withPermit {
+                            JsRuntimeDiagnostics.event(
+                                "JS_RUNTIME_ACQUIRED",
+                                mapOf("function" to function, "waitMs" to (SystemClock.elapsedRealtime() - waitStarted)),
+                            )
                             invokeLocked(function, argsJson)
                         }
                     }
@@ -84,11 +94,18 @@ class JsScriptRunner(
         } catch (error: CancellationException) {
             requestScope?.cancel()
             throw error
+        } finally {
+            JsRuntimeDiagnostics.event(
+                "JS_CALL_END",
+                mapOf("function" to function, "elapsedMs" to (SystemClock.elapsedRealtime() - callStarted)),
+            )
         }
     }
 
     private suspend fun invokeLocked(function: String, argsJson: String): JsCallResult {
+        val runtimeStarted = SystemClock.elapsedRealtime()
         val quickJs = QuickJs.create(jobDispatcher)
+        JsRuntimeDiagnostics.event("JS_RUNTIME_CREATED", mapOf("function" to function))
         return try {
             quickJs.memoryLimit = MEMORY_LIMIT
             // 必须跑在 JsRuntimeThreads 的 8MB 栈线程上，否则这个 4MB 上限不生效（超限变成 SIGSEGV）。
@@ -107,6 +124,10 @@ class JsScriptRunner(
             JsCallResult(false, null, error.message ?: error.javaClass.simpleName, classify(error))
         } finally {
             runCatching { quickJs.close() }
+            JsRuntimeDiagnostics.event(
+                "JS_RUNTIME_RELEASED",
+                mapOf("function" to function, "lifetimeMs" to (SystemClock.elapsedRealtime() - runtimeStarted)),
+            )
         }
     }
 
@@ -195,5 +216,19 @@ class JsScriptRunner(
 
         /** 同时存活的 runtime 最多 2 个：冷启动时首页和接口探针会并发发起脚本调用。 */
         private val runtimePermits = Semaphore(JsRuntimeThreads.MAX_CONCURRENT_RUNTIMES)
+    }
+}
+
+
+/** App 层注入持久化接收器；JS 模块不反向依赖播放器或设置页面。 */
+object JsRuntimeDiagnostics {
+    @Volatile private var sink: ((String, Map<String, Any?>) -> Unit)? = null
+
+    fun install(receiver: ((String, Map<String, Any?>) -> Unit)?) {
+        sink = receiver
+    }
+
+    internal fun event(name: String, fields: Map<String, Any?> = emptyMap()) {
+        runCatching { sink?.invoke(name, fields) }
     }
 }
