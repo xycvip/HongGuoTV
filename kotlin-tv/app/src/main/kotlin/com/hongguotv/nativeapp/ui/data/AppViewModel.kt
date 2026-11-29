@@ -1574,8 +1574,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun setDetailContext(seriesId: String?, fallbackSeries: Series? = null) {
         val detailSnapshot = _state.value.detail
+        val stateSnapshot = _state.value
         val needsReload = detailSnapshot.series?.id != seriesId ||
-            (detailSnapshot.detail == null && detailJob?.isActive != true)
+            (detailSnapshot.detail == null && detailJob?.isActive != true) ||
+            (activeDetailId != seriesId && (
+                detailEnrichmentReadyId != seriesId ||
+                    (stateSnapshot.creator.loading || stateSnapshot.reviews.loading) && socialJob?.isActive != true
+                ))
         if (seriesId != null && needsReload && fallbackSeries != null) {
             if (activeDetailId != seriesId) {
                 val previous = activeDetailId
