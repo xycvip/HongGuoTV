@@ -3876,7 +3876,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
-        JsRuntimeDiagnostics.install(null)
         detailJob?.cancel()
         // ViewModel.onCleared() itself does not cancel viewModelScope; ViewModel.clear()
         // closes its registered scope after this callback returns. Cancel it here first so
