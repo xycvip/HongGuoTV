@@ -181,6 +181,27 @@ fun HomeScreen(
                               .fillMaxWidth()
                               // 高度写死：切换海报时容器尺寸不变，LazyColumn 不会重排，画面就不会上下跳。
                               .height(d(452))
+                              // Hero 到第一排片单跨越 LazyColumn/LazyRow 两层懒加载。
+                              // 不把尚未 attach 的首卡 FocusRequester 交给 focusProperties；
+                              // 先滚到首排，等卡片完成组合后再显式请求焦点。
+                              .onPreviewKeyEvent { event ->
+                                  if (event.type == KeyEventType.KeyDown &&
+                                      event.key == Key.DirectionDown &&
+                                      firstShelfFocus != null &&
+                                      state.visibleShelves.isNotEmpty()
+                                  ) {
+                                      scope.launch {
+                                          listState.animateScrollToItem(1)
+                                          repeat(12) {
+                                              if (firstShelfFocus.tryRequestFocus()) return@launch
+                                              withFrameNanos { }
+                                          }
+                                      }
+                                      true
+                                  } else {
+                                      false
+                                  }
+                              }
                               .onFocusChanged { focus ->
                                   heroFocused = focus.hasFocus
                                   // 焦点从「接着看」回到主视觉时，列表往往还停在 hero 被顶出屏幕的位置，
@@ -224,13 +245,6 @@ fun HomeScreen(
                                 .width(d(2))
                                 .height(d(2))
                                 .then(if (upFocus != null) Modifier.focusProperties { up = upFocus } else Modifier)
-                                .then(
-                                    if (firstShelfFocus != null) {
-                                        Modifier.focusProperties { down = firstShelfFocus }
-                                    } else {
-                                        Modifier
-                                    },
-                                )
                                 .focusRequester(heroBrowseFocus)
                                 .onFocusChanged { heroBrowseFocused = it.isFocused }
                                 .onPreviewKeyEvent { event ->
@@ -301,12 +315,10 @@ fun HomeScreen(
                                 // hero 自己有一次整幅淡入，图片再叠一层 260ms crossfade 会变成双重淡入，
                                 // 切换瞬间先暗一下再亮起来，看着像闪。这里交给 Crossfade 统一处理。
                                 imageCrossfadeMillis = 0,
-                                downFocus = firstShelfFocus,
                                 playFocus = playFocus,
                                 favoriteFocus = favoriteFocus,
                                 detailFocus = detailFocus,
-                                upFocus = upFocus,
-                            )
+                                    )
                             }
                         }
                         // 轮播指示条：当前项用一条会「走完」的细线。
@@ -361,7 +373,16 @@ fun HomeScreen(
                         onResume = onResume,
                         onCollection = onCollection,
                         firstFocus = if (index == 0) firstShelfFocus else null,
-                        upFocus = if (index == 0) heroBrowseFocus else null,
+                        onUpToHero = if (index == 0) ({
+                            scope.launch {
+                                // 先让 LazyColumn 重新组合 Hero，再请求其稳定浏览锚点。
+                                listState.scrollToItem(0)
+                                repeat(12) {
+                                    if (heroBrowseFocus.tryRequestFocus()) return@launch
+                                    withFrameNanos { }
+                                }
+                            }
+                        }) else null,
                     )
                 }
                 item(key = "footer") {
@@ -400,9 +421,22 @@ private fun ShelfBlock(
     onResume: (Series) -> Unit,
     onCollection: (CollectionKind) -> Unit,
     firstFocus: FocusRequester? = null,
-    upFocus: FocusRequester? = null,
+    onUpToHero: (() -> Unit)? = null,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(d(16))) {
+    Column(
+        modifier = Modifier.onPreviewKeyEvent { event ->
+            if (event.type == KeyEventType.KeyDown &&
+                event.key == Key.DirectionUp &&
+                onUpToHero != null
+            ) {
+                onUpToHero()
+                true
+            } else {
+                false
+            }
+        },
+        verticalArrangement = Arrangement.spacedBy(d(16)),
+    ) {
         Row(
             Modifier
                 .fillMaxWidth()
