@@ -31,13 +31,9 @@ class HongguoJs private constructor(
     /** 清单版本号（如 v1.0.0-20261128），从脚本同目录的 sidecar 读取，随字节一起回退。 */
     val version: String,
 ) {
-    suspend fun call(
-        function: String,
-        vararg args: Any?,
-        timeoutMillis: Long = JsScriptRunner.DEFAULT_TIMEOUT_MS,
-    ): JsCallResult {
+    suspend fun call(function: String, vararg args: Any?): JsCallResult {
         val argsJson = args.toJsonArray()
-        return RequestScope().runSuspending { runner.call(function, argsJson, timeoutMillis) }
+        return RequestScope().runSuspending { runner.call(function, argsJson) }
     }
 
     companion object {
