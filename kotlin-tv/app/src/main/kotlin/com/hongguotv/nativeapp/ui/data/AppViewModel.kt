@@ -1847,68 +1847,68 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
         socialJob = viewModelScope.launch {
-            val creatorResult = async {
-                try {
-                    detailIoRequest { jsAccount.creatorList(seriesId) }
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (_: Throwable) {
-                    emptyList()
+            coroutineScope {
+                // 作者和剧评分别提交；一边接口慢或失败，不压住另一边先显示。
+                launch {
+                    val creators = try {
+                        detailIoRequest { jsAccount.creatorList(seriesId) }
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (_: Throwable) {
+                        emptyList()
+                    }
+                    if (generation != socialGeneration) return@launch
+                    // 只认出品方（main_creator_user_list，group_type=出品方，relativeType=3）。
+                    // 绝不退回列表第一个——那可能是演职员，会把演员错当成「出品方」。
+                    val author = creators.firstOrNull { it.relativeType == 3 }
+                    if (author == null) {
+                        _state.update { it.copy(creator = CreatorState(loading = false)) }
+                        return@launch
+                    }
+                    // 带登录态时再补一次档案；名字和头像仍以出品方列表为准。
+                    val profile = try {
+                        detailIoRequest { jsAccount.creatorProfile(author.id, credentialsIfSignedIn()) }
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (generation != socialGeneration) return@launch
+                    val p = profile?.creator
+                    val full = if (p == null) author else author.copy(
+                        name = author.name.ifBlank { p.name },
+                        avatar = author.avatar.ifBlank { p.avatar },
+                        description = author.description.ifBlank { p.description },
+                        following = p.following ?: author.following,
+                        canFollow = author.canFollow || p.canFollow,
+                        worksCount = if (author.worksCount > 0) author.worksCount else p.worksCount,
+                    )
+                    _state.update { it.copy(creator = CreatorState(creator = full, loading = false)) }
+                    if (full.worksCapable) loadCreatorWorks(full.id, generation)
                 }
-            }
-            val reviewResult = async {
-                try {
-                    detailIoRequest { jsAccount.commentList(seriesId, "", SOCIAL_PAGE_SIZE) }
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (_: Throwable) {
-                    com.hongguotv.core.ReviewPage(emptyList(), 0, false, "")
-                }
-            }
-            val creators = creatorResult.await()
-            val reviews = reviewResult.await()
-            if (generation != socialGeneration) return@launch
 
-            _state.update {
-                it.copy(
-                    reviews = ReviewState(
-                        items = reviews.items,
-                        total = reviews.total,
-                        cursor = reviews.cursor,
-                        hasMore = reviews.hasMore,
-                        loading = false,
-                    ),
-                )
+                launch {
+                    val reviews = try {
+                        detailIoRequest { jsAccount.commentList(seriesId, "", SOCIAL_PAGE_SIZE) }
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (_: Throwable) {
+                        com.hongguotv.core.ReviewPage(emptyList(), 0, false, "")
+                    }
+                    if (generation != socialGeneration) return@launch
+                    _state.update {
+                        it.copy(
+                            reviews = ReviewState(
+                                items = reviews.items,
+                                total = reviews.total,
+                                cursor = reviews.cursor,
+                                hasMore = reviews.hasMore,
+                                loading = false,
+                            ),
+                        )
+                    }
+                }
             }
-            // 只认出品方（main_creator_user_list，group_type=出品方，relativeType=3）。
-            // 绝不退回列表第一个——那可能是演职员，会把演员错当成「出品方」。
-            val author = creators.firstOrNull { it.relativeType == 3 }
-            if (author == null) {
-                _state.update { it.copy(creator = CreatorState(loading = false)) }
-                return@launch
-            }
-            // 带登录态时再补一次档案，拿关注状态 / 作品数。
-            // 名字与头像以 creatorList 的出品方为准（脚本已带 user_avatar），
-            // profile 只补空字段，绝不覆盖——避免 profile 返回异常账号时把出品方换成别人。
-            val profile = try {
-                detailIoRequest { jsAccount.creatorProfile(author.id, credentialsIfSignedIn()) }
-            } catch (error: CancellationException) {
-                throw error
-            } catch (_: Throwable) {
-                null
-            }
-            if (generation != socialGeneration) return@launch
-            val p = profile?.creator
-            val full = if (p == null) author else author.copy(
-                name = author.name.ifBlank { p.name },
-                avatar = author.avatar.ifBlank { p.avatar },
-                description = author.description.ifBlank { p.description },
-                following = p.following ?: author.following,
-                canFollow = author.canFollow || p.canFollow,
-                worksCount = if (author.worksCount > 0) author.worksCount else p.worksCount,
-            )
-            _state.update { it.copy(creator = CreatorState(creator = full, loading = false)) }
-            if (full.worksCapable) loadCreatorWorks(full.id, generation)
         }
     }
 
