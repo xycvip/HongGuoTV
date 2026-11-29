@@ -1596,7 +1596,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 detailSeasonsReadyId != seriesId ||
                     detailRelatedReadyId != seriesId ||
                     detailPrefetchAttemptedId != seriesId ||
-                    (stateSnapshot.creator.loading || stateSnapshot.reviews.loading) && socialJob?.isActive != true
+                    (
+                        stateSnapshot.creator.loading ||
+                            stateSnapshot.creator.loadingWorks ||
+                            stateSnapshot.creator.loadingMore ||
+                            stateSnapshot.reviews.loading ||
+                            stateSnapshot.reviews.loadingMore
+                        ) && socialJob?.isActive != true
                 ))
         if (seriesId != null && needsReload && fallbackSeries != null) {
             if (activeDetailId != seriesId) {
@@ -1849,7 +1855,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         socialJob = viewModelScope.launch {
             coroutineScope {
                 // 作者和剧评分别提交；一边接口慢或失败，不压住另一边先显示。
-                launch {
+                launch creator@{
                     val creators = try {
                         detailIoRequest { jsAccount.creatorList(seriesId) }
                     } catch (error: CancellationException) {
@@ -1857,13 +1863,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     } catch (_: Throwable) {
                         emptyList()
                     }
-                    if (generation != socialGeneration) return@launch
+                    if (generation != socialGeneration) return@creator
                     // 只认出品方（main_creator_user_list，group_type=出品方，relativeType=3）。
                     // 绝不退回列表第一个——那可能是演职员，会把演员错当成「出品方」。
                     val author = creators.firstOrNull { it.relativeType == 3 }
                     if (author == null) {
                         _state.update { it.copy(creator = CreatorState(loading = false)) }
-                        return@launch
+                        return@creator
                     }
                     // 带登录态时再补一次档案；名字和头像仍以出品方列表为准。
                     val profile = try {
@@ -1873,7 +1879,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     } catch (_: Throwable) {
                         null
                     }
-                    if (generation != socialGeneration) return@launch
+                    if (generation != socialGeneration) return@creator
                     val p = profile?.creator
                     val full = if (p == null) author else author.copy(
                         name = author.name.ifBlank { p.name },
@@ -1887,7 +1893,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     if (full.worksCapable) loadCreatorWorks(full.id, generation)
                 }
 
-                launch {
+                launch reviews@{
                     val reviews = try {
                         detailIoRequest { jsAccount.commentList(seriesId, "", SOCIAL_PAGE_SIZE) }
                     } catch (error: CancellationException) {
@@ -1895,7 +1901,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     } catch (_: Throwable) {
                         com.hongguotv.core.ReviewPage(emptyList(), 0, false, "")
                     }
-                    if (generation != socialGeneration) return@launch
+                    if (generation != socialGeneration) return@reviews
                     _state.update {
                         it.copy(
                             reviews = ReviewState(
