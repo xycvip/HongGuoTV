@@ -209,7 +209,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var detailJob: Job? = null
     private var detailGeneration = 0L
     private var activeDetailId: String? = null
-    private var detailEnrichmentReadyId: String? = null
+    /** 分模块记录补充任务，某一模块失败不影响其他模块，也不会被误记为全部完成。 */
+    private var detailSeasonsReadyId: String? = null
+    private var detailRelatedReadyId: String? = null
+    private var detailPrefetchAttemptedId: String? = null
     /** 演员榜的请求；切榜或离开页面时取消，避免旧榜结果盖住新榜。 */
     private var actorRankJob: Job? = null
     private var actorRankGeneration = 0L
@@ -1493,7 +1496,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (current.series?.id == series.id && current.detail != null && !current.loading) {
             refreshDetailResume()
             if (socialJob?.isActive != true) loadDetailSocial(series.id)
-            if (detailEnrichmentReadyId != series.id && detailJob?.isActive != true) {
+            if ((detailSeasonsReadyId != series.id || detailRelatedReadyId != series.id || detailPrefetchAttemptedId != series.id) && detailJob?.isActive != true) {
                 val generation = ++detailGeneration
                 detailJob = viewModelScope.launch {
                     try {
@@ -1511,7 +1514,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         detailJob?.cancel()
         val generation = ++detailGeneration
         activeDetailId = series.id
-        detailEnrichmentReadyId = null
+        detailSeasonsReadyId = null
+        detailRelatedReadyId = null
+        detailPrefetchAttemptedId = null
         clearDetailSocial()
         _state.update {
             it.copy(detail = DetailState(loading = true, series = series, favorite = library.favorite(series.id)))
@@ -1578,7 +1583,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val needsReload = detailSnapshot.series?.id != seriesId ||
             (detailSnapshot.detail == null && detailJob?.isActive != true) ||
             (activeDetailId != seriesId && (
-                detailEnrichmentReadyId != seriesId ||
+                detailSeasonsReadyId != seriesId ||
+                    detailRelatedReadyId != seriesId ||
+                    detailPrefetchAttemptedId != seriesId ||
                     (stateSnapshot.creator.loading || stateSnapshot.reviews.loading) && socialJob?.isActive != true
                 ))
         if (seriesId != null && needsReload && fallbackSeries != null) {
@@ -1608,38 +1615,72 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 补充数据与预取属于详情上下文；取消后重返详情时可按需续跑。 */
+    /**
+     * 详情补充模块并行、独立提交：分季、相关推荐、播放预取各自完成各自落状态。
+     * 单个接口失败只记录自己的失败，不会被当成空数据成功，也不会阻止其他模块上屏。
+     * 取消整个详情上下文时，子任务随父协程一起取消；重返详情时只重试未成功模块。
+     */
     private suspend fun enrichDetail(data: Detail, resumeIndex: Int, generation: Long) {
+        val seriesId = data.series.id
         coroutineScope {
-            val prefetchJob = async(Dispatchers.IO) {
-                prefetchPlayback(data.series.id, data.episodes.getOrNull(resumeIndex))
-            }
-            val seasonsJob = async(Dispatchers.IO) {
-                try { repository.seasons(data.series.id) }
-                catch (error: CancellationException) { throw error }
-                catch (_: Throwable) { emptyList() }
-            }
-            val relatedJob = async(Dispatchers.IO) {
-                try { repository.related(data.series.id, relatedGenre(data.series), 12) }
-                catch (error: CancellationException) { throw error }
-                catch (_: Throwable) { emptyList() }
-            }
-            val seasons = seasonsJob.await()
-            val related = relatedJob.await()
-            prefetchJob.await()
-            if (generation == detailGeneration && _state.value.detail.series?.id == data.series.id) {
-                val sameName = seasons.map { it.series }.filter { it.id != data.series.id }
-                _state.update { currentState ->
-                    if (currentState.detail.series?.id != data.series.id) currentState
-                    else currentState.copy(
-                        detail = currentState.detail.copy(
-                            detail = data.copy(related = related, sameName = sameName),
-                            seasons = seasons,
-                        ),
+            if (detailSeasonsReadyId != seriesId) launch {
+                val seasons = try {
+                    withContext(Dispatchers.IO) { repository.seasons(seriesId) }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Throwable) {
+                    PlaybackDiagnostics.event(
+                        "DETAIL_SEASONS_FAIL", "系列剧数据加载失败",
+                        mapOf("seriesId" to seriesId, "error" to (error.message ?: error.javaClass.simpleName)),
                     )
+                    null
                 }
-                detailEnrichmentReadyId = data.series.id
-                PlaybackDiagnostics.event("DETAIL_ENRICH_READY", "详情补充数据完成", mapOf("seriesId" to data.series.id))
+                if (seasons != null && generation == detailGeneration && _state.value.detail.series?.id == seriesId) {
+                    val sameName = seasons.map { it.series }.filter { it.id != seriesId }
+                    _state.update { currentState ->
+                        if (currentState.detail.series?.id != seriesId) currentState
+                        else currentState.copy(
+                            detail = currentState.detail.copy(detail = currentState.detail.detail?.copy(sameName = sameName)),
+                            seasons = seasons,
+                        )
+                    }
+                    detailSeasonsReadyId = seriesId
+                    PlaybackDiagnostics.event("DETAIL_SEASONS_READY", "系列剧数据就绪", mapOf("seriesId" to seriesId, "count" to seasons.size))
+                }
+            }
+
+            if (detailRelatedReadyId != seriesId) launch {
+                val related = try {
+                    withContext(Dispatchers.IO) { repository.related(seriesId, relatedGenre(data.series), 12) }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Throwable) {
+                    PlaybackDiagnostics.event(
+                        "DETAIL_RELATED_FAIL", "相关推荐加载失败",
+                        mapOf("seriesId" to seriesId, "error" to (error.message ?: error.javaClass.simpleName)),
+                    )
+                    null
+                }
+                if (related != null && generation == detailGeneration && _state.value.detail.series?.id == seriesId) {
+                    _state.update { currentState ->
+                        if (currentState.detail.series?.id != seriesId) currentState
+                        else currentState.copy(
+                            detail = currentState.detail.copy(detail = currentState.detail.detail?.copy(related = related)),
+                        )
+                    }
+                    detailRelatedReadyId = seriesId
+                    PlaybackDiagnostics.event("DETAIL_RELATED_READY", "相关推荐数据就绪", mapOf("seriesId" to seriesId, "count" to related.size))
+                }
+            }
+
+            if (detailPrefetchAttemptedId != seriesId) launch {
+                withContext(Dispatchers.IO) {
+                    prefetchPlayback(seriesId, data.episodes.getOrNull(resumeIndex))
+                }
+                if (generation == detailGeneration && _state.value.detail.series?.id == seriesId) {
+                    detailPrefetchAttemptedId = seriesId
+                    PlaybackDiagnostics.event("DETAIL_PREFETCH_DONE", "详情播放预取已执行", mapOf("seriesId" to seriesId))
+                }
             }
         }
     }
