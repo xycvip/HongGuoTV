@@ -1855,7 +1855,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         socialJob = viewModelScope.launch {
             coroutineScope {
                 // 作者和剧评分别提交；一边接口慢或失败，不压住另一边先显示。
-                launch creator@{
+                launch creator@ {
                     val creators = try {
                         detailIoRequest { jsAccount.creatorList(seriesId) }
                     } catch (error: CancellationException) {
@@ -1893,7 +1893,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     if (full.worksCapable) loadCreatorWorks(full.id, generation)
                 }
 
-                launch reviews@{
+                launch reviews@ {
                     val reviews = try {
                         detailIoRequest { jsAccount.commentList(seriesId, "", SOCIAL_PAGE_SIZE) }
                     } catch (error: CancellationException) {
