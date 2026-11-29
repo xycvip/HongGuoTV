@@ -1494,6 +1494,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun openDetail(series: Series) {
         val current = _state.value.detail
         if (current.series?.id == series.id && current.detail != null && !current.loading) {
+            // 从其他页面重新进入同一部剧时，先恢复当前详情上下文，避免路由 effect
+            // 把刚续跑的补充任务当成旧上下文再次取消。
+            if (activeDetailId != series.id) {
+                detailGeneration++
+                detailJob?.cancel()
+                activeDetailId = series.id
+            }
             refreshDetailResume()
             if (socialJob?.isActive != true) loadDetailSocial(series.id)
             if ((detailSeasonsReadyId != series.id || detailRelatedReadyId != series.id || detailPrefetchAttemptedId != series.id) && detailJob?.isActive != true) {
