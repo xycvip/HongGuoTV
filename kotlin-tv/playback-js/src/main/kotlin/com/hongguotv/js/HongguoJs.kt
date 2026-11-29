@@ -33,7 +33,9 @@ class HongguoJs private constructor(
 ) {
     suspend fun call(function: String, vararg args: Any?): JsCallResult {
         val argsJson = args.toJsonArray()
-        return RequestScope().runSuspending { runner.call(function, argsJson) }
+        // 复用调用方的导航/详情请求作用域；否则同步 JS 门面会把取消信号隔断。
+        val scope = RequestScope.currentScope() ?: RequestScope()
+        return scope.runSuspending { runner.call(function, argsJson) }
     }
 
     companion object {
