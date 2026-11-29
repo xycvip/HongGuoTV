@@ -89,6 +89,14 @@ class JsScriptRunner(
                 }
             }
         } catch (error: TimeoutCancellationException) {
+            JsRuntimeDiagnostics.event(
+                "JS_CALL_TIMEOUT",
+                mapOf(
+                    "function" to function,
+                    "timeoutMs" to timeoutMillis,
+                    "elapsedMs" to (SystemClock.elapsedRealtime() - callStarted),
+                ),
+            )
             requestScope?.cancel()
             JsCallResult(false, null, "脚本执行超时（${timeoutMillis}ms）", "SCRIPT_TIMEOUT")
         } catch (error: CancellationException) {
