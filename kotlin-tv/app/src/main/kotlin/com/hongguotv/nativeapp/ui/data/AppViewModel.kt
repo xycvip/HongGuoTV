@@ -225,6 +225,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         get() = getApplication<Application>().packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
 
     init {
+        JsRuntimeDiagnostics.install { name, fields ->
+            PlaybackDiagnostics.event(name, "QuickJS runtime", fields)
+        }
         applyDnsSettings()
         scriptUpdater.clearPending()
         // APK 不再内置 main.js：本地有脚本才装门面进主界面，否则先走引导下载。
@@ -3871,6 +3874,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        JsRuntimeDiagnostics.install(null)
+        detailJob?.cancel()
         // ViewModel.onCleared() itself does not cancel viewModelScope; ViewModel.clear()
         // closes its registered scope after this callback returns. Cancel it here first so
         // active JS/OkHttp requests receive cancellation before global gateways are detached.
