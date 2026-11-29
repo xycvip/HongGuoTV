@@ -209,6 +209,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var detailJob: Job? = null
     private var detailGeneration = 0L
     private var activeDetailId: String? = null
+    private var detailEnrichmentReadyId: String? = null
     /** 演员榜的请求；切榜或离开页面时取消，避免旧榜结果盖住新榜。 */
     private var actorRankJob: Job? = null
     private var actorRankGeneration = 0L
@@ -1491,11 +1492,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val current = _state.value.detail
         if (current.series?.id == series.id && current.detail != null && !current.loading) {
             refreshDetailResume()
+            if (socialJob?.isActive != true) loadDetailSocial(series.id)
+            if (detailEnrichmentReadyId != series.id && detailJob?.isActive != true) {
+                val generation = ++detailGeneration
+                detailJob = viewModelScope.launch {
+                    try {
+                        enrichDetail(current.detail, current.resumeIndex, generation)
+                    } catch (error: CancellationException) {
+                        PlaybackDiagnostics.event("DETAIL_ENRICH_CANCEL", "详情补充任务取消", mapOf("seriesId" to series.id))
+                        throw error
+                    } catch (error: Throwable) {
+                        PlaybackDiagnostics.event("DETAIL_ENRICH_FAIL", "详情补充任务失败", mapOf("seriesId" to series.id, "error" to (error.message ?: error.javaClass.simpleName)))
+                    }
+                }
+            }
             return
         }
         detailJob?.cancel()
         val generation = ++detailGeneration
         activeDetailId = series.id
+        detailEnrichmentReadyId = null
         clearDetailSocial()
         _state.update {
             it.copy(detail = DetailState(loading = true, series = series, favorite = library.favorite(series.id)))
@@ -1532,38 +1548,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 )
                 loadDetailSocial(data.series.id)
 
-                // 补充任务是 detailJob 的子任务：离开这部剧时统一取消，播放同剧时不取消。
-                coroutineScope {
-                    val prefetchJob = async(Dispatchers.IO) {
-                        prefetchPlayback(data.series.id, data.episodes.getOrNull(resumeIndex))
-                    }
-                    val seasonsJob = async(Dispatchers.IO) {
-                        try { repository.seasons(data.series.id) }
-                        catch (error: CancellationException) { throw error }
-                        catch (_: Throwable) { emptyList() }
-                    }
-                    val relatedJob = async(Dispatchers.IO) {
-                        try { repository.related(data.series.id, relatedGenre(data.series), 12) }
-                        catch (error: CancellationException) { throw error }
-                        catch (_: Throwable) { emptyList() }
-                    }
-                    val seasons = seasonsJob.await()
-                    val related = relatedJob.await()
-                    prefetchJob.await()
-                    if (generation == detailGeneration && _state.value.detail.series?.id == data.series.id) {
-                        val sameName = seasons.map { it.series }.filter { it.id != data.series.id }
-                        _state.update { currentState ->
-                            if (currentState.detail.series?.id != data.series.id) currentState
-                            else currentState.copy(
-                                detail = currentState.detail.copy(
-                                    detail = data.copy(related = related, sameName = sameName),
-                                    seasons = seasons,
-                                ),
-                            )
-                        }
-                        PlaybackDiagnostics.event("DETAIL_ENRICH_READY", "详情补充数据完成", mapOf("seriesId" to series.id))
-                    }
-                }
+                enrichDetail(data, resumeIndex, generation)
             } catch (error: CancellationException) {
                 PlaybackDiagnostics.event("DETAIL_CANCEL", "详情任务取消", mapOf("seriesId" to series.id, "generation" to generation))
                 throw error
@@ -1615,6 +1600,42 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             socialJob = null
             socialGeneration++
             PlaybackDiagnostics.event("DETAIL_SCOPE_END", "离开当前详情生命周期", mapOf("seriesId" to (previous ?: "")))
+        }
+    }
+
+    /** 补充数据与预取属于详情上下文；取消后重返详情时可按需续跑。 */
+    private suspend fun enrichDetail(data: Detail, resumeIndex: Int, generation: Long) {
+        coroutineScope {
+            val prefetchJob = async(Dispatchers.IO) {
+                prefetchPlayback(data.series.id, data.episodes.getOrNull(resumeIndex))
+            }
+            val seasonsJob = async(Dispatchers.IO) {
+                try { repository.seasons(data.series.id) }
+                catch (error: CancellationException) { throw error }
+                catch (_: Throwable) { emptyList() }
+            }
+            val relatedJob = async(Dispatchers.IO) {
+                try { repository.related(data.series.id, relatedGenre(data.series), 12) }
+                catch (error: CancellationException) { throw error }
+                catch (_: Throwable) { emptyList() }
+            }
+            val seasons = seasonsJob.await()
+            val related = relatedJob.await()
+            prefetchJob.await()
+            if (generation == detailGeneration && _state.value.detail.series?.id == data.series.id) {
+                val sameName = seasons.map { it.series }.filter { it.id != data.series.id }
+                _state.update { currentState ->
+                    if (currentState.detail.series?.id != data.series.id) currentState
+                    else currentState.copy(
+                        detail = currentState.detail.copy(
+                            detail = data.copy(related = related, sameName = sameName),
+                            seasons = seasons,
+                        ),
+                    )
+                }
+                detailEnrichmentReadyId = data.series.id
+                PlaybackDiagnostics.event("DETAIL_ENRICH_READY", "详情补充数据完成", mapOf("seriesId" to data.series.id))
+            }
         }
     }
 
