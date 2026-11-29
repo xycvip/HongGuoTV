@@ -267,7 +267,7 @@ fun HongguoApp(vm: AppViewModel) {
     LaunchedEffect(route) {
         vm.setPlayerVisible(route is Route.Player)
         when (val current = route) {
-            is Route.Detail -> vm.setDetailContext(current.id, current.series)
+            is Route.Detail -> vm.setDetailContext(current.seriesId, current.seed)
             is Route.Player -> vm.setDetailContext(current.series.id)
             else -> vm.setDetailContext(null)
         }
