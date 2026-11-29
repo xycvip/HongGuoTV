@@ -1584,7 +1584,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 由路由同步详情生命周期。Route.Player 与 Route.Detail 的同剧 ID 视为同一段生命周期，
      * 这样播放器返回详情不会取消正在补齐的详情数据，也不会清空已显示内容。
      */
-    fun setDetailContext(seriesId: String?) {
+    fun setDetailContext(seriesId: String?, fallbackSeries: Series? = null) {
+        if (seriesId != null && _state.value.detail.series?.id != seriesId && fallbackSeries != null) {
+            if (activeDetailId != seriesId) {
+                val previous = activeDetailId
+                activeDetailId = seriesId
+                detailGeneration++
+                detailJob?.cancel()
+                socialJob?.cancel()
+                if (previous != null) PlaybackDiagnostics.event("DETAIL_SCOPE_END", "切换详情生命周期", mapOf("seriesId" to previous))
+            }
+            openDetail(fallbackSeries)
+            return
+        }
         if (seriesId == activeDetailId) return
         val previous = activeDetailId
         activeDetailId = seriesId
