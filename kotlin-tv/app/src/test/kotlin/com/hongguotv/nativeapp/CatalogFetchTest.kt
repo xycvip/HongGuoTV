@@ -13,7 +13,7 @@ class CatalogFetchTest {
     @Test
     fun fetchPosters() {
         val repo = ContentRepository()
-        val out = File("/workspace/preview/posters").apply { mkdirs() }
+        val out = File("build/preview/posters").apply { mkdirs() }
         val rows = mutableListOf<String>()
         ContentType.entries.forEach { type ->
             // 三类内容统一走发现流（home），AI 不再借用榜单接口。
@@ -22,7 +22,7 @@ class CatalogFetchTest {
                 rows += "${item.id}\t${item.title}\t${item.cover}\t${item.badge}\t${item.tags}"
             }
         }
-        File("/workspace/preview/series.tsv").writeText(rows.joinToString("\n"))
+        File("build/preview/series.tsv").writeText(rows.joinToString("\n"))
         rows.take(30).forEachIndexed { index, row ->
             val cover = row.split("\t").getOrNull(2).orEmpty()
             if (!cover.startsWith("http")) return@forEachIndexed
