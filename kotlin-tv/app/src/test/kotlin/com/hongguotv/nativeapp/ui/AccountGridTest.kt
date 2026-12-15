@@ -30,7 +30,7 @@ import java.io.FileOutputStream
  * 账户页右栏改成三段网格后的视觉验证。
  *
  * 重点看三件事：分组标题是否占满一行、卡片是否按 3 列等分、空分组是否只剩一句提示。
- * 产出物 `/workspace/preview/shots/91-account-grid.png`。
+ * 产出物 `build/preview/shots/91-account-grid.png`。
  */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
