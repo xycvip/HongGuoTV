@@ -198,7 +198,7 @@ class SmartDns : Dns {
         if (flags and 0x8000 == 0) return emptyList() // not a response
         if (flags and 0x7800 != 0) return emptyList() // unexpected opcode
         if (flags and 0x0200 != 0) return emptyList() // truncated UDP response
-        if (flags and 0x0070 != 0) return emptyList() // reserved Z bits must be zero
+        if (flags and 0x0040 != 0) return emptyList() // reserved Z bits must be zero
         if (flags and 0x000F != 0) return emptyList() // NXDOMAIN / SERVFAIL
         val questions = input.readUnsignedShort()
         val answers = input.readUnsignedShort()
