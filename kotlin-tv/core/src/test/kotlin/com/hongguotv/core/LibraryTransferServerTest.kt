@@ -33,6 +33,8 @@ class LibraryTransferServerTest {
             assertTrue(page.startsWith("HTTP/1.1 200"))
             assertTrue(page.contains("电视公共文件夹"))
             assertTrue(page.contains("子目录"))
+            assertTrue(page.contains("var url='upload?path="))
+            assertTrue(page.contains("fetch('delete?path="))
             assertFalse(page.contains("textarea id=\"data\""))
             val uploadPath="/upload?path=${encoded("子目录")}&name=${encoded("来自手机.bin")}"
             val bytes=byteArrayOf(0,1,2,3,0xff.toByte())
