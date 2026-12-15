@@ -106,7 +106,7 @@ class AccountGridTest {
         decor.layout(0, 0, width, height)
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         decor.draw(Canvas(bitmap))
-        val file = File("/workspace/preview/shots/$name.png").apply { parentFile?.mkdirs() }
+        val file = File("build/preview/shots/$name.png").apply { parentFile?.mkdirs() }
         FileOutputStream(file).use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
         println("WROTE $file ${bitmap.width}x${bitmap.height}")
     }
