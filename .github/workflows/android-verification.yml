@@ -1,0 +1,46 @@
+name: Android verification
+
+on:
+  push:
+    branches:
+      - main
+      - "security/**"
+      - "optimize/**"
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-verification-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Unit tests and debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run unit tests
+        working-directory: kotlin-tv
+        run: |
+          chmod +x ./gradlew
+          ./gradlew --no-daemon --stacktrace test
+
+      - name: Assemble debug APK
+        working-directory: kotlin-tv
+        run: ./gradlew --no-daemon :app:assembleDebug
