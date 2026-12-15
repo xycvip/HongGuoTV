@@ -55,7 +55,7 @@ class LibraryTransferServerTest {
             val uri=URI(server.url)
             val denied=Socket("127.0.0.1",uri.port).use{socket->
                 socket.soTimeout=3000
-                socket.getOutputStream().write("GET / HTTP/1.1\\r\\nHost: ${uri.authority}\\r\\n\\r\\n".toByteArray())
+                socket.getOutputStream().write("GET / HTTP/1.1\r\nHost: ${uri.authority}\r\n\r\n".toByteArray())
                 socket.getInputStream().readBytes().toString(Charsets.UTF_8)
             }
             assertTrue(denied.startsWith("HTTP/1.1 404"))
