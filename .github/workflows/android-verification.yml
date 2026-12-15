@@ -39,7 +39,7 @@ jobs:
         working-directory: kotlin-tv
         run: |
           chmod +x ./gradlew
-          ./gradlew --no-daemon --stacktrace test
+          ./gradlew --no-daemon --stacktrace :playback-api:test :playback-media:test :core:test :playback-js:testDebugUnitTest :app:testDebugUnitTest
 
       - name: Assemble debug APK
         working-directory: kotlin-tv
