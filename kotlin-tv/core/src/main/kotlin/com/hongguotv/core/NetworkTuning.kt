@@ -272,6 +272,9 @@ object NetworkTuning {
     )
 
     private val dns = SmartDns()
+    // Keep one pool for the process. Creating a fresh ConnectionPool in client() silently
+    // defeats connection reuse when repositories/ViewModels ask for their own OkHttpClient.
+    private val sharedConnectionPool = ConnectionPool(12, 5, TimeUnit.MINUTES)
 
     fun client(): OkHttpClient = OkHttpClient.Builder()
         // 连接阶段超时压到 8 秒：坏线路尽快失败，交给上层换镜像/重试，而不是干等 15 秒。
@@ -279,7 +282,7 @@ object NetworkTuning {
         .readTimeout(20, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         .callTimeout(30, TimeUnit.SECONDS)
-        .connectionPool(ConnectionPool(12, 5, TimeUnit.MINUTES))
+        .connectionPool(sharedConnectionPool)
         .dns(dns)
         .retryOnConnectionFailure(true)
         .build()
