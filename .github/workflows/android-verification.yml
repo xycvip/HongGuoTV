@@ -4,8 +4,6 @@ on:
   push:
     branches:
       - main
-      - "security/**"
-      - "optimize/**"
   pull_request:
     branches:
       - main
@@ -13,8 +11,7 @@ on:
 permissions:
   contents: read
 
-# PR builds are triggered by pull_request; avoid running a duplicate push build
-# for the same feature branch. New commits supersede older runs for that PR.
+# Feature branches are verified through pull_request only; main retains its push check.
 concurrency:
   group: android-verification-${{ github.workflow }}-${{ github.event.pull_request.head.ref || github.ref_name }}
   cancel-in-progress: true
