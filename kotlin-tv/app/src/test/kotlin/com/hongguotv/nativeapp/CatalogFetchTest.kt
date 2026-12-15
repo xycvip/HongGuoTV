@@ -2,11 +2,13 @@ package com.hongguotv.nativeapp
 
 import com.hongguotv.core.ContentRepository
 import com.hongguotv.core.ContentType
+import org.junit.Ignore
 import org.junit.Test
 import java.io.File
 import java.io.FileOutputStream
 
-/** 仅用于本地预览素材抓取：从真实接口取一批海报并落到磁盘。 */
+/** 仅用于本地预览素材抓取：依赖外网与本地预览目录，不作为 CI 单元测试。 */
+@Ignore("本地预览素材抓取依赖外网，不属于自动化单元测试")
 class CatalogFetchTest {
     @Test
     fun fetchPosters() {
