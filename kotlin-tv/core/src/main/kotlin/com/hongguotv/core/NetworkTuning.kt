@@ -13,9 +13,9 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
-import kotlin.random.Random
 
 /**
  * DNS 服务商。国内三条线路都带两台服务器，前一台超时自动换下一台；
@@ -153,7 +153,7 @@ class SmartDns : Dns {
     }
 
     private fun queryA(host: String, server: String, timeoutMs: Int): List<InetAddress> {
-        val transactionId = Random.nextInt(1, 0xFFFF)
+        val transactionId = secureRandom.nextInt(0x10000)
         val query = buildQuery(host, transactionId)
         DatagramSocket().use { socket ->
             socket.soTimeout = timeoutMs
@@ -198,21 +198,22 @@ class SmartDns : Dns {
         if (flags and 0x8000 == 0) return emptyList() // not a response
         if (flags and 0x7800 != 0) return emptyList() // unexpected opcode
         if (flags and 0x0200 != 0) return emptyList() // truncated UDP response
+        if (flags and 0x0070 != 0) return emptyList() // reserved Z bits must be zero
         if (flags and 0x000F != 0) return emptyList() // NXDOMAIN / SERVFAIL
         val questions = input.readUnsignedShort()
         val answers = input.readUnsignedShort()
         if (questions != 1 || answers > 64) return emptyList()
-        skipName(input)
+        if (!readQuestionName(input).equals(host.trimEnd('.'), ignoreCase = true)) return emptyList()
         if (input.readUnsignedShort() != 1) return emptyList() // A
         if (input.readUnsignedShort() != 1) return emptyList() // IN
         val result = ArrayList<InetAddress>(answers.coerceAtMost(8))
         repeat(answers) {
             skipName(input)
             val type = input.readUnsignedShort()
-            input.readUnsignedShort() // class
+            val recordClass = input.readUnsignedShort()
             input.readInt()           // ttl
             val dataLength = input.readUnsignedShort()
-            if (type == 1 && dataLength == 4) {
+            if (type == 1 && recordClass == 1 && dataLength == 4) {
                 val ip = ByteArray(4)
                 input.readFully(ip)
                 result += InetAddress.getByAddress(host, ip)
@@ -221,6 +222,22 @@ class SmartDns : Dns {
             }
         }
         return result
+    }
+
+    private fun readQuestionName(input: DataInputStream): String {
+        val labels = ArrayList<String>()
+        var totalLength = 0
+        while (true) {
+            val length = input.readUnsignedByte()
+            if (length == 0) break
+            if (length and 0xC0 != 0 || length > 63) throw java.io.IOException("Invalid DNS question label")
+            totalLength += length + 1
+            if (totalLength > 255) throw java.io.IOException("DNS question name is too long")
+            val label = ByteArray(length)
+            input.readFully(label)
+            labels += label.toString(Charsets.US_ASCII)
+        }
+        return labels.joinToString(".")
     }
 
     private fun skipName(input: DataInputStream) {
@@ -240,6 +257,7 @@ class SmartDns : Dns {
     companion object {
         private const val QUERY_TIMEOUT_MS = 800
         private const val CACHE_TTL_MS = 5 * 60 * 1000L
+        private val secureRandom = SecureRandom()
 
         // Process-wide DNS workers are shared by every Activity/ViewModel. Let idle
         // workers time out instead of retaining four thread stacks for the whole process.
