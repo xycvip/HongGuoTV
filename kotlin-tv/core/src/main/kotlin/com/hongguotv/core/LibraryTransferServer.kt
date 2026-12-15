@@ -11,6 +11,7 @@ import java.net.SocketTimeoutException
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.Locale
+import java.security.SecureRandom
 import java.util.Timer
 import java.util.TimerTask
 import java.util.concurrent.ConcurrentHashMap
@@ -32,8 +33,13 @@ class LibraryTransferServer(
     private val activeSockets=ConcurrentHashMap.newKeySet<Socket>()
     private val lifetime=ttlMillis.coerceIn(1,300_000)
     private val deadline=System.nanoTime()+lifetime*1_000_000
+    // The QR URL is a short-lived bearer capability. Without this token, any device on the
+    // same Wi-Fi could enumerate, download, overwrite, or delete files during the session.
+    private val token=ByteArray(24).also { SecureRandom().nextBytes(it) }
+        .joinToString("") { "%02x".format(it.toInt() and 255) }
+    private val tokenPrefix="/$token"
     private val host="${local.hostAddress}:${listener.localPort}"
-    val url="http://$host/"
+    val url="http://$host$tokenPrefix/"
 
     init {
         if(!root.exists() && !root.mkdirs()) error("无法创建公共目录")
@@ -92,8 +98,12 @@ class LibraryTransferServer(
             if(headers.put(h.substring(0,at).lowercase(Locale.ROOT),h.substring(at+1).trim())!=null)return respond(socket,400,"重复请求头")
         }
         if(stopped.get()||System.nanoTime()>=deadline)return respond(socket,410,"文件管理会话已过期")
-        val (route,params)=query(request[1])
-        if(headers["host"]!=host||route !in listOf("/","/download","/upload","/delete"))return respond(socket,404,"页面不存在")
+        if(headers["host"]!=host)return respond(socket,404,"页面不存在")
+        val target=request[1]
+        if(target!=tokenPrefix && !target.startsWith("$tokenPrefix/"))return respond(socket,404,"页面不存在")
+        val scopedTarget=target.removePrefix(tokenPrefix).ifEmpty { "/" }
+        val (route,params)=query(scopedTarget)
+        if(route !in listOf("/","/download","/upload","/delete"))return respond(socket,404,"页面不存在")
         val origin=headers["origin"]
         if(origin!=null){
             val parsed=runCatching{java.net.URI(origin)}.getOrNull()
@@ -155,12 +165,12 @@ class LibraryTransferServer(
             entries.forEach{item->
                 val rel=if(relative.isBlank())item.name else "$relative/${item.name}"
                 if(item.isDirectory)append("<div class='entry'><a class='folder' href='?path=${enc(rel)}'>📁 ${html(item.name)}/</a><button class='delete' data-path='${html(rel)}' data-kind='文件夹'>删除</button></div>")
-                else append("<div class='entry'><span>📄 ${html(item.name)} <small>${size(item.length())}</small></span><span class='actions'><a class='download' href='/download?path=${enc(rel)}'>下载</a><button class='delete' data-path='${html(rel)}' data-kind='文件'>删除</button></span></div>")
+                else append("<div class='entry'><span>📄 ${html(item.name)} <small>${size(item.length())}</small></span><span class='actions'><a class='download' href='download?path=${enc(rel)}'>下载</a><button class='delete' data-path='${html(rel)}' data-kind='文件'>删除</button></span></div>")
             }
             if(entries.isEmpty())append("<p class='muted'>这个目录还是空的</p>")
         }
         val pathLabel=if(relative.isBlank())root.absolutePath else root.absolutePath+"/"+relative
-        return """<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>电视文件管理</title><style>body{font:16px sans-serif;background:#10131b;color:#f4f5f8;max-width:680px;margin:20px auto;padding:16px;line-height:1.5}h1{font-size:22px}.muted,small{color:#a8b0c0}.entry{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px;border-bottom:1px solid #303644;overflow-wrap:anywhere}.folder{display:block;color:#f4f5f8;text-decoration:none}.download,button{background:#ff634c;color:white;border:0;border-radius:7px;padding:9px 13px;text-decoration:none;white-space:nowrap}.delete{background:#a83232;font:inherit;cursor:pointer;width:auto;padding:9px 13px}.actions{display:flex;align-items:center;gap:8px}.folder{flex:1;min-width:0;color:#f4f5f8;text-decoration:none}section{background:#1a1e28;border-radius:10px;padding:14px;margin:14px 0}input{max-width:100%;margin:8px 0}button{font:inherit;width:100%;padding:12px}#status{font-size:13px;color:#a8b0c0}</style><body data-path="${html(relative)}"><h1>电视公共文件夹</h1><p class="muted">当前位置：${html(pathLabel)}</p><section><strong>红果TV备份与恢复</strong><p class="muted">目录：/storage/emulated/0/HongGuoTV/</p><p>备份文件：<code>hongguotv-backup-*.json</code></p><p class="muted">在电视端「备份与恢复」中导出的本机资料备份，可在此目录浏览、下载或上传替换。</p></section><section><strong>红果TV调试日志</strong><p class="muted">目录：/storage/emulated/0/HongGuoTV/</p><p>日志文件：<code>hongguotv-debug-*.log</code></p><p class="muted">调试模式开启后生成；可在此目录浏览、下载或上传日志文件。</p></section><section><strong>上传文件到当前目录</strong><input id="files" type="file" multiple><button id="upload">上传所选文件</button><p id="status">支持任意文件类型，文件大小不超过电视当前剩余存储空间。</p></section><section><strong>目录内容</strong>$rows</section><p class="muted">仅限本次文件管理会话；关闭电视端二维码页面即停止服务，最长有效 5 分钟。公网地址能否从外部访问取决于运营商网络和防火墙。</p><script >document.getElementById('upload').onclick=async function(){var files=document.getElementById('files').files,status=document.getElementById('status'),button=this;if(!files.length){status.textContent='请先选择文件';return}button.disabled=true;try{for(var i=0;i<files.length;i++){var f=files[i];status.textContent='正在上传 '+f.name+'（'+(i+1)+'/'+files.length+'）';var url='/upload?path='+encodeURIComponent(document.body.getAttribute('data-path'))+'&name='+encodeURIComponent(f.name);var response=await fetch(url,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:f});var message=await response.text();if(!response.ok)throw new Error(message)}status.textContent='上传完成，正在刷新目录…';location.reload()}catch(e){status.textContent=e.message||'上传失败';button.disabled=false}};document.querySelectorAll('.delete').forEach(function(button){button.onclick=async function(){var path=this.getAttribute('data-path'),kind=this.getAttribute('data-kind');if(!confirm('确定删除这个'+kind+'吗？'+(kind==='文件夹'?'\n仅空文件夹可以删除。':'\n删除后无法恢复。')))return;this.disabled=true;try{var response=await fetch('/delete?path='+encodeURIComponent(path),{method:'POST'}),message=await response.text();if(!response.ok)throw new Error(message);location.reload()}catch(e){alert(e.message||'删除失败');this.disabled=false}}});</script></html>"""
+        return """<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>电视文件管理</title><style>body{font:16px sans-serif;background:#10131b;color:#f4f5f8;max-width:680px;margin:20px auto;padding:16px;line-height:1.5}h1{font-size:22px}.muted,small{color:#a8b0c0}.entry{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px;border-bottom:1px solid #303644;overflow-wrap:anywhere}.folder{display:block;color:#f4f5f8;text-decoration:none}.download,button{background:#ff634c;color:white;border:0;border-radius:7px;padding:9px 13px;text-decoration:none;white-space:nowrap}.delete{background:#a83232;font:inherit;cursor:pointer;width:auto;padding:9px 13px}.actions{display:flex;align-items:center;gap:8px}.folder{flex:1;min-width:0;color:#f4f5f8;text-decoration:none}section{background:#1a1e28;border-radius:10px;padding:14px;margin:14px 0}input{max-width:100%;margin:8px 0}button{font:inherit;width:100%;padding:12px}#status{font-size:13px;color:#a8b0c0}</style><body data-path="${html(relative)}"><h1>电视公共文件夹</h1><p class="muted">当前位置：${html(pathLabel)}</p><section><strong>红果TV备份与恢复</strong><p class="muted">目录：/storage/emulated/0/HongGuoTV/</p><p>备份文件：<code>hongguotv-backup-*.json</code></p><p class="muted">在电视端「备份与恢复」中导出的本机资料备份，可在此目录浏览、下载或上传替换。</p></section><section><strong>红果TV调试日志</strong><p class="muted">目录：/storage/emulated/0/HongGuoTV/</p><p>日志文件：<code>hongguotv-debug-*.log</code></p><p class="muted">调试模式开启后生成；可在此目录浏览、下载或上传日志文件。</p></section><section><strong>上传文件到当前目录</strong><input id="files" type="file" multiple><button id="upload">上传所选文件</button><p id="status">支持任意文件类型，文件大小不超过电视当前剩余存储空间。</p></section><section><strong>目录内容</strong>$rows</section><p class="muted">仅限本次文件管理会话；关闭电视端二维码页面即停止服务，最长有效 5 分钟。公网地址能否从外部访问取决于运营商网络和防火墙。</p><script >document.getElementById('upload').onclick=async function(){var files=document.getElementById('files').files,status=document.getElementById('status'),button=this;if(!files.length){status.textContent='请先选择文件';return}button.disabled=true;try{for(var i=0;i<files.length;i++){var f=files[i];status.textContent='正在上传 '+f.name+'（'+(i+1)+'/'+files.length+'）';var url='/upload?path='+encodeURIComponent(document.body.getAttribute('data-path'))+'&name='+encodeURIComponent(f.name);var response=await fetch(url,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:f});var message=await response.text();if(!response.ok)throw new Error(message)}status.textContent='上传完成，正在刷新目录…';location.reload()}catch(e){status.textContent=e.message||'上传失败';button.disabled=false}};document.querySelectorAll('.delete').forEach(function(button){button.onclick=async function(){var path=this.getAttribute('data-path'),kind=this.getAttribute('data-kind');if(!confirm('确定删除这个'+kind+'吗？'+(kind==='文件夹'?'\n仅空文件夹可以删除。':'\n删除后无法恢复。')))return;this.disabled=true;try{var response=await fetch('delete?path='+encodeURIComponent(path),{method:'POST'}),message=await response.text();if(!response.ok)throw new Error(message);location.reload()}catch(e){alert(e.message||'删除失败');this.disabled=false}}});</script></html>"""
     }
     companion object { const val DEFAULT_PORT=9981 }
     private fun size(bytes:Long):String=when{bytes<1024->"$bytes B";bytes<1024*1024->"${bytes/1024} KB";bytes<1024L*1024*1024->"%.1f MB".format(Locale.ROOT,bytes/1048576.0);else->"%.2f GB".format(Locale.ROOT,bytes/1073741824.0)}
