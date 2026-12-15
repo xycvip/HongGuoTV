@@ -185,7 +185,7 @@ internal object JsRuntimeThreads {
                     false
                 }
             }
-            if (granted) cont.resume(Unit)
+            if (granted) cont.resume(Unit) { _, _, _ -> release() }
             cont.invokeOnCancellation {
                 // 取消可能发生在入队后：从两条队列里摘除自己；若已被 drain 授权(resume)
                 // 则不在队列中，这种情况下 release 责任在调用方的 finally，不能重复扣减。
@@ -243,7 +243,7 @@ internal object JsRuntimeThreads {
                 // pollFirst 是平台可空类型：队列非空时才取，取不到直接结束（不预扣 inUse）。
                 val waiter = interactiveWaiters.pollFirst() ?: break
                 inUse++
-                waiter.resume(Unit)
+                waiter.resume(Unit) { _, _, _ -> release() }
             }
             val bgLimit = backgroundLimitLocked()
             while (inUse < bgLimit) {
@@ -292,7 +292,14 @@ internal object JsRuntimeThreads {
         ensurePool()
         applyConcurrency()
         gate.acquire(interactive)
-        return pool.receive()
+        return try {
+            pool.receive()
+        } catch (error: Throwable) {
+            // If cancellation wins while the channel receive is being resumed, the permit
+            // was already acquired but no runtime reached the caller; return that permit.
+            gate.release()
+            throw error
+        }
     }
 
     /** 归还 runtime。超时/异常同样归还——官方支持中断后复用，下次借出会重建 globalThis。 */
