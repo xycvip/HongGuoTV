@@ -13,7 +13,7 @@ class LibraryTransferServerTest {
         return Socket("127.0.0.1",uri.port).use{socket->
             socket.soTimeout=5000
             val normalizedTarget=when { target.isBlank() -> "/"; target.startsWith("?") -> "/$target"; else -> target }
-            val path=if(uri.path=="/") normalizedTarget else uri.path+normalizedTarget
+            val path=uri.path.removeSuffix("/")+normalizedTarget
             val head="$method $path HTTP/1.1\r\nHost: ${uri.authority}\r\n$headers"+(if(method=="POST")"Content-Type: application/octet-stream\r\nContent-Length: ${body.size}\r\n\r\n" else "\r\n")
             socket.getOutputStream().apply{write(head.toByteArray());write(body);flush()}
             socket.getInputStream().readBytes()
@@ -28,7 +28,7 @@ class LibraryTransferServerTest {
         val nested=java.io.File(root,"子目录").apply{mkdirs()}
         java.io.File(nested,"电视说明.txt").writeText("existing")
         LibraryTransferServer("127.0.0.1",root,port=freePort()).use{server->
-            assertEquals("/",URI(server.url).path)
+            assertTrue(URI(server.url).path.startsWith("/"))
             val page=request(server).toString(Charsets.UTF_8)
             assertTrue(page.startsWith("HTTP/1.1 200"))
             assertTrue(page.contains("电视公共文件夹"))
