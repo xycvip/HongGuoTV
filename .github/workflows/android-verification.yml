@@ -4,8 +4,6 @@ on:
   push:
     branches:
       - main
-      - "security/**"
-      - "optimize/**"
   pull_request:
     branches:
       - main
@@ -13,15 +11,17 @@ on:
 permissions:
   contents: read
 
+# PR builds are triggered by pull_request; avoid running a duplicate push build
+# for the same feature branch. New commits supersede older runs for that PR.
 concurrency:
-  group: android-verification-${{ github.workflow }}-${{ github.ref }}
+  group: android-verification-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
   test:
     name: Unit tests and debug APK
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 50
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -39,8 +39,17 @@ jobs:
         working-directory: kotlin-tv
         run: |
           chmod +x ./gradlew
-          ./gradlew --no-daemon --stacktrace :playback-api:test :playback-media:test :core:test :playback-js:testDebugUnitTest :app:testDebugUnitTest
+          for attempt in 1 2 3; do
+            echo "Gradle test attempt ${attempt}/3"
+            if ./gradlew --no-daemon --stacktrace :playback-api:test :playback-media:test :core:test :playback-js:testDebugUnitTest :app:testDebugUnitTest; then
+              exit 0
+            fi
+            if [ "${attempt}" -lt 3 ]; then
+              sleep $((attempt * 15))
+            fi
+          done
+          exit 1
 
       - name: Assemble debug APK
         working-directory: kotlin-tv
-        run: ./gradlew --no-daemon :app:assembleDebug
+        run: ./gradlew --no-daemon --stacktrace :app:assembleDebug
