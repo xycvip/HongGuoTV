@@ -43,7 +43,7 @@ import java.io.FileOutputStream
  * 海报卡角标层级的视觉验证：把六种状态并排渲染成一张图，逐项核对
  * 「左上放标识、右上放状态、副标题一行说清进度」是否真的成立。
  *
- * 这是纯渲染测试，不校验像素，产出物是 `/workspace/preview/shots/90-poster-states.png`。
+ * 这是纯渲染测试，不校验像素，产出物是 `build/preview/shots/90-poster-states.png`。
  */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -306,7 +306,7 @@ class PosterSystemTest {
         decor.layout(0, 0, width, height)
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         decor.draw(Canvas(bitmap))
-        val file = File("/workspace/preview/shots/$name.png").apply { parentFile?.mkdirs() }
+        val file = File("build/preview/shots/$name.png").apply { parentFile?.mkdirs() }
         FileOutputStream(file).use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
         println("WROTE $file ${bitmap.width}x${bitmap.height}")
     }
