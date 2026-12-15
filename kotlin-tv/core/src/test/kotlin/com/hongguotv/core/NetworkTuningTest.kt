@@ -51,5 +51,6 @@ class NetworkTuningTest {
     fun `DNS parser rejects wrong question and truncated response`() {
         assertTrue(parse(response(0x1234, question = "attacker.example"), 0x1234).isEmpty())
         assertTrue(parse(response(0x1234, flags = 0x8380), 0x1234).isEmpty())
+        assertEquals(1, parse(response(0x1234, flags = 0x81B0), 0x1234).size)
     }
 }
