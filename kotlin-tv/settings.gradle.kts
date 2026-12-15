@@ -6,10 +6,13 @@ pluginManagement {
     // AGP 8.11 自带的 R8 较旧，因此显式替换。
     buildscript {
         repositories {
-            mavenCentral()
+            // Resolve the pinned R8 artifact from its upstream mirror first; Maven Central
+            // has been rate-limiting this POM with HTTP 429 in CI.
             maven {
                 url = uri("https://storage.googleapis.com/r8-releases/raw")
+                content { includeModule("com.android.tools", "r8") }
             }
+            mavenCentral()
         }
         dependencies {
             classpath("com.android.tools:r8:9.1.29")
