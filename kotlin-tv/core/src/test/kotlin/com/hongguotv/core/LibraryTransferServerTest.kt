@@ -48,6 +48,22 @@ class LibraryTransferServerTest {
         root.deleteRecursively()
     }
 
+    @Test fun `requires the QR bearer token before exposing files`() {
+        val root=Files.createTempDirectory("hongguotv-files").toFile()
+        java.io.File(root,"private-backup.json").writeText("{\"private\":true}")
+        LibraryTransferServer("127.0.0.1",root,port=freePort()).use{server->
+            val uri=URI(server.url)
+            val denied=Socket("127.0.0.1",uri.port).use{socket->
+                socket.soTimeout=3000
+                socket.getOutputStream().write("GET / HTTP/1.1\\r\\nHost: ${uri.authority}\\r\\n\\r\\n".toByteArray())
+                socket.getInputStream().readBytes().toString(Charsets.UTF_8)
+            }
+            assertTrue(denied.startsWith("HTTP/1.1 404"))
+            assertFalse(denied.contains("private-backup.json"))
+        }
+        root.deleteRecursively()
+    }
+
     @Test fun `rejects traversal and cross origin requests`() {
         val root=Files.createTempDirectory("hongguotv-files").toFile()
         val outside=Files.createTempFile("outside",".txt").toFile().apply{writeText("secret")}
