@@ -385,7 +385,7 @@ class RenderPreviewTest {
 
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         decor.draw(Canvas(bitmap))
-        val file = File("/workspace/preview/shots/$name.png").apply { parentFile?.mkdirs() }
+        val file = File("build/preview/shots/$name.png").apply { parentFile?.mkdirs() }
         FileOutputStream(file).use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
         println("WROTE $file ${bitmap.width}x${bitmap.height}")
     }
@@ -393,9 +393,9 @@ class RenderPreviewTest {
 
 object PreviewData {
     fun series(): List<Series> {
-        val file = File("/workspace/preview/series.tsv")
+        val file = File("build/preview/series.tsv")
         if (!file.exists()) return fallback()
-        val posters = File("/workspace/preview/posters").listFiles()?.sortedBy { it.name }.orEmpty()
+        val posters = File("build/preview/posters").listFiles()?.sortedBy { it.name }.orEmpty()
         return file.readLines().mapIndexedNotNull { index, line ->
             val parts = line.split("\t")
             if (parts.size < 5) return@mapIndexedNotNull null
