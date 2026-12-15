@@ -202,6 +202,8 @@ class SmartDns : Dns {
         if (flags and 0x000F != 0) return emptyList() // NXDOMAIN / SERVFAIL
         val questions = input.readUnsignedShort()
         val answers = input.readUnsignedShort()
+        input.readUnsignedShort() // NSCOUNT
+        input.readUnsignedShort() // ARCOUNT
         if (questions != 1 || answers > 64) return emptyList()
         if (!readQuestionName(input).equals(host.trimEnd('.'), ignoreCase = true)) return emptyList()
         if (input.readUnsignedShort() != 1) return emptyList() // A
