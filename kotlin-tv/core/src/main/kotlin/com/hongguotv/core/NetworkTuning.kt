@@ -153,7 +153,8 @@ class SmartDns : Dns {
     }
 
     private fun queryA(host: String, server: String, timeoutMs: Int): List<InetAddress> {
-        val query = buildQuery(host)
+        val transactionId = Random.nextInt(1, 0xFFFF)
+        val query = buildQuery(host, transactionId)
         DatagramSocket().use { socket ->
             socket.soTimeout = timeoutMs
             val target = InetAddress.getByName(server)
@@ -161,14 +162,17 @@ class SmartDns : Dns {
             val buffer = ByteArray(1_500)
             val packet = DatagramPacket(buffer, buffer.size)
             socket.receive(packet)
-            return parseAnswers(host, buffer, packet.length)
+            // A UDP answer is accepted only from the resolver we queried. The transaction
+            // ID check below also prevents unrelated/spoofed datagrams poisoning this cache.
+            if (packet.address != target || packet.port != 53) return emptyList()
+            return parseAnswers(host, buffer, packet.length, transactionId)
         }
     }
 
-    private fun buildQuery(host: String): ByteArray {
+    private fun buildQuery(host: String, transactionId: Int): ByteArray {
         val out = ByteArrayOutputStream()
         DataOutputStream(out).use { data ->
-            data.writeShort(Random.nextInt(1, 0xFFFF))
+            data.writeShort(transactionId)
             data.writeShort(0x0100) // RD：期望递归
             data.writeShort(1)      // QDCOUNT
             data.writeShort(0)      // ANCOUNT
@@ -186,20 +190,21 @@ class SmartDns : Dns {
         return out.toByteArray()
     }
 
-    private fun parseAnswers(host: String, buffer: ByteArray, length: Int): List<InetAddress> {
+    private fun parseAnswers(host: String, buffer: ByteArray, length: Int, expectedTransactionId: Int): List<InetAddress> {
         if (length < 12) return emptyList()
         val input = DataInputStream(ByteArrayInputStream(buffer, 0, length))
-        input.readUnsignedShort() // id
+        if (input.readUnsignedShort() != expectedTransactionId) return emptyList()
         val flags = input.readUnsignedShort()
-        if (flags and 0x8000 == 0) return emptyList() // 不是响应
-        if (flags and 0x000F != 0) return emptyList()  // NXDOMAIN / SERVFAIL
+        if (flags and 0x8000 == 0) return emptyList() // not a response
+        if (flags and 0x7800 != 0) return emptyList() // unexpected opcode
+        if (flags and 0x0200 != 0) return emptyList() // truncated UDP response
+        if (flags and 0x000F != 0) return emptyList() // NXDOMAIN / SERVFAIL
         val questions = input.readUnsignedShort()
         val answers = input.readUnsignedShort()
-        repeat(questions) {
-            skipName(input)
-            input.readUnsignedShort() // type
-            input.readUnsignedShort() // class
-        }
+        if (questions != 1 || answers > 64) return emptyList()
+        skipName(input)
+        if (input.readUnsignedShort() != 1) return emptyList() // A
+        if (input.readUnsignedShort() != 1) return emptyList() // IN
         val result = ArrayList<InetAddress>(answers.coerceAtMost(8))
         repeat(answers) {
             skipName(input)
