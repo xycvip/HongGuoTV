@@ -108,6 +108,8 @@ internal object JsRuntimeThreads {
     /** 进程内所有 QuickJs.create 只发生在 ensurePool 里、且在此锁与 runtimeGate 下串行。 */
     private val initGate = Mutex()
     @Volatile private var poolReady = false
+    // Count successful creates so a transient init failure can resume without overfilling the channel.
+    private var createdPoolSize = 0
 
     /** 当前生效的并发档位 key 与交互预留数，仅在变化时同步给闸门并打日志。 */
     @Volatile private var appliedConcurrencyKey: String? = null
@@ -267,11 +269,14 @@ internal object JsRuntimeThreads {
             if (poolReady) return
             withContext(dispatcher) {
                 runtimeGate.withLock {
-                    repeat(MAX_POOL_SIZE) {
+                    repeat(MAX_POOL_SIZE - createdPoolSize) {
                         val js = QuickJs.create(dispatcher)
                         js.memoryLimit = MEMORY_LIMIT
                         js.maxStackSize = 4L * 1024 * 1024
-                        pool.send(js)
+                        // All creates happen before poolReady; trySend cannot suspend and
+                        // createdPoolSize makes a later retry fill only the missing slots.
+                        pool.trySend(js).getOrThrow()
+                        createdPoolSize++
                     }
                 }
             }
