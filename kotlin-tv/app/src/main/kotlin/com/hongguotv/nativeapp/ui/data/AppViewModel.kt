@@ -289,7 +289,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     private var neighborWarmJob: Job? = null
     /**
-     * 信标「开启推荐放映」的单飞任务：连点多次复用同一结果。
+     * 信标「进入猜你喜欢」的单飞任务：连点多次复用同一结果。
      * 旧实现每次点击都新起一个协程各拉一遍 feed，慢的时候会依次提交 route，
      * 表现为「点了没反应、过一会儿连开好几个」。
      */
@@ -531,7 +531,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             onReady = {
                 _state.update { it.copy(booted = true, bootError = null, scriptSetup = ScriptSetupState()) }
                 refreshLibraryState()
-                // 启动页为「推荐放映」时 feed 绝对优先：门控阶段不预加载首页，
+                // 启动页为「猜你喜欢」时 feed 绝对优先：门控阶段不预加载首页，
                 // 让 feed 独占首屏的脚本运行时与网络。首页数据推迟到起播后/放行到首页时，
                 // 由 setHomeVisible 触发加载。其它启动页保持原行为（缓存顶首屏、网络后补）。
                 if (extras.startupTarget != com.hongguotv.nativeapp.PlaybackExtras.STARTUP_RECOMMEND) loadHome(deferNetwork = true)
@@ -639,14 +639,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * 推荐放映的闸门预留开关（由播放器进入/退出时上报）。
+     * 猜你喜欢播放的闸门预留开关（由播放器进入/退出时上报）。
      *
      * 置 1 后，后台任务（预热、翻页、补分集）最多用掉 `许可 − 1` 个，剩下一个位专门留给
      * 播放取流——弱网下起播后台一次推十二部预热时，按一下切剧不必排在它们后面。
      * 离开播放器立刻归零，首页/搜索不受影响。
      */
     /**
-     * 推荐放映期间的 VIP 闸门开关：只表达「请求预留」，是否真预留由档位裁决——
+     * 猜你喜欢播放期间的 VIP 闸门开关：只表达「请求预留」，是否真预留由档位裁决——
      * 保守档（2 路）不预留，均衡及以上留 1 个专属位给取流。
      */
     fun setStartupGateReserve(active: Boolean) {
@@ -5134,7 +5134,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * 首页信标「开启推荐放映」用：取当前猜你喜欢候选池，可反复调用，不受开机一次性消费约束。
+     * 首页信标「进入猜你喜欢」用：取当前猜你喜欢候选池，可反复调用，不受开机一次性消费约束。
      *
      * 两条硬约束（对应实测「点击后没反应/隔一会儿打开几个」）：
      *  1) **单飞**：连点多次只跑一个任务，其余调用 join 同一结果。否则每次点击一个协程，
@@ -5765,7 +5765,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * 完成一次推荐页消费后落盘游标：还有下一页就记页码，到底了就回 1（下次重开新会话）。
-     * 只对推荐（feed）有意义，分类页走的是固定排序的 home 接口，不需要跨进程续页。
+     * 只对猜你喜欢（main.js recommendations）有意义，分类页走的是固定排序的 home 接口，不需要跨进程续页。
      */
     private fun saveRecommendCursor(pager: FeedPager) {
         if (pager.hasMore) {
@@ -5796,9 +5796,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val page = pager.nextPage
         val job = viewModelScope.launch(Dispatchers.IO) {
             try {
-                // 翻页**不做去重过滤**：无限滑是「继续往下」的语义，把看过的页滤空会让
-                // hasMore 被误判到底（用户实测「一直等不到新的加载」）。
-                // 去重只在进入放映时统一做，会话内保持翻页顺畅。
+                // main.js recommendations 会按 seen 过滤跨页重复剧；这里仍只按当前池 ID
+                // 做二次去重，不按用户划走记录过滤。无限滑的语义是继续向后加载，
+                // 不能把已划过的剧整页滤空，否则会误判到底。
                 val (raw, hasMore) = if (category == StartupCategory.RECOMMEND) {
                     val pageData = runCatching { requestRecommendationPage() }.getOrNull()
                     (pageData?.items ?: emptyList()) to (pageData?.hasMore ?: false)
