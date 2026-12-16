@@ -66,7 +66,11 @@ class FeedCursorStore(context: Context) {
 
     private fun read(): Stored? {
         val raw = prefs.getString(KEY_STATE, null) ?: return null
-        val parsed = runCatching { JSONObject(raw) }.getOrNull() ?: return null.also { clear() }
+        val parsed = runCatching { JSONObject(raw) }.getOrNull()
+        if (parsed == null) {
+            clear()
+            return null
+        }
         val savedAt = parsed.optLong("savedAt")
         if (savedAt <= 0L || System.currentTimeMillis() - savedAt !in 0..TTL_MS) {
             clear()
