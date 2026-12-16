@@ -21,10 +21,15 @@ open class ContentRepository(
         return js.home(page, type)
     }
 
-    /** 首页信息流（无限刷 feed）：启动自动播放从中选取推荐内容。 */
-    open fun feed(page: Int = 1, scope: String = "all"): CatalogPage {
-        require(page in 1..100)
-        return js.feed(page, scope)
+    /** 个性化猜你喜欢信息流：首屏 cursor=null，后续必须原样续传脚本返回的官方游标。 */
+    open fun recommendations(
+        genre: String = "home_feed",
+        cursor: RecommendationCursor? = null,
+        seen: List<String> = emptyList(),
+    ): RecommendationPage {
+        require(genre in setOf("home_feed", "find_drama", "short_play", "comic_series", "ai_series"))
+        require(seen.size <= 540)
+        return js.recommendations(genre, cursor, seen)
     }
 
     fun comicRanking(page: Int = 1)=ranking(RankBoard.COMIC,page)
