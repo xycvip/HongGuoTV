@@ -85,7 +85,7 @@ fun HongguoApp(vm: AppViewModel) {
         navEntries.filterIsInstance<com.hongguotv.nativeapp.ui.nav.NavEntry.Shortcut>()
             .associate { it.id to FocusRequester() }
     }
-    // 冷启动落地目标：五个内置 tab（Tab.name）/ 推荐放映 / 搜索 / 投播 / 外部应用（shortcut:<id>）。
+    // 冷启动落地目标：五个内置 tab（Tab.name）/ 猜你喜欢 / 搜索 / 投播 / 外部应用（shortcut:<id>）。
     // 一次性读入并固定：旋转/重组不再重判，改设置在下次冷启动生效。
     val startupTarget = remember { vm.extras.startupTarget }
     val startupIsRecommend = startupTarget == PlaybackExtras.STARTUP_RECOMMEND
@@ -105,10 +105,10 @@ fun HongguoApp(vm: AppViewModel) {
             }
         )
     }
-    // 启动门控：仅「推荐放映」目标需要——feed 就绪前显示启动态而不是首页——满足「打开就播 feed、不闪首页」。
+    // 启动门控：仅「猜你喜欢」目标需要——feed 就绪前显示启动态而不是首页——满足「打开就播 feed、不闪首页」。
     // feed 拿到后直接进播放器；失败则放行到首页。一次开机只判定一次，返回首页不会重播。
     var startupGate by remember { mutableStateOf(startupIsRecommend) }
-    // 启动返回保护：推荐放映这次开机，第一次按返回只回首页、不退出 app。
+    // 启动返回保护：猜你喜欢这次开机，第一次按返回只回首页、不退出 app。
     // 覆盖三个阶段：门控期间（feed 加载中）、启动播放器、feed 为空已放行。
     // 用掉后置 false，之后在首页按返回才正常退出，符合标准返回栈。
     var startupBackGuard by remember { mutableStateOf(startupIsRecommend) }
@@ -143,8 +143,8 @@ fun HongguoApp(vm: AppViewModel) {
     // 切剧索引与换剧逻辑已下沉到 PlayerScreen / PlayerSession，顶层不再需要这份快照。
     val snapshot = remember(state.library.version, state.settingsRevision) { runCatching { vm.settingsSnapshot() }.getOrNull() }
 
-    // 首页信标点按：按用户配置分流——默认看链路状态，或即刻进入推荐放映。
-    // 推荐放映走 recommendForIndicator（复用候选池、池空才按需拉一页），可反复进入，不等开机门控。
+    // 首页信标点按：按用户配置分流——默认看链路状态，或即刻进入猜你喜欢。
+    // 猜你喜欢走 recommendForIndicator（复用候选池、池空才按需拉一页），可反复进入，不等开机门控。
     // 进入防重：连点多次只处理第一次（route 提交后其余点击自然失效），
     // 否则慢网络下会排队多次提交，看起来像「隔一会儿连开好几个」。
     var indicatorOpening by remember { mutableStateOf(false) }
@@ -161,14 +161,14 @@ fun HongguoApp(vm: AppViewModel) {
                     // 700ms 内打开完不成才提示，正常命中池时不打扰。
                     val slowHint = launch {
                         delay(700)
-                        vm.toast("正在获取推荐，请稍候…")
+                        vm.toast("正在加载猜你喜欢，请稍候…")
                     }
                     try {
                         val candidates = vm.recommendForIndicator()
                         slowHint.cancel()
                         if (candidates.isEmpty()) {
                             indicatorCooldownUntil = System.currentTimeMillis() + 1500L
-                            vm.toast("推荐暂未就绪，请稍后再试")
+                            vm.toast("猜你喜欢暂未就绪，请稍后再试")
                         } else if (routeNow == Route.Main) {
                             val first = candidates.first()
                             route = Route.Player(
@@ -332,8 +332,8 @@ fun HongguoApp(vm: AppViewModel) {
             return@LaunchedEffect
         }
 
-        // 门控超时：启动页改默认为推荐放映后，网络烂/断网时 feed 的最坏耗时是
-        // callTimeout 30s × 重试，用户会一直盯着「正在准备推荐…」。缓存命中是瞬时的，
+        // 门控超时：启动页改默认为猜你喜欢后，网络烂/断网时 feed 的最坏耗时是
+        // callTimeout 30s × 重试，用户会一直盯着「正在准备猜你喜欢…」。缓存命中是瞬时的，
         // 未命中正常 1~2 秒，所以 6 秒还没有结果就放行到首页，不让开机卡死。
         val candidates = withTimeoutOrNull(6_000) { vm.consumeStartupRecommendations() }
         if (candidates == null) {
@@ -562,7 +562,7 @@ fun HongguoApp(vm: AppViewModel) {
             when (target) {
                 Route.Main -> if (startupGate) {
                     // 启动播放门控：feed 就绪前显示启动态，不闪首页、不加载首页数据。
-                    LoadingState(label = "正在准备推荐…")
+                    LoadingState(label = "正在准备猜你喜欢…")
                 } else Box(Modifier.fillMaxSize()) {
                     MainTabContent(
                         tab = tab,
@@ -941,7 +941,7 @@ private fun PlayerRoute(
         onSleepAction = { action -> vm.setSleepAction(action) },
         onCancelSleep = { vm.cancelSleep() },
         onEpisodeAdvanced = { vm.onEpisodeEnded() },
-        // 进入推荐放映时开 VIP 预留位：取流优先于后台预热，切剧不再排在十几条预热后面。
+        // 进入猜你喜欢时开 VIP 预留位：取流优先于后台预热，切剧不再排在十几条预热后面。
         onStartupReserve = { active -> vm.setStartupGateReserve(active) },
         // 跨季连播到头、下一季待上线：按当前订阅态切换预约（与详情页/日历同一条链路）。
         onToggleNextSeasonReserve = { series, reservationId, season ->
