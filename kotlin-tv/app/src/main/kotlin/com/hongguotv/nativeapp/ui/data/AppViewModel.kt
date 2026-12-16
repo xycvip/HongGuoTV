@@ -189,10 +189,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     private val recommendationRequestLock = Any()
 
-    private fun requestRecommendationPage(persistCursor: Boolean = true): RecommendationPage =
-        synchronized(recommendationRequestLock) {
+    private suspend fun requestRecommendationPage(
+        persistCursor: Boolean = true,
+        detailLimit: Int = STARTUP_FIRST_PAGE_TAKE,
+    ): RecommendationPage {
+        // 先在短临界区内推进官方游标；详情补集不占这把锁，避免拖住其它推荐入口。
+        val page = synchronized(recommendationRequestLock) {
             val previous = feedCursor.loadState()
-            val page = repository.recommendations(
+            val result = repository.recommendations(
                 genre = STARTUP_RECOMMENDATION_FEED,
                 cursor = previous?.cursor,
                 seen = previous?.seen.orEmpty(),
@@ -200,12 +204,33 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             if (persistCursor) {
                 val seen = LinkedHashSet<String>().apply {
                     addAll(previous?.seen.orEmpty())
-                    page.items.forEach { if (it.id.isNotBlank()) add(it.id) }
+                    result.items.forEach { if (it.id.isNotBlank()) add(it.id) }
                 }.toList().takeLast(STARTUP_RECOMMENDATION_SEEN_LIMIT)
-                feedCursor.saveRecommendation(page.cursor, seen)
+                feedCursor.saveRecommendation(result.cursor, seen)
             }
-            page
+            result
         }
+
+        // 新版 main.js recommendations 负责个性化排序/去重，但推荐卡片只给剧集资料，
+        // 不包含可播放的章节 vid。播放放映池必须补 detail 才能起播；首屏默认只补 6 部，
+        // 无限滑则传 Int.MAX_VALUE 补齐整页。最多 4 路并发，避免抢正在播放的取流。
+        val targets = page.items.take(detailLimit.coerceAtLeast(0))
+        val filled = coroutineScope {
+            targets.chunked(DETAIL_FILL_CONCURRENCY).flatMap { chunk ->
+                chunk.map { series ->
+                    async(Dispatchers.IO) {
+                        val episodes = if (series.episodes.isNotEmpty()) {
+                            series.episodes
+                        } else {
+                            runCatching { repository.detail(series.id).episodes }.getOrDefault(emptyList())
+                        }
+                        if (episodes.isEmpty()) null else series.copy(episodes = episodes)
+                    }
+                }.awaitAll().filterNotNull()
+            }
+        }
+        return page.copy(items = filled + page.items.drop(targets.size))
+    }
     /**
      * 下一次冷启动的首屏预取：游标之后、尚未进池的一页。
      * 冷启动优先用它起播，保证「每次开机的第一屏是上次没看过的那一页」。
@@ -5031,15 +5056,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var startupBackfillSeed: List<Series> = emptyList()
 
     /**
-     * 启动选剧层的候选（feed 信息流直出）。
+     * 启动选剧层的候选（main.js 个性化猜你喜欢信息流）。
      *
-     * 猜你喜欢的 discovery 响应本身带每部剧的全集 vid（JS 侧顺手解析进 details），
-     * feed() 把它映射进 [Series.episodes]，拉一次就拿到「剧 + 分集」，起播与切剧
-     * 都不再逐部拉 detail。
+     * 新版 recommendations() 返回个性化排序的剧集资料；原生端按需调用 detail 补齐
+     * 分集 vid，再进入播放器候选池。首屏只补前 6 部，后台分页按播放池需要继续补齐。
      *
      * 落盘策略：上一次拉到的剧单以 [StartupFeedSnapshot] 快照存盘（含分集 vid，
      * 不含签名播放地址）。下次冷启动缓存命中即零网络、零等待起播；同时后台拉最新
-     * feed 覆盖缓存，所以剧单最终还是最新的，不会一直播同一批旧剧。脚本切换会清
+     * 猜你喜欢结果覆盖缓存，所以剧单最终还是最新的，不会一直播同一批旧剧。脚本切换会清
      * 快照，避免新旧脚本的剧 ID / 分集对不上。缓存未命中或坏数据才走实时拉取。
      *
      * 只保留带分集的剧（旧脚本/异常没带 vid 的跳过），保证拿到就能播。
@@ -5800,7 +5824,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // 做二次去重，不按用户划走记录过滤。无限滑的语义是继续向后加载，
                 // 不能把已划过的剧整页滤空，否则会误判到底。
                 val (raw, hasMore) = if (category == StartupCategory.RECOMMEND) {
-                    val pageData = runCatching { requestRecommendationPage() }.getOrNull()
+                    val pageData = runCatching {
+                        requestRecommendationPage(detailLimit = Int.MAX_VALUE)
+                    }.getOrNull()
                     (pageData?.items ?: emptyList()) to (pageData?.hasMore ?: false)
                 } else {
                     val type = category.contentType ?: return@launch
