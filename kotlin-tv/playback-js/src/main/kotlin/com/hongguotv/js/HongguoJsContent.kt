@@ -212,11 +212,38 @@ class HongguoJsContent(
         return danmakuWindowOf(data, startMs)
     }
 
-    override fun feed(page: Int, scope: String): CatalogPage {
-        val data = call("feed", page, scope)
-        return CatalogPage(
-            data.optJSONArray("items").mapDramas(),
-            data.optBoolean("hasMore"),
+    override fun recommendations(
+        genre: String,
+        cursor: com.hongguotv.core.RecommendationCursor?,
+        seen: List<String>,
+    ): com.hongguotv.core.RecommendationPage {
+        val cursorArg = cursor?.let {
+            mapOf(
+                "genre" to it.genre,
+                "offset" to it.offset,
+                "sessionId" to it.sessionId,
+                "cellId" to it.cellId,
+                "showType" to it.showType,
+            )
+        }
+        val data = call("recommendations", genre, cursorArg, seen)
+        val rawCursor = data.optJSONObject("cursor") ?: throw IOException("猜你喜欢缺少分页游标")
+        val returnedGenre = rawCursor.optString("genre")
+        val offset = rawCursor.optInt("offset", -1)
+        if (returnedGenre != genre || offset < 0) {
+            throw IOException("猜你喜欢分页游标无效")
+        }
+        val nextCursor = com.hongguotv.core.RecommendationCursor(
+            genre = returnedGenre,
+            offset = offset,
+            sessionId = rawCursor.optString("sessionId"),
+            cellId = rawCursor.optString("cellId"),
+            showType = rawCursor.optString("showType"),
+        )
+        return com.hongguotv.core.RecommendationPage(
+            items = data.optJSONArray("items").mapDramas(),
+            cursor = nextCursor,
+            hasMore = data.optBoolean("hasMore"),
         )
     }
 
