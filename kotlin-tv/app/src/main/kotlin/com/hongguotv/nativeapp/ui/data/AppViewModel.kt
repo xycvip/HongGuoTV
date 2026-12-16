@@ -6848,14 +6848,9 @@ private const val SCRIPT_SWITCH_WAIT_MS = 20_000L
 private const val SCRIPT_SWITCH_EPISODE_DELAY_MS = 800L
 
 /**
- * 启动播放候选：第 1 页只等 1 次运行时 + 网络即起播（约 2 部、都带分集）；
- * 第 2..N 页由 VM 后台补齐切剧池。单页常只有 2 条带分集的剧，故凑前几页到一屏。
- */
-/**
- * 起播后后台补 feed 的页数。
- * 取 2（不是 5）：feed 一页就有 10+ 部，2 页足够凑满 12 部候选池。
- * 旧值 5 页会在首帧后长时间占满 4 路 JS 闸门，把前台的切剧/翻页/解析全挤到后面，
- * 用户体感就是「拉取数据特别慢、一直等不到新的加载」。
+ * 起播后后台补猜你喜欢的页数。
+ * 取 2：官方推荐页通常返回 10+ 部，原生每页补前 6 部详情，2 页足够凑满约 12 部候选池。
+ * 不把详情请求全部并发铺开，避免首帧后长时间占满 JS 闸门，影响切剧和取流。
  */
 private const val STARTUP_FEED_PAGES = 2
 /** 当前播放放映使用的 main.js 个性化推荐源。 */
@@ -6864,10 +6859,9 @@ private const val STARTUP_RECOMMENDATION_FEED = "home_feed"
 private const val STARTUP_RECOMMENDATION_SEEN_LIMIT = 540
 private const val STARTUP_TARGET_CANDIDATES = 12
 /**
- * 首屏起播快照取 6 部：feed 一页自带分集，多留几部让第一层一进来就有得滑，
- * 不必等后台补池（旧值 2 部时首屏太单薄、滑两下就到头）。预取仍只做第一部
- * （onlyFirst=true），起播开销不变；episodes 已在 feed 里带出，切剧可立即播。
- * 后台再补成「推荐/真人/漫剧/AI 各 2 部」的均衡池，不占门控时间。
+ * 首屏起播快照取 6 部：每次猜你喜欢请求后优先补齐前 6 部的分集，
+ * 多留几部让第一层一进来就有得滑，不必等后台补池。预取仍只做第一部
+ * （onlyFirst=true）；后台再补成「猜你喜欢/真人/漫剧/AI 各 2 部」的均衡池。
  */
 private const val STARTUP_FIRST_PAGE_TAKE = 6
 /** 首屏均衡候选池：每个剧种取几部（推荐/真人/漫剧/AI 各 2 部，共 8 部）。 */
