@@ -131,6 +131,7 @@ import com.hongguotv.nativeapp.ui.components.AppDialog
 import com.hongguotv.nativeapp.ui.components.ButtonTone
 import com.hongguotv.nativeapp.ui.components.Choice
 import com.hongguotv.nativeapp.ui.components.ChoiceDialog
+import com.hongguotv.nativeapp.ui.components.SliderDialog
 import com.hongguotv.nativeapp.ui.components.PulseDots
 import com.hongguotv.nativeapp.ui.components.SmartImage
 import com.hongguotv.nativeapp.ui.components.TvButton
@@ -2167,16 +2168,16 @@ fun PlayerScreen(
         )
     }
     if (speedDialog) {
-        ChoiceDialog(
+        SliderDialog(
             title = "播放速度",
-            choices = PlaybackSpeed.options.map { Choice(it.toString(), PlaybackSpeed.label(it)) },
-            selected = session.speed.toString(),
-            onSelect = { key ->
-                key.toFloatOrNull()?.let(session::changeSpeed)
-                speedDialog = false
-            },
+            value = (session.speed * 4f).toInt().coerceIn(3, 12),
+            min = 3,
+            max = 12,
+            step = 1,
+            format = { PlaybackSpeed.label(it / 4f) },
+            onPreview = { session.changeSpeed(it / 4f) },
             onDismiss = { speedDialog = false },
-            rotation = controlRotation,
+            stepLabel = "0.25×",
         )
     }
     if (frameDialog) {
