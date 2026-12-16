@@ -34,6 +34,7 @@ import com.hongguotv.core.RankKind
 import com.hongguotv.core.RequestScope
 import com.hongguotv.core.RecentSearch
 import com.hongguotv.core.Series
+import com.hongguotv.core.RecommendationPage
 import com.hongguotv.core.SyncEngine
 import com.hongguotv.core.SleepTimer
 import com.hongguotv.core.SyncMode
@@ -111,7 +112,7 @@ import org.json.JSONObject
  * [contentType] 为 null 表示「推荐」——直接复用 feed 的启动候选池，不走分类页。
  */
 enum class StartupCategory(val label: String, val contentType: ContentType?) {
-    RECOMMEND("推荐", null),
+    RECOMMEND("猜你喜欢", null),
     SHORT("真人剧", ContentType.SHORT),
     COMIC("漫剧", ContentType.COMIC),
     AI("AI剧", ContentType.AI),
@@ -179,6 +180,32 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 冷启动不再固定从第 1 页重来，否则脚本会重置分页会话，每次开机都给同一批。
      */
     private val feedCursor = com.hongguotv.nativeapp.FeedCursorStore(app)
+    /**
+     * 请求 main.js 的个性化「猜你喜欢」流。推荐页的真实位置由官方组合游标决定，
+     * nextPage 只保留为原生端批量补页的限额计数，不能传给脚本充当分页参数。
+     *
+     * 所有入口共用同一把锁：冷启动补池、首页信标和无限滑可能同时触发，
+     * 必须按「读游标 → 请求 → 写游标/seen」原子执行，避免两次拿到同一页。
+     */
+    private val recommendationRequestLock = Any()
+
+    private fun requestRecommendationPage(persistCursor: Boolean = true): RecommendationPage =
+        synchronized(recommendationRequestLock) {
+            val previous = feedCursor.loadState()
+            val page = repository.recommendations(
+                genre = STARTUP_RECOMMENDATION_FEED,
+                cursor = previous?.cursor,
+                seen = previous?.seen.orEmpty(),
+            )
+            if (persistCursor) {
+                val seen = LinkedHashSet<String>().apply {
+                    addAll(previous?.seen.orEmpty())
+                    page.items.forEach { if (it.id.isNotBlank()) add(it.id) }
+                }.toList().takeLast(STARTUP_RECOMMENDATION_SEEN_LIMIT)
+                feedCursor.saveRecommendation(page.cursor, seen)
+            }
+            page
+        }
     /**
      * 下一次冷启动的首屏预取：游标之后、尚未进池的一页。
      * 冷启动优先用它起播，保证「每次开机的第一屏是上次没看过的那一页」。
@@ -4968,7 +4995,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 启动页选项的显示文案；外部应用目标从其快捷方式标签取。 */
     fun startupTargetLabel(target: String): String = when {
-        target == com.hongguotv.nativeapp.PlaybackExtras.STARTUP_RECOMMEND -> "推荐放映"
+        target == com.hongguotv.nativeapp.PlaybackExtras.STARTUP_RECOMMEND -> "猜你喜欢"
         target == com.hongguotv.nativeapp.PlaybackExtras.STARTUP_SEARCH -> "搜索"
         target == com.hongguotv.nativeapp.PlaybackExtras.STARTUP_CAST -> "投播"
         target.startsWith(com.hongguotv.nativeapp.PlaybackExtras.STARTUP_SHORTCUT_PREFIX) -> {
@@ -5070,7 +5097,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             collected.size < STARTUP_FIRST_PAGE_TAKE &&
             page < startPage + CONSUME_FEED_MAX_PAGES
         ) {
-            val pageData = runCatching { repository.feed(page, "startup") }.getOrNull()
+            val pageData = runCatching { requestRecommendationPage() }.getOrNull()
             val items = pageData?.items ?: emptyList()
             freshForFeed(items)
                 .filter { it.id.isNotBlank() && it.episodes.isNotEmpty() }
@@ -5176,7 +5203,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             collected.size < STARTUP_TARGET_CANDIDATES &&
             page < startPage + INDICATOR_FEED_MAX_PAGES
         ) {
-            val pageData = runCatching { repository.feed(page, "startup") }.getOrNull()
+            val pageData = runCatching { requestRecommendationPage() }.getOrNull()
             val items = pageData?.items ?: emptyList()
             freshForFeed(items)
                 .filter { it.id.isNotBlank() && it.episodes.isNotEmpty() }
@@ -5206,13 +5233,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         // ③ 首次安装、内存池为空：这是唯一允许从流头发起的场景；拉完把游标推到第 2 页，
         // 下次进来就接着往下走，不会再从头重置会话。
-        val firstPage = runCatching { repository.feed(1, "startup").items }
-            .getOrDefault(emptyList())
+        // 重开一个猜你喜欢会话：cursor=null 会向官方申请全新的首屏。
+        feedCursor.save(1)
+        val firstPageData = runCatching { requestRecommendationPage() }.getOrNull()
+        val firstPage = (firstPageData?.items ?: emptyList())
             .filter { it.id.isNotBlank() && it.episodes.isNotEmpty() }
             .distinctBy { it.id }
         if (firstPage.isNotEmpty()) {
             pager.nextPage = 2
             feedCursor.save(2)
+        } else {
+            feedCursor.save(1)
         }
         return firstPage
     }
@@ -5271,7 +5302,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 nextPage < startPage + STARTUP_FEED_PAGES
             ) {
                 if (!isActive) return@launch
-                val pageData = runCatching { repository.feed(nextPage, "startup") }.getOrNull()
+                val pageData = runCatching { requestRecommendationPage() }.getOrNull()
                 val items: List<Series> = freshForFeed(pageData?.items ?: emptyList())
                 items.forEach { if (it.id.isNotBlank() && it.episodes.isNotEmpty()) fresh.putIfAbsent(it.id, it) }
                 emptyPages = if (items.isEmpty()) emptyPages + 1 else 0
@@ -5284,7 +5315,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // 所以下次开机看到的第一屏一定是他没见过的。代价是 1 次 feed + 最多 6 次 detail，
             // 全部在后台跑，不影响当前播放，也不占起播门控。
             if (!reachedEnd && isActive) {
-                val peekData = runCatching { repository.feed(nextPage, "startup") }.getOrNull()
+                val peekData = runCatching { requestRecommendationPage() }.getOrNull()
                 val peekRaw = peekData?.items ?: emptyList()
                 if (peekRaw.isNotEmpty()) {
                     val targets = peekRaw
@@ -5769,7 +5800,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // hasMore 被误判到底（用户实测「一直等不到新的加载」）。
                 // 去重只在进入放映时统一做，会话内保持翻页顺畅。
                 val (raw, hasMore) = if (category == StartupCategory.RECOMMEND) {
-                    val pageData = runCatching { repository.feed(page, "startup") }.getOrNull()
+                    val pageData = runCatching { requestRecommendationPage() }.getOrNull()
                     (pageData?.items ?: emptyList()) to (pageData?.hasMore ?: false)
                 } else {
                     val type = category.contentType ?: return@launch
