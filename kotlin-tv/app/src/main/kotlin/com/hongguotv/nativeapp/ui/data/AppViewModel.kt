@@ -5315,7 +5315,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // 所以下次开机看到的第一屏一定是他没见过的。代价是 1 次 feed + 最多 6 次 detail，
             // 全部在后台跑，不影响当前播放，也不占起播门控。
             if (!reachedEnd && isActive) {
-                val peekData = runCatching { requestRecommendationPage() }.getOrNull()
+                val peekData = runCatching { requestRecommendationPage(persistCursor = false) }.getOrNull()
                 val peekRaw = peekData?.items ?: emptyList()
                 if (peekRaw.isNotEmpty()) {
                     val targets = peekRaw
