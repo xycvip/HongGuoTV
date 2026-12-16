@@ -1340,7 +1340,7 @@ private val homeIndicatorChoices = PlaybackExtras.HOME_INDICATOR_LABELS.map { (k
     Choice(
         key,
         label,
-        if (key == PlaybackExtras.INDICATOR_RECOMMEND) "即刻放映" else "链路诊断",
+        if (key == PlaybackExtras.INDICATOR_RECOMMEND) "猜你喜欢" else "链路诊断",
     )
 }
 
@@ -1420,14 +1420,14 @@ private fun androidx.compose.foundation.lazy.LazyListScope.layoutPanel(
     onRename: (com.hongguotv.nativeapp.ui.nav.NavEntry.Shortcut) -> Unit,
     onShortcutChanged: () -> Unit,
 ) {
-    // 启动页面选项：五个内置 tab + 推荐放映 + 搜索 + 投播 + 用户已配置且启用的外部应用快捷方式。
+    // 启动页面选项：五个内置 tab + 猜你喜欢 + 搜索 + 投播 + 用户已配置且启用的外部应用快捷方式。
     val startupChoices = buildList {
         add(Choice("HOME", "首页", "冷启动进入首页"))
         add(Choice("THEATER", "剧场", "冷启动进入剧场"))
         add(Choice("RANK", "排行榜", "冷启动进入排行榜"))
         add(Choice("LIBRARY", "追剧", "冷启动进入追剧页"))
         add(Choice("SETTINGS", "设置", "冷启动进入设置页"))
-        add(Choice(PlaybackExtras.STARTUP_RECOMMEND, "推荐放映", "打开即进选剧画面，返回键回首页"))
+        add(Choice(PlaybackExtras.STARTUP_RECOMMEND, "猜你喜欢", "打开即进入猜你喜欢，返回键回首页"))
         add(Choice(PlaybackExtras.STARTUP_SEARCH, "搜索", "冷启动进入搜索页"))
         add(Choice(PlaybackExtras.STARTUP_CAST, "投播", "冷启动进入投播页"))
         navLayout.shortcuts.filter { it.enabled }.forEach { s ->
