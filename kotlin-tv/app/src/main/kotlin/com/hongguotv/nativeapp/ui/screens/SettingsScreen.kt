@@ -346,7 +346,7 @@ fun SettingsScreen(
             Spacer(Modifier.height(d(16)))
             LazyColumn(verticalArrangement = Arrangement.spacedBy(d(8))) {
                 when (section) {
-                    SettingsSection.PLAYBACK -> playbackPanel(snapshot, vm) { choice = it }
+                    SettingsSection.PLAYBACK -> playbackPanel(snapshot, vm, { choice = it }, { slider = it })
                     SettingsSection.DANMAKU -> danmakuPanel(snapshot, vm, { choice = it }, { blockEditor = true }, { confirm = it }, { showMergeRules = true })
                     SettingsSection.APPEARANCE -> appearancePanel(snapshot, vm, { choice = it }, { slider = it }) { showRotationDialog = true }
                     SettingsSection.CONTROL -> controlPanel(snapshot, vm) { choice = it }
@@ -623,6 +623,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.playbackPanel(
     snapshot: SettingsSnapshot,
     vm: AppViewModel,
     onChoice: (ChoiceRequest) -> Unit,
+    onSlider: (SliderRequest) -> Unit,
 ) {
     item {
         SettingRow(
@@ -647,15 +648,25 @@ private fun androidx.compose.foundation.lazy.LazyListScope.playbackPanel(
         )
     }
     item {
+        var speedValue by remember(snapshot.speed) { mutableStateOf((snapshot.speed * 4f).toInt()) }
         SettingRow(
             title = "默认倍速",
-            description = "不影响已开始的播放",
+            description = "滑动调节 0.75×–3×；仅影响之后开始的播放",
             value = PlaybackSpeed.label(snapshot.speed),
             onClick = {
-                onChoice(
-                    ChoiceRequest("默认倍速", PlaybackSpeed.options.map { Choice(it.toString(), PlaybackSpeed.label(it)) }, snapshot.speed.toString()) {
-                        vm.setSpeed(it.toFloatOrNull() ?: 1f)
-                    },
+                speedValue = (snapshot.speed * 4f).toInt()
+                onSlider(
+                    SliderRequest(
+                        title = "默认倍速",
+                        value = speedValue,
+                        min = 3,
+                        max = 12,
+                        step = 1,
+                        format = { PlaybackSpeed.label(it / 4f) },
+                        onPreview = { speedValue = it },
+                        onDismiss = { vm.setSpeed(speedValue / 4f) },
+                        stepLabel = "0.25×",
+                    ),
                 )
             },
         )
