@@ -18,10 +18,10 @@ class PlaybackExtras(context: Context) {
     fun blocks(text: String) = blockedWords.any { it.isNotEmpty() && text.contains(it, ignoreCase = true) }
 
     /**
-     * 启动落地目标：五个内置 tab（存 Tab.name）／推荐放映／搜索／投播／外部应用快捷方式（shortcut:<id>）。
+     * 启动落地目标：五个内置 tab（存 Tab.name）／猜你喜欢／搜索／投播／外部应用快捷方式（shortcut:<id>）。
      * 存字符串而非枚举，兼容外部应用这种动态目标，老值也不会错位。
      *
-     * 默认「推荐放映」：开机直接进选剧画面，不再先闪一下首页。只对**没改过**这一项的用户生效
+     * 默认「猜你喜欢」：开机直接进选剧画面，不再先闪一下首页。只对**没改过**这一项的用户生效
      * （改过的人 prefs 里已落盘，保持自己的选择）。
      */
     var startupTarget: String
@@ -56,7 +56,7 @@ class PlaybackExtras(context: Context) {
         get() = prefs.getInt(KEY_SEEK_STEP, 10).takeIf { it in SEEK_STEPS } ?: 10
         set(value) { prefs.edit().putInt(KEY_SEEK_STEP, value).apply() }
 
-    /** 首页指示灯点按后的响应：默认直接进入推荐放映，也可切换为看网络状态。 */
+    /** 首页指示灯点按后的响应：默认直接进入猜你喜欢，也可切换为看网络状态。 */
     var homeIndicatorAction: String
         get() = prefs.getString(KEY_HOME_INDICATOR, INDICATOR_RECOMMEND)
             ?.takeIf { it in HOME_INDICATOR_ACTIONS } ?: INDICATOR_RECOMMEND
@@ -141,7 +141,7 @@ class PlaybackExtras(context: Context) {
 
         /** 首页指示灯点按行为的高级文案，设置项与摘要共用。 */
         val HOME_INDICATOR_LABELS: List<Pair<String, String>> = listOf(
-            INDICATOR_RECOMMEND to "开启推荐放映",
+            INDICATOR_RECOMMEND to "猜你喜欢",
             INDICATOR_NETWORK to "查看链路状态",
         )
 
