@@ -109,7 +109,7 @@ import org.json.JSONObject
  */
 /**
  * 播放器第一层的剧种标签。左右键在这些标签间切换，切到哪类就播哪类第一部。
- * [contentType] 为 null 表示「推荐」——直接复用 feed 的启动候选池，不走分类页。
+ * [contentType] 为 null 表示「推荐」——直接复用猜你喜欢启动候选池，不走分类页。
  */
 enum class StartupCategory(val label: String, val contentType: ContentType?) {
     RECOMMEND("猜你喜欢", null),
@@ -173,10 +173,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 等下一次入队 / 回前台 / 进首页 / runSync 再把 worker 拉起来。
      */
     private val maxOutboxAttempts = 10
-    /** 划过剧去重：3 天内不再出现在启动推荐 feed 池。 */
+    /** 划过剧去重：3 天内不再出现在猜你喜欢候选池。 */
     private val swipedStore = com.hongguotv.nativeapp.SwipedStore(app)
     /**
-     * 推荐 feed 的分页游标（跨进程）。对齐官方「游标只前进」的做法：
+     * 猜你喜欢的分页游标（跨进程）。对齐官方「游标只前进」的做法：
      * 冷启动不再固定从第 1 页重来，否则脚本会重置分页会话，每次开机都给同一批。
      */
     private val feedCursor = com.hongguotv.nativeapp.FeedCursorStore(app)
@@ -5033,7 +5033,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * 启动选剧层的候选（feed 信息流直出）。
      *
-     * feed 的 discovery 响应本身带每部剧的全集 vid（JS 侧顺手解析进 details），
+     * 猜你喜欢的 discovery 响应本身带每部剧的全集 vid（JS 侧顺手解析进 details），
      * feed() 把它映射进 [Series.episodes]，拉一次就拿到「剧 + 分集」，起播与切剧
      * 都不再逐部拉 detail。
      *
@@ -5134,7 +5134,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * 首页信标「开启推荐放映」用：取当前 feed 候选池，可反复调用，不受开机一次性消费约束。
+     * 首页信标「开启推荐放映」用：取当前猜你喜欢候选池，可反复调用，不受开机一次性消费约束。
      *
      * 两条硬约束（对应实测「点击后没反应/隔一会儿打开几个」）：
      *  1) **单飞**：连点多次只跑一个任务，其余调用 join 同一结果。否则每次点击一个协程，
@@ -6832,6 +6832,10 @@ private const val SCRIPT_SWITCH_EPISODE_DELAY_MS = 800L
  * 用户体感就是「拉取数据特别慢、一直等不到新的加载」。
  */
 private const val STARTUP_FEED_PAGES = 2
+/** 当前播放放映使用的 main.js 个性化推荐源。 */
+private const val STARTUP_RECOMMENDATION_FEED = "home_feed"
+/** main.js seen 参数允许的最大去重 ID 数。 */
+private const val STARTUP_RECOMMENDATION_SEEN_LIMIT = 540
 private const val STARTUP_TARGET_CANDIDATES = 12
 /**
  * 首屏起播快照取 6 部：feed 一页自带分集，多留几部让第一层一进来就有得滑，
