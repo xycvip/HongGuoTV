@@ -400,7 +400,7 @@ fun PlayerScreen(
             val pool = startupCandidates
             val first = pool.firstOrNull { it.episodes.isNotEmpty() }
             if (first == null) {
-                seekHint = "推荐 · 加载中…"
+                seekHint = "猜你喜欢 · 加载中…"
                 hintToken++
                 return
             }
