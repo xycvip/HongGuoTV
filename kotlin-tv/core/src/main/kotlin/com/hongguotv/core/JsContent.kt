@@ -78,11 +78,34 @@ interface JsContentGateway {
     fun actorRank(board: ActorRankBoard, offset: Int, sessionId: String): ActorRankPage
 
     /**
-     * 首页信息流（无限刷 feed）。脚本内按 [scope] 维护分页会话与去重。
-     * 当前用于「启动自动播放」选取推荐内容：[page] 传 1、[scope] 传固定键即可取第一页。
+     * 个性化推荐信息流（猜你喜欢）。游标由脚本返回，包含官方 session / cell / offset，
+     * [seen] 是原生端已消费的剧集 ID，用于跨进程去重；首屏 [cursor] 传 null。
      */
-    fun feed(page: Int, scope: String): CatalogPage
+    fun recommendations(
+        genre: String,
+        cursor: RecommendationCursor?,
+        seen: List<String>,
+    ): RecommendationPage
 }
+
+/**
+ * main.js recommendations() 返回的官方分页游标。不能压缩成页码：
+ * home_feed 的卡片流会在 session / cell / offset 之间切换。
+ */
+data class RecommendationCursor(
+    val genre: String,
+    val offset: Int,
+    val sessionId: String = "",
+    val cellId: String = "",
+    val showType: String = "",
+)
+
+/** 一页猜你喜欢结果及下一页游标。 */
+data class RecommendationPage(
+    val items: List<Series>,
+    val cursor: RecommendationCursor,
+    val hasMore: Boolean,
+)
 
 /** 进程内门面注册表。 */
 object JsContent {
