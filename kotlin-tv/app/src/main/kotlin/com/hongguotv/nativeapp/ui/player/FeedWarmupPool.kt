@@ -165,17 +165,21 @@ internal class FeedWarmupPool(
         internal var job: Job? = null
         internal var remote: RemoteVideo? = null
         internal var client: OkHttpClient? = null
-        /** 本槽专用的 0 缓冲首帧档：出帧即 freeze，晋升/显示期间绝不再继续拉流。 */
+        /** 本槽专用的首帧优先档：手机端出帧即 freeze；TV 端晋升时解冻并接管状态机。 */
         internal var loadControl: FastStartLoadControl? = null
+        /** TV 槽保持暂停挂起、出帧后不冻结，与远端稳定行为一致；手机槽出帧即停。 */
+        internal var tvMode: Boolean = false
+        /** 已把播放器/流所有权移交给 PlayerSession 主路：池只保留引用供 UI 贴帧，不再释放或复用。 */
+        internal var promoted: Boolean = false
 
         internal val listener = object : Player.Listener {
             override fun onRenderedFirstFrame() {
                 ready = true
                 recoverCapacity()
                 // 手机 0 缓冲档：出画立刻暂停并冻结缓冲，不再发任何后续 Range 请求。
-                // TV 克制版槽没有 loadControl，保持远端稳定行为：解出首帧后按小缓冲继续拉流，
-                // 不做暂停/冻结/停预读。
-                if (loadControl != null) {
+                // TV 槽用同一个 FastStartLoadControl 以便晋升后状态机不脱钩，但出帧后保持原有
+                // 克制行为（暂停挂起、不冻结、不停预读），晋升时统一 thaw + beginLite。
+                if (loadControl != null && !tvMode) {
                     runCatching { player?.playWhenReady = false }
                     runCatching { loadControl?.freeze() }
                     runCatching { remote?.pauseAhead() }
@@ -262,6 +266,7 @@ internal class FeedWarmupPool(
         }
         val plan = planFeedWarmup(index, pages.size, capacity, forward, includeCurrent)
         for (slot in slots) {
+            if (slot.promoted) continue
             val i = slot.page
             val stillMatches = i in 0 until pages.size &&
                 i in plan.keep &&
@@ -279,7 +284,7 @@ internal class FeedWarmupPool(
             val episodeId = target.episodes.firstOrNull()?.takeIf { it.isNotBlank() } ?: continue
             val key = warmKey(target.id, episodeId, maxQuality)
             if (slots.any { it.page == page && it.key == key }) continue
-            val slot = slots.firstOrNull { it.page < 0 } ?: break
+            val slot = slots.firstOrNull { it.page < 0 && !it.promoted } ?: break
             release(slot)
             warm(slot, page, target, episodeId, key, tvMode = forward)
         }
@@ -291,6 +296,49 @@ internal class FeedWarmupPool(
      * 不能只在 ready 时返回：那样 UI 不会订阅该槽的 State，首帧解出后不会触发重组。
      */
     fun slotFor(page: Int): Slot? = slots.firstOrNull { it.page == page && it.key != null }
+
+    /** 晋升给 PlayerSession 主路的暖槽所有权（与第二层 auxSlots 主备互换同构）。 */
+    inner class PromotedWarmSlot internal constructor(
+        val slot: Slot,
+        val player: ExoPlayer,
+        val remote: RemoteVideo,
+        val client: OkHttpClient,
+        val loadControl: FastStartLoadControl?,
+        val aspect: Float,
+    ) {
+        /** 移交后流由会话关闭，这里只回收暖槽专用的 OkHttp 连接池。 */
+        fun closeClient() = closeClient(client)
+
+        /** 晋升被会话拒绝时由池收回并释放全部资源。 */
+        fun abort() {
+            slot.promoted = false
+            release(slot)
+        }
+    }
+
+    /**
+     * 命中已解出第 0 帧的暖槽时，把播放器/流/连接整体移交给调用方。
+     * 槽位标记为 [Slot.promoted] 并保留 [Slot.player] 引用，让 [WarmSlotFrame] 的 TextureView
+     * 继续承载同一路输出（Surface 不销毁、首帧不丢）；池不再对其调用 release 或重新 warm。
+     */
+    fun promote(seriesId: String, episodeId: String): PromotedWarmSlot? {
+        if (closed || episodeId.isBlank()) return null
+        val key = warmKey(seriesId, episodeId, maxQuality)
+        val slot = slots.firstOrNull {
+            !it.promoted && it.ready && it.key == key && it.player != null &&
+                it.player?.playerError == null && it.player?.playbackState != Player.STATE_IDLE &&
+                it.remote != null && it.client != null &&
+                it.player?.currentMediaItem?.mediaId == episodeId
+        } ?: return null
+        val exo = slot.player ?: return null
+        val remote = slot.remote ?: return null
+        val client = slot.client ?: return null
+        runCatching { exo.removeListener(slot.listener) }
+        slot.job?.cancel()
+        slot.job = null
+        slot.promoted = true
+        return PromotedWarmSlot(slot, exo, remote, client, slot.loadControl, slot.aspect)
+    }
 
     /** 释放全部预热资源（离开沉浸主题 / 切后台 / 内存紧张时调用）。 */
     fun releaseAll() {
@@ -316,13 +364,15 @@ internal class FeedWarmupPool(
     }
 
     /**
-     * [tvMode]=true（TV 第一层）完全恢复远端稳定实现：512KB 整块首块与后续块、固定小缓冲档、
-     * prepare 后保持暂停挂起、出帧后不暂停/冻结/停预读。手机端（tvMode=false）用 0 缓冲首帧档。
+     * [tvMode]=true（TV 第一层）沿用远端稳定实现：512KB 整块首块与后续块、prepare 后保持暂停挂起、
+     * 出帧后不暂停/冻结/停预读；缓冲档与手机端同为 [FastStartLoadControl]，保证晋升后主会话的
+     * freeze / beginLite / scheduleSteadyBuffer 等状态机不与实际播放器脱钩。
      */
     private fun warm(slot: Slot, page: Int, series: Series, episodeId: String, key: String, tvMode: Boolean = false) {
         // 只读命中地址缓存：绝不自己触发 JS 解析，最多短候预热任务落缓存。
         slot.page = page
         slot.key = key
+        slot.tvMode = tvMode
         slot.ready = false
         slot.job = scope.launch(Dispatchers.Main.immediate) {
             val info = awaitCachedStream("${series.id}:$episodeId", maxQuality)
@@ -370,12 +420,10 @@ internal class FeedWarmupPool(
             val (video, client) = prepared
             slot.remote = video
             slot.client = client
-            // TV 克制版：远端同款固定小缓冲档（slot.loadControl 保持 null，出帧后不做冻结）；
-            // 手机端：与第二层邻槽同一套 0 缓冲首帧档，起播阈值 0、出首帧立刻 freeze。
-            val loadControl = if (tvMode) null else FastStartLoadControl().apply { beginAux() }
-            val player = runCatching {
-                if (loadControl != null) warmPlayer(context, loadControl) else warmPlayer(context)
-            }.getOrNull()
+            // TV 与手机同为 0 缓冲首帧档（共享 DefaultAllocator，不双算内存）；
+            // 差别只在 TV 出帧后不冻结，晋升后由主会话统一 thaw + beginLite + 稳态扩窗。
+            val loadControl = FastStartLoadControl().apply { beginAux() }
+            val player = runCatching { warmPlayer(context, loadControl) }.getOrNull()
             if (player == null) {
                 degradeCapacity()
                 release(slot)
@@ -416,6 +464,18 @@ internal class FeedWarmupPool(
     }
 
     private fun release(slot: Slot) {
+        if (slot.promoted) {
+            // 播放器/流所有权已移交主会话：这里只断开 TextureView 绑定，绝不 close 移交资源。
+            slot.player = null
+            slot.loadControl = null
+            slot.remote = null
+            slot.client = null
+            slot.page = -1
+            slot.key = null
+            slot.ready = false
+            slot.promoted = false
+            return
+        }
         slot.job?.cancel()
         slot.job = null
         slot.player?.let { player ->
@@ -452,15 +512,7 @@ internal class FeedWarmupPool(
 private const val WARM_FIRST_CHUNK_BYTES = 128 * 1024
 
 /** TV 克制版（远端同款）首帧预热小缓冲：只要第 0 帧，绝不和主播放器抢带宽与内存。 */
-@UnstableApi
-private fun warmPlayer(context: Context): ExoPlayer =
-    ExoPlayer.Builder(context)
-        .waitForSlowCodecRelease(context)
-        .setLoadControl(PlaybackBufferPolicy.warm())
-        .build()
-        .also { it.videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT }
-
-/** 手机端预热播放器：0 缓冲首帧档，出帧即 freeze，绝不和主播放器抢带宽与内存。 */
+/** 第一层预热播放器：0 缓冲首帧档，晋升后与主会话共享同一 LoadControl 状态机。 */
 @UnstableApi
 private fun warmPlayer(context: Context, loadControl: FastStartLoadControl): ExoPlayer =
     ExoPlayer.Builder(context)
@@ -481,13 +533,15 @@ internal fun WarmSlotFrame(
     slot: FeedWarmupPool.Slot,
     visible: Boolean,
     zoom: Boolean,
+    /** 已晋升为主路输出时跳过海报停留与淡入，切剧瞬间直接露出正在播的画面。 */
+    immediate: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val player = slot.player ?: return
     // 海报停留窗口结束后再平滑淡入，保住切剧那一瞬间的全屏海报，不硬切。
     val alpha by animateFloatAsState(
         targetValue = if (visible) 1f else 0f,
-        animationSpec = tween(120),
+        animationSpec = if (immediate) tween(0) else tween(120),
         label = "warmSlotAlpha",
     )
     BoxWithConstraints(modifier.fillMaxSize().clipToBounds().graphicsLayer { this.alpha = alpha }) {
@@ -548,6 +602,10 @@ internal object FeedWarmupHolder {
         pool = created
         return created
     }
+
+    /** 只读获取当前池（不创建），供切剧晋升已就绪暖槽。 */
+    @Synchronized
+    fun current(): FeedWarmupPool? = pool
 
     /** 只是释放预热槽（进二级页/内存吃紧），保留池对象；返回首页后可重新预热。 */
     @Synchronized

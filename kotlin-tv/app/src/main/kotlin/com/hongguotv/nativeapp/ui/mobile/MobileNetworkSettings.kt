@@ -28,8 +28,10 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -82,6 +84,7 @@ internal fun NetworkSettingsPage(
 
     val provider = DnsProvider.of(snapshot.dnsProvider)
     val concurrency = JsConcurrency.of(snapshot.jsConcurrency)
+    val restartPrompt by vm.restartPrompt.collectAsStateWithLifecycle()
     val downloadSettings by vm.downloadManager.settings.collectAsStateWithLifecycle()
     val context = LocalContext.current
     // Android 9 及以下写公共「下载」目录需要运行时存储权限；Android 10+ 走 MediaStore 免权限。
@@ -142,7 +145,7 @@ internal fun NetworkSettingsPage(
             SettingsGroup("性能") {
                 NetworkSettingRow(
                     title = "任务并发",
-                    subtitle = "路数越多越快，但内存开销越大、稳定性越低；切换后立即生效",
+                    subtitle = "路数越多越快，但内存开销越大、稳定性越低；切换后重启应用生效",
                     value = concurrency.label,
                     onClick = { picker = "concurrency" },
                 )
@@ -305,6 +308,31 @@ internal fun NetworkSettingsPage(
             current = snapshot.dnsCustom,
             onSave = { vm.setDnsCustom(it) },
             onDismiss = { customDns = false },
+        )
+    }
+    restartPrompt?.let { message ->
+        AlertDialog(
+            onDismissRequest = { vm.dismissRestartPrompt() },
+            title = { Text("重启应用", color = MobileColors.Ink, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    message,
+                    color = MobileColors.Muted,
+                    fontSize = 12.5.sp,
+                    lineHeight = 19.sp,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { vm.restartAppNow() }) {
+                    Text("立即重启", color = MobileColors.AccentText, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { vm.dismissRestartPrompt() }) {
+                    Text("稍后", color = MobileColors.Muted)
+                }
+            },
+            containerColor = MobileColors.Card,
         )
     }
 }

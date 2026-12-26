@@ -151,6 +151,7 @@ import com.hongguotv.nativeapp.LandscapeHorizontalGesture
 import com.hongguotv.nativeapp.LandscapeVerticalGesture
 import com.hongguotv.nativeapp.TapGestureAction
 import com.hongguotv.nativeapp.R
+import com.hongguotv.nativeapp.ui.components.animatedPlaybackProgress
 import com.hongguotv.nativeapp.ui.components.PlayerBufferingIndicator
 import com.hongguotv.nativeapp.ui.components.PulseDots
 import com.hongguotv.nativeapp.ui.player.BackgroundPlaybackBridge
@@ -203,8 +204,7 @@ private val FeedProgressPlayed = Color(0xFFFF7A3C)
  *
  * 交互设计（与参考手机端保持一致，并针对本项目的播放内核做适配）：
  *  - 竖屏：上划下一集 / 下划上一集；轻点显示或隐藏控件；双击暂停/继续；
- *    长按临时加速到设置倍率（2×/3×，松手恢复），长按下滑锁定会话倍速（再次下滑解除），
- *    长按后左右滑预览并实时定位进度。
+ *    长按临时加速到设置倍率（2×/3×，松手恢复），长按后左右滑预览并实时定位进度。
  *  - 横屏：自动隐藏系统栏铺满；左右滑动可调进度，左侧上下滑亮度、右侧上下滑音量；
  *    底部进度条横竖屏均可拖动，拖动时画面实时更新。
  *  - 竖屏布局与参考端 Plan B 对齐：顶栏为返回/第 N 集/定时与后台徽章/更多；
@@ -379,15 +379,6 @@ fun MobilePlayerScreen(
     var flashPlay by remember { mutableStateOf<Boolean?>(null) }
     var flashToken by remember { mutableIntStateOf(0) }
     var tempSpeedActive by remember { mutableStateOf(false) }
-    // 长按下滑锁定的会话倍速：只改 session.speed（切集保留），不写回设置；退出播放器后自动失效。
-    var speedLocked by remember { mutableStateOf(false) }
-    var lockHint by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(lockHint) {
-        if (lockHint != null) {
-            delay(1600L)
-            lockHint = null
-        }
-    }
     var scrubTarget by remember { mutableStateOf<Long?>(null) }
     var scrubDelta by remember { mutableLongStateOf(0L) }
     var swipeVisual by remember { mutableFloatStateOf(0f) }
@@ -540,41 +531,22 @@ fun MobilePlayerScreen(
             }
         }
     }
-    // 长按目标倍率来自设置（2×/3×）。会话锁定时把它写进 session.speed（不写回 library），
-    // 于是切集 prepare 会沿用、退出播放器后新 session 从 library 重读默认倍速——
-    // 正好是「本次播放（含下一集）一直用锁定倍速，退出再进恢复设置倍速」。
+    /** 长按目标倍率来自设置（2×/3×），仅在按住期间临时生效，松手恢复会话基准倍速。 */
     val holdSpeed = settingsSnapshot.longPressSpeed
     fun stopTempSpeed() {
         if (tempSpeedActive) {
             tempSpeedActive = false
-            // 锁定时 session.speed 已是锁定倍率；未锁定是会话基准倍速。松手统一回到它。
             session.player?.setPlaybackSpeed(session.speed)
         }
     }
     fun startTempSpeed(): Boolean {
         if (session.error != null) return false
-        // 当前会话倍速已不低于目标时，长按不降速，但仍进入临时态（可下滑锁定/解除）。
         if (session.speed < holdSpeed) session.player?.setPlaybackSpeed(holdSpeed)
         tempSpeedActive = true
         return true
     }
-    /** 长按下滑：在「锁定到长按倍率」与「解除锁定回到设置倍速」之间切换。 */
-    fun toggleSpeedLock() {
-        if (session.error != null) return
-        if (speedLocked) {
-            session.changeSpeed(settingsSnapshot.speed)
-            speedLocked = false
-            lockHint = "已解除倍速锁定"
-        } else {
-            session.changeSpeed(holdSpeed)
-            speedLocked = true
-            lockHint = "已锁定 ${PlaybackSpeed.label(holdSpeed)}"
-        }
-        tempSpeedActive = false
-    }
-    /** 手动选速（倍速面板）时解除会话锁定，让新倍速真正生效。 */
+    /** 手动选速（倍速面板）时清掉临时倍速态，让新倍速真正生效。 */
     fun applyManualSpeed(value: Float) {
-        speedLocked = false
         tempSpeedActive = false
         session.changeSpeed(value)
         vm.setSpeed(value)
@@ -622,7 +594,7 @@ fun MobilePlayerScreen(
     }
 
     // 返回键/手势退出由 Activity 的返回分发；在播放页内上面已做分层处理。
-        // ── 手势层：轻点/双击/长按加速/长按横滑调进度/竖滑切集/横屏手势（可配置） ──
+        // ── 手势层：轻点/双击/长按加速/双指缩放/竖滑切集/横屏手势（可配置） ──
         val gestureModifier = Modifier
             .fillMaxSize()
             .pointerInput(session, landscape, gestureSettings, tapGestures) {
@@ -651,7 +623,6 @@ fun MobilePlayerScreen(
                     var scrubbing = false
                     var swipeMode = 0 // 0 未定；1 竖向切集/亮度音量；2 横向拖动；3 已关闭的横向手势
                     var tempSpeed = false
-                    var lockSwiped = false // 本次长按是否已触发下滑锁定/解锁，避免重复触发
                     var startBrightness = 0.5f
                     var startVolume = 0
                     var levelControl = 0 // 0 无；1 亮度；2 音量
@@ -661,7 +632,8 @@ fun MobilePlayerScreen(
                     var finished = false
                     while (!finished) {
                         val elapsed = SystemClock.uptimeMillis() - downTime
-                        val event = if (!longPressed && !scrubbing && swipeMode == 0) {
+                        // 双指缩放期间不启动长按计时，避免两指按住超过阈值误触发临时倍速。
+                        val event = if (!longPressed && !scrubbing && swipeMode == 0 && pinchStart <= 0f) {
                             withTimeoutOrNull((LONG_PRESS_MS - elapsed).coerceAtLeast(1L)) {
                                 awaitPointerEvent()
                             }
@@ -669,8 +641,8 @@ fun MobilePlayerScreen(
                             awaitPointerEvent()
                         }
                         if (event == null) {
-                            // 长按计时到点
-                            if (!longPressed && !scrubbing && swipeMode == 0) {
+                            // 长按计时到点（仅在单指未定态）
+                            if (!longPressed && !scrubbing && swipeMode == 0 && pinchStart <= 0f) {
                                 longPressed = true
                                 tempSpeed = startTempSpeed()
                             }
@@ -679,6 +651,12 @@ fun MobilePlayerScreen(
                         // 竖屏双指张开进入沉浸 / 双指捏合退出沉浸。
                         val pressedCount = event.changes.count { it.pressed }
                         if (!landscape && pressedCount >= 2) {
+                            // 单指长按已加速时落下第二指：立即恢复倍速并退出长按态。
+                            if (tempSpeed) {
+                                stopTempSpeed()
+                                tempSpeed = false
+                                longPressed = false
+                            }
                             val first = event.changes.firstOrNull { it.pressed }
                             val second = event.changes.lastOrNull { it.pressed && it.id != first?.id }
                             if (first != null && second != null) {
@@ -702,7 +680,8 @@ fun MobilePlayerScreen(
                             continue
                         }
                         if (pinchStart > 0f) {
-                            // 双指手势结束：不当作轻点或滑动处理。
+                            // 双指手势结束：不当作轻点或滑动处理，确保临时倍速已恢复。
+                            if (tempSpeed) stopTempSpeed()
                             event.changes.forEach { it.consume() }
                             finished = true
                             break
@@ -807,18 +786,10 @@ fun MobilePlayerScreen(
                                         LandscapeVerticalGesture.NONE -> levelControl = 0
                                     }
                                 }
-                            } else if (nowElapsed >= LONG_PRESS_MS) {
-                                longPressed = true
-                                tempSpeed = startTempSpeed()
                             }
                         } else if (longPressed) {
-                            // 长按后下滑：锁定/解锁会话倍速（纵向占主导且向下超过阈值）。
-                            if (!lockSwiped && !scrubbing && totalDy > longPressThreshold && totalDy > abs(totalDx) * 1.1f) {
-                                lockSwiped = true
-                                toggleSpeedLock()
-                                change.consume()
-                            }
-                            if (!lockSwiped && !scrubbing && abs(totalDx) > longPressThreshold && abs(totalDx) > abs(totalDy) * 1.1f) {
+                            // 长按后横滑调进度（无下滑倍速锁定）；长按态只临时加速，松手即恢复。
+                            if (!scrubbing && abs(totalDx) > longPressThreshold && abs(totalDx) > abs(totalDy) * 1.1f) {
                                 scrubbing = true
                                 if (tempSpeed) {
                                     stopTempSpeed()
@@ -948,8 +919,8 @@ fun MobilePlayerScreen(
             }
         }
 
-        // ── 长按加速 / 下滑锁定提示（无底色，>>> 流动图标）────────────────
-        val boostVisible = (tempSpeedActive || speedLocked || lockHint != null) && !inPip
+        // ── 长按加速提示（无底色，>>> 流动图标）──────────────────────────
+        val boostVisible = tempSpeedActive && !inPip
         val boostPhase by rememberInfiniteTransition(label = "boost-arrows").animateFloat(
             initialValue = 0f, targetValue = 1f,
             animationSpec = infiniteRepeatable(tween(900), RepeatMode.Restart),
@@ -961,12 +932,6 @@ fun MobilePlayerScreen(
             exit = fadeOut(tween(120)),
             modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 18.dp),
         ) {
-            val boostLabel = when {
-                lockHint != null -> lockHint.orEmpty()
-                speedLocked -> "已锁定 ${PlaybackSpeed.label(holdSpeed)} · 下滑解除"
-                tempSpeedActive -> "${PlaybackSpeed.label(holdSpeed)} 加速中 · 松手恢复 · 下滑锁定"
-                else -> ""
-            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 // 三个箭头依次点亮并向前流动，表达「正在快进」。
                 Row(horizontalArrangement = Arrangement.spacedBy(1.dp)) {
@@ -983,7 +948,7 @@ fun MobilePlayerScreen(
                 }
                 Spacer(Modifier.width(6.dp))
                 Text(
-                    boostLabel,
+                    "${PlaybackSpeed.label(holdSpeed)} 加速中 · 松手恢复",
                     color = Color.White,
                     fontSize = 12.5.sp,
                     fontWeight = FontWeight.Medium,
@@ -2260,7 +2225,7 @@ private fun ThinPlayerSeekBar(
 ) {
     val safeDuration = duration.coerceAtLeast(1L)
     val playingFraction = if (duration > 0) (position.toFloat() / safeDuration).coerceIn(0f, 1f) else 0f
-    val fraction = if (dragFraction >= 0f) dragFraction else playingFraction
+    val fraction = animatedPlaybackProgress(position, duration, dragFraction)
     val bufferedFraction = if (duration > 0) (buffered.toFloat() / safeDuration).coerceIn(0f, 1f) else 0f
     val dragging = dragFraction >= 0f
     var barWidth by remember { mutableIntStateOf(0) }
@@ -2387,7 +2352,7 @@ private fun PlayerSeekBar(
 ) {
     val safeDuration = duration.coerceAtLeast(1L)
     val playingFraction = (position.toFloat() / safeDuration).coerceIn(0f, 1f)
-    val fraction = if (dragFraction >= 0f) dragFraction else playingFraction
+    val fraction = animatedPlaybackProgress(position, duration, dragFraction)
     val bufferedFraction = (buffered.toFloat() / safeDuration).coerceIn(0f, 1f)
     var barWidth by remember { mutableIntStateOf(0) }
     Box(
@@ -2704,7 +2669,7 @@ private fun PlayerMoreSheet(
             }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    "长按画面临时加速，松手恢复；下滑锁定倍速",
+                    "长按画面临时加速，松手恢复",
                     color = Color(0x99FFFFFF),
                     fontSize = 11.sp,
                     modifier = Modifier.weight(1f),
@@ -3123,7 +3088,7 @@ private fun SpeedPickerSheet(current: Float, onPick: (Float) -> Unit) {
         }
         Spacer(Modifier.height(12.dp))
         Text(
-            "提示：播放中长按画面可临时加速，松手恢复；下滑锁定倍速",
+            "提示：播放中长按画面可临时加速，松手恢复",
             color = Color(0x99FFFFFF),
             fontSize = 12.sp,
             modifier = Modifier.padding(horizontal = 4.dp),

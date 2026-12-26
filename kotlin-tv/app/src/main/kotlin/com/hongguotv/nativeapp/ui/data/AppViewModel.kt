@@ -579,6 +579,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _rotationRestartCountdown = MutableStateFlow(0)
     val rotationRestartCountdown: StateFlow<Int> = _rotationRestartCountdown.asStateFlow()
     private var rotationCountdownJob: Job? = null
+
+    /**
+     * 需要重启应用才生效的设置改动（目前是「任务并发」档位）：
+     * 非空时设置页弹出协助重启弹窗，用户可立即重启或稍后自行重启。
+     */
+    private val _restartPrompt = MutableStateFlow<String?>(null)
+    val restartPrompt: StateFlow<String?> = _restartPrompt.asStateFlow()
     /**
      * 三个剧种（真人/漫剧/AI）首部的独立预热 Job。必须从 startupFillJob 拆出来：
      * feed 刷新会 cancel 后者，若预热挂在它里面，用户一切标签就白预热了。
@@ -926,7 +933,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val provider = prefs.getString("dnsProvider", DnsProvider.TENCENT.key)
         val custom = prefs.getString("dnsCustom", "")
         DnsSettings.update(provider, custom)
-        // 并发档位在脚本门面加载前恢复，保证第一次脚本调用就按用户档位限流。
+        // 并发档位在脚本门面加载前恢复：首次建 runtime 池时按此档位决定池容量
+        // （均衡 4 / 进阶 6 / 极致 8），并在本次进程内固定，改档需重启生效。
         // 首次启动按设备形态给默认值：手机端 SoC 强，默认进阶 6 路拉数据更快；
         // TV 端 CPU 弱，维持均衡 4 路。用户手动设置过则以存储值为准，不再套默认。
         val defaultConcurrency =
@@ -960,23 +968,54 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 推荐放映的闸门预留开关（由播放器进入/退出时上报）。
      *
      * 置 1 后，后台任务（预热、翻页、补分集）最多用掉 `许可 − 1` 个，剩下一个位专门留给
-     * 播放取流——弱网下起播后台一次推十二部预热时，按一下切剧不必排在它们后面。
-     * 离开播放器立刻归零，首页/搜索不受影响。
-     */
-    /**
-     * 推荐放映期间的 VIP 闸门开关：只表达「请求预留」，是否真预留由档位裁决——
-     * 保守档（2 路）不预留，均衡及以上留 1 个专属位给取流。
+     * 播放取流；最低档 4 路下后台仍剩 3 路。离开播放器立刻归零，首页/搜索不受影响。
      */
     fun setStartupGateReserve(active: Boolean) {
         JsConcurrencySettings.setInteractiveReserve(active)
     }
 
+    /**
+     * 切换任务并发档位。runtime 池容量在启动时按档位锁定（运行期不 create/close，
+     * 否则 quickjs-kt native 静态引用会竞态崩溃），所以只落盘偏好，重启后生效；
+     * 同时弹出协助重启弹窗，由用户决定立即重启还是稍后自己重启。
+     */
     fun setJsConcurrency(key: String) {
         val level = JsConcurrency.of(key)
+        val fallback = if (isTelevision) JsConcurrency.BALANCED.key else JsConcurrency.ADVANCED.key
+        val previous = JsConcurrency.of(prefs.getString("jsConcurrency", fallback))
         prefs.edit().putString("jsConcurrency", level.key).apply()
         JsConcurrencySettings.set(level.key)
         touchSettings()
-        toast("任务并发 · ${level.label}（${level.hint}）")
+        if (level == previous) {
+            _restartPrompt.value = null
+            return
+        }
+        _restartPrompt.value =
+            "任务并发已切换为「${level.label}」（${level.permits} 路）。\n" +
+                "新的并发池会在重启应用后建立并生效，当前播放与已选设置不受影响。"
+    }
+
+    /** 关闭协助重启弹窗：设置已保存，等用户下次自行启动应用时生效。 */
+    fun dismissRestartPrompt() {
+        _restartPrompt.value = null
+    }
+
+    /** 用户点「立即重启」：重新拉起主界面并结束当前进程，让新并发档位在冷启动时生效。 */
+    fun restartAppNow() {
+        _restartPrompt.value = null
+        relaunchAppProcess()
+    }
+
+    /** 重新拉起启动页并杀掉当前进程；调用方需先做好状态落盘/防重复触发。 */
+    private fun relaunchAppProcess() {
+        val app = getApplication<Application>()
+        runCatching {
+            val launch = app.packageManager.getLaunchIntentForPackage(app.packageName)?.apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+            }
+            if (launch != null) app.startActivity(launch)
+        }
+        android.os.Process.killProcess(android.os.Process.myPid())
     }
 
     private fun bootstrapPreferences() {
@@ -1263,7 +1302,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (visible) {
             // 首页「接着看」读的是本机历史：进来按需补一轮云端，否则看到的是上次
             // 启动/上次同步时的旧进度。但首页首屏（推荐 + 主视觉）和云同步都要抢 JS
-            // 运行时（保守档只有 2 路），所以推迟到首屏请求发出之后再跑，不拖慢首屏。
+            // 运行时（最低档 4 路），所以推迟到首屏请求发出之后再跑，不拖慢首屏。
             homeSyncJob?.cancel()
             homeSyncJob = viewModelScope.launch {
                 delay(HOME_SYNC_DELAY_MS)
@@ -6759,14 +6798,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (_rotationRestartCountdown.value < 0) return // 已触发过，防重复重启
         _rotationRestartCountdown.value = -1 // 置 -1 作已重启标记，屏蔽后续重复调用
         rotationCountdownJob?.cancel()
-        val app = getApplication<Application>()
-        runCatching {
-            val launch = app.packageManager.getLaunchIntentForPackage(app.packageName)?.apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-            }
-            if (launch != null) app.startActivity(launch)
-        }
-        android.os.Process.killProcess(android.os.Process.myPid())
+        relaunchAppProcess()
     }
 
     /** 关闭轮换弹窗时把进度复位，下次打开从「确定」态重新开始。 */
@@ -6957,7 +6989,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         toast(if (value) "已开启竖屏隐藏状态栏" else "已关闭竖屏隐藏状态栏")
     }
 
-    /** 长按加速倍率（2×/3×）：只影响长按/下滑锁定，不改写默认倍速。 */
+    /** 长按加速倍率（2×/3×）：只在按住期间临时生效，松手恢复默认倍速。 */
     fun setLongPressSpeed(value: Float) {
         extras.longPressSpeed = value
         touchSettings()

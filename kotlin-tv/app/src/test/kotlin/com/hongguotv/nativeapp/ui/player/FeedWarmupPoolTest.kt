@@ -108,6 +108,13 @@ class FeedWarmupPoolTest {
     }
 
     @Test
+    fun `滑动中提前铺暖槽时顺向目标优先且保留当前页贴帧`() {
+        val plan = planFeedWarmup(index = 5, pageCount = 10, capacity = 4, includeCurrent = true)
+        assertEquals(listOf(5, 6, 4, 7), plan.targets)
+        assertTrue(plan.keep.containsAll(listOf(5, 6, 7)))
+    }
+
+    @Test
     fun `暖帧短候缓存不拖慢切剧`() {
         assertTrue(WARM_CACHE_WAIT_TRIES > 0)
         assertTrue((WARM_CACHE_WAIT_TRIES - 1) * WARM_CACHE_WAIT_INTERVAL_MS <= 600L)

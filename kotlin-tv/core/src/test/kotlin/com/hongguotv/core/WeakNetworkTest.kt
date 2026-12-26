@@ -148,4 +148,22 @@ class WeakNetworkTest {
         assertEquals(540, d.onTick(16_999L, 9_000_000L, false))
         assertEquals(720, d.onTick(17_000L, 9_000_000L, false))
     }
+
+    @Test fun `默认降档确认需要三秒以滤除瞬时带宽争抢`() {
+        val d = WeakNetworkDetector()
+        assertEquals(0, d.onTick(0L, 2_000_000L, false))
+        // 邻集预载造成的 2s 低谷不足以降档
+        assertEquals(0, d.onTick(1_000L, 2_000_000L, false))
+        assertEquals(0, d.onTick(2_999L, 2_000_000L, false))
+        // 持续 3s 才确认
+        assertEquals(540, d.onTick(3_000L, 2_000_000L, false))
+    }
+
+    @Test fun `误判降档后充足带宽证据可一次解除限制`() {
+        val d = WeakNetworkDetector(confirmMs = 1_000L)
+        assertEquals(0, d.onTick(0L, 2_000_000L, false))
+        assertEquals(540, d.onTick(1_000L, 2_000_000L, false))
+        // 带宽回到 5.6Mbps（等价于高于 4M 阈值的门控证据），新鲜样本直接解除到不限档
+        assertEquals(0, d.onTick(4_000L, 5_600_000L, false, freshSample = true))
+    }
 }

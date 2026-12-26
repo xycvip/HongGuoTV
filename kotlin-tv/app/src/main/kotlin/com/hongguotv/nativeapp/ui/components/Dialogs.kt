@@ -116,6 +116,7 @@ fun AppDialog(
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         val confirmFocus = remember { FocusRequester() }
+        val dismissFocus = remember { FocusRequester() }
         Column(
             Modifier
                 .then(
@@ -156,7 +157,12 @@ fun AppDialog(
             Spacer(Modifier.height(d(26)))
             Row(horizontalArrangement = Arrangement.spacedBy(d(12)), verticalAlignment = Alignment.CenterVertically) {
                 if (dismissText != null) {
-                    TvButton(dismissText, onDismiss, tone = ButtonTone.Ghost)
+                    TvButton(
+                        dismissText,
+                        onDismiss,
+                        tone = ButtonTone.Ghost,
+                        focusRequester = dismissFocus,
+                    )
                 }
                 TvButton(
                     confirmText,
@@ -167,7 +173,16 @@ fun AppDialog(
                 )
             }
         }
-        LaunchedEffect(Unit) { runCatching { confirmFocus.requestFocus() } }
+        // 弹窗打开/异步态由禁用转可用时都要把焦点落回主按钮：
+        // 新窗口节点首帧可能还没 attach，单次请求会落空；Loading→Success 时主按钮也会重获焦点。
+        LaunchedEffect(confirmEnabled, dismissText) {
+            val target = when {
+                confirmEnabled -> confirmFocus
+                dismissText != null -> dismissFocus
+                else -> null
+            }
+            target?.requestFocusWithRetry()
+        }
     }
 }
 
@@ -668,7 +683,7 @@ fun RotationPanel(
 
     LaunchedEffect(Unit) {
         val index = slots.indexOf(previewSlot).coerceAtLeast(0)
-        angleFocus[index].tryRequestFocus()
+        angleFocus[index].requestFocusWithRetry()
     }
 }
 
@@ -789,7 +804,7 @@ fun SliderDialog(
     val trackFocus = remember { FocusRequester() }
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    LaunchedEffect(Unit) { runCatching { trackFocus.requestFocus() } }
+    LaunchedEffect(Unit) { trackFocus.requestFocusWithRetry() }
 
     fun move(delta: Int) {
         val next = (current + delta).coerceIn(min, max)

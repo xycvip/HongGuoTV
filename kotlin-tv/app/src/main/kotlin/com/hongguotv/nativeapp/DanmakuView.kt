@@ -439,7 +439,12 @@ class DanmakuView(
      * 把已缓冲弹幕预排到轨道。每批新数据到来、偏好变化或尺寸变化时重排一次；
      * 算法从前往后确定性分配，前面弹幕的轨道不受后续追加影响，不会闪跳。
      */
-    private fun reschedule() {
+    /**
+     * @param allowPastStart 仅首次 bind / seek 定位时为 true：允许补排当前时刻之前的弹幕，
+     *   让画面立刻有内容。播放中因分批加载或窗口推进重排时为 false：迟到弹幕不得分配
+     *   过去的 startMs，否则会按时间轴直接落在屏幕中途，表现为「空降 / 凭空出现」。
+     */
+    private fun reschedule(allowPastStart: Boolean = false) {
         val source = loader ?: return
         if (width <= 0 || travelMs <= 0 || lanes <= 0) return
         val anchor = positionProvider().coerceAtLeast(0L)
@@ -555,9 +560,12 @@ class DanmakuView(
 
         // 后缀最大宽度（" ×99"）只测一次缓存，用于轨道间距预留；数字位数再多也盖不住它。
         val suffixReserve = textWidthCache.getOrPut(SUFFIX_MEASURE_KEY) { fill.measureText(SUFFIX_MEASURE_TEXT) }
+        val lateLimit = anchor - LATE_DANMAKU_MS
         for ((text, color, at, repeat) in scrolling) {
             // 在屏弹幕位置已锁定，跳过，避免同一条被重新排一次导致跳变。
             if (text to at in onScreenKeys) continue
+            // 播放中分批加载迟到超过 800ms 的弹幕不再补播，避免它直接出现在屏幕中途。
+            if (!allowPastStart && at < lateLimit) continue
             // measureText 是 native 调用，同一文本（宽度与颜色无关）跨重排复用。
             val bodyWidthPx = textWidthCache.getOrPut(text) { fill.measureText(text) }
             if (bodyWidthPx <= 0f) continue
@@ -571,8 +579,10 @@ class DanmakuView(
                 val prev = lastOnLane[lane]
                 val earliest = if (prev == null) at
                 else maxOf(at, prev.startMs + maxOf(clearanceMs[lane], clearance))
-                if (earliest < bestStart) {
-                    bestStart = earliest
+                // 播放中重排时新弹幕只能从右边缘入场（startMs >= anchor），绝不中途空降。
+                val start = if (allowPastStart) earliest else maxOf(earliest, anchor)
+                if (start < bestStart) {
+                    bestStart = start
                     bestLane = lane
                 }
             }
@@ -630,6 +640,7 @@ class DanmakuView(
                 hotCursor++
                 guard++
                 if (next.at > now) continue          // 还没到点，跳过
+                if (next.at < now - LATE_HOT_MS) continue // 迟到分批不补播，避免凭空炸出
                 if (next.at in onScreenAt) continue   // 已在屏，不重复占位
                 onScreenAt.add(next.at)
                 val free = firstFreeSlot(maxSlots)
@@ -647,6 +658,11 @@ class DanmakuView(
             for (h in hotQueue) {
                 if (h.at <= hotPlayedThroughMs) continue
                 if (h.at > now) break
+                if (h.at < now - LATE_HOT_MS) {
+                    // 分批加载迟到超过 800ms 的焦点不再补播；同时推进水位线，免得每帧重扫。
+                    hotPlayedThroughMs = h.at
+                    continue
+                }
                 next = h
                 break
             }
@@ -680,7 +696,8 @@ class DanmakuView(
             val entry = commentFocusPool[commentCursor]
             commentCursor++
             toAdd--
-            val color = Color.WHITE
+            // 多彩档下评论焦点也按文本走 8 色色板（含白色），其余档位保持白色。
+            val color = if (colorMode == COLOR_MODE_COLORFUL) colorfulColor(entry.text.hashCode()) else Color.WHITE
             // 评论焦点从 ×1 递增到进池时算好的 ×N，节奏与刷屏焦点一致。
             val hot = Hot(entry.text, color, entry.repeat, now, holdMsPref, TextKey(entry.text, color))
             val anchor = anchorForSlot(free, hotSlots)
@@ -800,11 +817,15 @@ class DanmakuView(
         colorMode == COLOR_MODE_COLORFUL -> {
             val seed = if (comment.id.isNotEmpty()) comment.id.hashCode()
             else 31 * comment.offsetMs.hashCode() + comment.text.hashCode()
-            COLORFUL_COLORS[Math.floorMod(seed, COLORFUL_COLORS.size)]
+            colorfulColor(seed)
         }
         colorMode >= COLOR_MODE_FIRST -> COLOR_VALUES[colorMode - COLOR_MODE_FIRST]
         else -> comment.color ?: Color.WHITE
     }
+
+    /** 多彩档统一取色入口：从 8 色色板（含白色）里按文本取色，与设置页预览同款。 */
+    private fun colorfulColor(seed: Int): Int =
+        COLORFUL_COLORS[Math.floorMod(seed, COLORFUL_COLORS.size)]
 
     /** 二分：第一个 startMs > timeMs 的下标。scheduled 按 startMs 升序。 */
     private fun firstStartingAfter(timeMs: Long): Int {
@@ -913,8 +934,8 @@ class DanmakuView(
      * 字号/描边/不透明度由 [fill]/[outline]/[opacityAlpha] 自带，同样跟随播放页设置。
      */
     private fun remoteColor(senderColor: Int?, text: String): Int = when {
-        colorMode == COLOR_MODE_COLORFUL ->
-            senderColor ?: COLORFUL_COLORS[Math.floorMod(text.hashCode(), COLORFUL_COLORS.size)]
+        // 多彩档忽略对端自带颜色，统一按文本取 8 色色板（含白色）。
+        colorMode == COLOR_MODE_COLORFUL -> colorfulColor(text.hashCode())
         colorMode >= COLOR_MODE_FIRST -> COLOR_VALUES[colorMode - COLOR_MODE_FIRST]
         else -> senderColor ?: Color.WHITE
     }
@@ -1428,10 +1449,12 @@ class DanmakuView(
         running = playingProvider()
         visibility = VISIBLE
         contentRows = 0
+        // 切集/重绑时清掉上一集的排程，避免锁屏逻辑把旧集在屏弹幕带进新集凭空显示。
+        scheduled = emptyList()
         resetHot()
         clearCommentFocusPool() // 切集/重绑：清掉上一集评论，等待 session 注入本集
         updateMetrics()
-        reschedule()
+        reschedule(allowPastStart = true)
         needMore(position().coerceAtLeast(0L))
         invalidate()
         // 不碰 tick：驱动由页面级 activate 控制，与 bind/unbind 完全解耦。
@@ -1450,6 +1473,9 @@ class DanmakuView(
         // 落点之后的新焦点照常播（seek 前进后退都对，不会连播一串历史热点）。
         hotPlayedThroughMs = positionMs
         hotSlots.clear()
+        scheduled = emptyList()
+        scheduleAnchorMs = positionMs
+        reschedule(allowPastStart = true)
         invalidate()
     }
 
@@ -1495,7 +1521,8 @@ class DanmakuView(
             Color.rgb(100, 169, 255),
             Color.rgb(199, 146, 234),
         )
-        private val COLORFUL_COLORS = COLOR_VALUES.drop(1).toIntArray()
+        /** 多彩档色板：8 色含白色（白/红/橙/黄/绿/青/蓝/紫），与设置页预览一致。 */
+        private val COLORFUL_COLORS = COLOR_VALUES
         /** ×N 递增：每个数字的停留时长。200ms 落在人眼识别数字变化的舒适区间，看得清又不拖沓。 */
         private const val REPEAT_STEP_MS = 200L
         /** 递增起点（行程百分比）。弹幕中心到屏幕正中是 50%，取 38% 即「快到中间」才开始跳，
@@ -1630,6 +1657,9 @@ class DanmakuView(
         private const val MIN_GAP_MS = 400L
         /** 轨道挤满时最多顺延多久，太久就丢弃，避免弹幕远离剧情。 */
         private const val MAX_DELAY_MS = 3_000L
+        /** 播放中迟到超过此值的分批弹幕/焦点不再补播，避免从屏幕中途「凭空出现」。 */
+        private const val LATE_DANMAKU_MS = 800L
+        private const val LATE_HOT_MS = 800L
         private const val MAX_TEXT_CHARS = 80
         /** tick 周期。 */
         private const val TICK_MS = 500L

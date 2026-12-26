@@ -44,8 +44,8 @@ class PlaybackExtras(context: Context) {
         set(value) { prefs.edit().putBoolean(KEY_PORTRAIT_HIDE_STATUS, value).apply() }
 
     /**
-     * 长按画面（及长按下滑锁定）的加速倍率：2× 或 3×，默认 2×。
-     * 只是本次长按/会话锁定的目标倍速，不改写用户的默认倍速设置。
+     * 长按画面的临时加速倍率：2× 或 3×，默认 2×。
+     * 只在按住期间生效，松手恢复用户的默认倍速设置。
      */
     var longPressSpeed: Float
         get() = prefs.getFloat(KEY_LONG_PRESS_SPEED, 2f).takeIf { it in LONG_PRESS_SPEEDS } ?: 2f

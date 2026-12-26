@@ -48,6 +48,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -223,6 +224,19 @@ fun FocusRequester.tryRequestFocus(): Boolean {
     if (outcome.isFailure) return false
     val value: Any? = outcome.getOrNull()
     return value != false
+}
+
+/**
+ * 弹窗打开时的初始焦点落入：新组合的 Dialog 窗口/节点可能晚一两帧才 attach，
+ * 单次 requestFocus 会静默落空，表现为「弹窗开了但遥控器焦点没进去」。
+ * 跨帧重试，直到目标节点真正可聚焦或尝试次数用尽。
+ */
+suspend fun FocusRequester.requestFocusWithRetry(maxFrames: Int = 24): Boolean {
+    repeat(maxFrames) {
+        if (tryRequestFocus()) return true
+        withFrameNanos { }
+    }
+    return false
 }
 
 /** 统一按钮：主按钮是胭脂红渐变，次按钮是磨砂玻璃，金色只给「冠军/会员」类操作。 */

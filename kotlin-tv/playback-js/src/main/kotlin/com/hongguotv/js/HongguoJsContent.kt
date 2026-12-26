@@ -140,7 +140,9 @@ class HongguoJsContent(
 
     override fun detail(id: String): Detail {
         val key = "detail|$id"
-        val data = cache.get(key)?.let { JSONObject(it) } ?: call("detail", id)
+        // 点历史/接着看需要立刻进播放页：详情按交互优先级走，绕开首帧闸门与后台预热队列。
+        // 只影响 detail 这一路，其余内容调用仍按默认后台优先级，不改变闸门整体调度。
+        val data = cache.get(key)?.let { JSONObject(it) } ?: callInteractive("detail", id)
         val drama = data.optJSONObject("drama") ?: throw IOException("详情缺少剧集信息")
         val series = dramaToSeries(drama) ?: throw IOException("详情剧集 ID 无效")
         val chapters = data.optJSONArray("chapters") ?: JSONArray()
@@ -358,6 +360,17 @@ class HongguoJsContent(
 
     private fun call(function: String, vararg args: Any?): JSONObject {
         val result = runBlockingCall(function, *args)
+        if (!result.ok) {
+            throw IOException(result.error ?: "脚本调用失败（${result.code}）")
+        }
+        return JSONObject(result.data ?: "{}")
+    }
+
+    /** 用户主动点击触发的同步调用（如点历史拉详情）：标记交互优先级，与取流同队列。 */
+    private fun callInteractive(function: String, vararg args: Any?): JSONObject {
+        val result = kotlinx.coroutines.runBlocking(JsPriority.INTERACTIVE) {
+            js.call(function, *args)
+        }
         if (!result.ok) {
             throw IOException(result.error ?: "脚本调用失败（${result.code}）")
         }

@@ -180,12 +180,13 @@ private fun ClassicBottomBar(
                         val iconSize = if (visibility.text) 23.dp else 30.dp
                         Icon(item.icon(), null, tint = tint, modifier = Modifier.size(iconSize))
                     }
-                    if (visibility.icon && visibility.text) Spacer(Modifier.height(3.dp))
+                    if (visibility.icon && visibility.text) Spacer(Modifier.height(1.dp))
                     if (visibility.text) {
                         val soloText = !visibility.icon
                         Text(
                             item.label,
                             fontSize = if (soloText) 15.sp else 11.sp,
+                            lineHeight = if (soloText) 19.sp else 12.sp,
                             fontWeight = if (soloText) FontWeight.SemiBold
                             else if (selected) FontWeight.SemiBold else FontWeight.Medium,
                             color = tint,
@@ -315,8 +316,8 @@ private fun GlassBottomBar(
                 ) {
                     if (visibility.icon) {
                         // 仅图标时放大胶囊与图标，填补去掉文字后的空白。
-                        val pillHeight = if (visibility.text) 27.dp else 34.dp
-                        val pillRadius = if (visibility.text) 14.dp else 17.dp
+                        val pillHeight = if (visibility.text) 25.dp else 34.dp
+                        val pillRadius = if (visibility.text) 13.dp else 17.dp
                         val iconSize = if (visibility.text) 21.dp else 26.dp
                         val pillShape = RoundedCornerShape(pillRadius)
                         Box(
@@ -337,12 +338,13 @@ private fun GlassBottomBar(
                             Icon(item.icon(), null, tint = tint, modifier = Modifier.size(iconSize))
                         }
                     }
-                    if (visibility.icon && visibility.text) Spacer(Modifier.height(3.dp))
+                    if (visibility.icon && visibility.text) Spacer(Modifier.height(1.dp))
                     if (visibility.text) {
                         val soloText = !visibility.icon
                         Text(
                             item.label,
                             fontSize = if (soloText) 15.sp else 11.sp,
+                            lineHeight = if (soloText) 19.sp else 12.sp,
                             fontWeight = if (soloText) FontWeight.SemiBold
                             else if (selected) FontWeight.SemiBold else FontWeight.Medium,
                             color = tint,

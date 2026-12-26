@@ -244,7 +244,7 @@ internal fun PlaybackSettingsPage(
 
         SettingsChoiceCard(
             title = "长按加速",
-            subtitle = "长按画面临时加速到该倍速，松手恢复；长按下滑可锁定倍速",
+            subtitle = "长按画面临时加速到该倍速，松手恢复",
             trailing = PlaybackSpeed.label(snapshot.longPressSpeed),
         ) {
             SettingsChips(
@@ -252,12 +252,6 @@ internal fun PlaybackSettingsPage(
                 selectedIndex = com.hongguotv.nativeapp.PlaybackExtras.LONG_PRESS_SPEEDS.indexOf(snapshot.longPressSpeed).coerceAtLeast(0),
                 columns = 2,
                 onSelect = { vm.setLongPressSpeed(com.hongguotv.nativeapp.PlaybackExtras.LONG_PRESS_SPEEDS[it]) },
-            )
-            Text(
-                "锁定仅在本次播放内有效（含切换下一集），退出播放器后恢复上方默认倍速。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MobileColors.Muted,
-                modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
             )
         }
 
@@ -482,9 +476,10 @@ private fun <T> GestureOptionGroup(
 private enum class DanmakuSubPage { FOCUS, BLOCKED }
 
 private val DanmakuColorNames = listOf("白色", "红色", "橙色", "黄色", "绿色", "青色", "蓝色", "紫色")
+// 与播放页 DanmakuView.COLOR_VALUES 逐色对齐（白/红/橙/黄/绿/青/蓝/紫）。
 private val DanmakuColorArgb = listOf(
-    0xFFFFFFFF, 0xFFF25B5B, 0xFFFF9A4D, 0xFFFFE066,
-    0xFF5CD68A, 0xFF4FD6D6, 0xFF6BA8FF, 0xFFB98CFF,
+    0xFFFFFFFF, 0xFFFF5B62, 0xFFFF9D42, 0xFFFFD54A,
+    0xFF59D98E, 0xFF4DD0E1, 0xFF64A9FF, 0xFFC792EA,
 )
 private val DanmakuOpacityOptions = (25..100 step 5).toList()
 
@@ -689,7 +684,7 @@ internal fun DanmakuSettingsPage(
         SettingsGroup("合并与焦点") {
             MobileSwitchRow(
                 title = "合并重复弹幕",
-                subtitle = "短时间内重复刷屏的文案合并成一条并显示 ×N",
+                subtitle = "短时间内重复刷屏的文案合并成一条",
                 checked = snapshot.danmakuMergeRepeat,
                 onCheckedChange = { vm.setDanmakuMergeRepeat(it) },
             )
@@ -1100,6 +1095,7 @@ private fun DanmakuPreview(
         3 -> 14.5f
         else -> 16.5f
     }
+    // 与播放页 DanmakuView 保持一致：多彩档取 8 色色板（含白色：白/红/橙/黄/绿/青/蓝/紫）。
     val styles = remember(fontSizeSp, alpha, colorMode) {
         List(6) { index ->
             val argb = when (colorMode) {
@@ -1145,9 +1141,9 @@ private fun DanmakuPreview(
         val rowHeight = size.height / (visibleRows + 0.8f)
         val topPad = rowHeight * 0.25f
         for (row in 0 until visibleRows) {
-            val layout = layouts[row % layouts.size]
-            // 每行两条错开相位，形成连续弹幕流。
+            // 每行两条错开相位、各用不同文案与颜色，多彩档下同一行也能看到不同颜色。
             for (lane in 0..1) {
+                val layout = layouts[(row + lane * 3) % layouts.size]
                 val phase = (row * 0.27f + lane * 0.5f) % 1f
                 val t = (progress + phase) % 1f
                 val x = size.width - t * (size.width + layout.size.width)

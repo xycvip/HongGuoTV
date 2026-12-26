@@ -469,6 +469,17 @@ fun MobileImmersiveHomeScreen(
             sharedSession?.firstFrameReady == true
         ) {
             vm.warmImmersiveNeighbors(items, settledPage)
+            // 抬手即提前铺下一部的暖槽：地址预热延迟 80ms + 首块建连/解码要几百毫秒，
+            // 等完全停稳才开始 warm 往往来不及，切过去只能走现解析。
+            // includeCurrent=true 保留当前页已暖好的首帧贴帧，主路优先铺 +1/+2/+3。
+            warmPool?.activate(
+                settledPage,
+                items,
+                sharedSession.player?.videoFormat?.sampleMimeType,
+                sharedSession.videoWidth,
+                sharedSession.videoHeight,
+                includeCurrent = true,
+            )
         }
     }
     LaunchedEffect(settledId, pagerScrolling) {
@@ -485,9 +496,15 @@ fun MobileImmersiveHomeScreen(
     // 切剧瞬间先完整展示全屏海报，等海报停留窗口过去才允许暖帧淡入；
     // 这样预热池只负责消除海报之后的主会话空窗，不抢走用户喜欢的那一张海报。
     var warmOverlayAllowed by remember(channel) { mutableStateOf(false) }
-    LaunchedEffect(settledId, pagerScrolling, channel) {
+    val promotedOutput = sharedSession?.feedPromotedOutput
+    LaunchedEffect(settledId, pagerScrolling, channel, promotedOutput) {
         if (pagerScrolling || settledId == null) {
             warmOverlayAllowed = false
+            return@LaunchedEffect
+        }
+        // 命中暖槽晋升时画面已经在播：跳过海报停留，切剧与切集一样直接出画。
+        if (promotedOutput != null) {
+            warmOverlayAllowed = true
             return@LaunchedEffect
         }
         delay(IMMERSIVE_POSTER_HOLD_MS)
@@ -763,12 +780,16 @@ private fun ImmersiveSeriesPage(
             )
         }
         // 首帧预热槽的第 0 帧：海报窗口结束后淡入，盖在封面之上；主会话出首帧后立即撤掉。
+        // 若该槽已晋升为主会话输出（切剧命中暖槽），主会话就跑在这块 TextureView 上，
+        // 必须一直保持可见，绝不能在 firstFrameReady 置位时撤掉，否则画面直接消失。
         if (warmSlot != null) {
+            val promoted = sharedSession?.feedPromotedOutput?.takeIf { it.slot === warmSlot }
             WarmSlotFrame(
                 slot = warmSlot,
-                visible = warmOverlayAllowed && warmSlot.ready && !pageFrameReady,
+                visible = promoted != null || (warmOverlayAllowed && warmSlot.ready && !pageFrameReady),
                 zoom = sharedSession?.frameMode == VideoFrameMode.ZOOM ||
                     sharedSession?.frameMode == VideoFrameMode.FILL,
+                immediate = promoted != null,
                 modifier = Modifier.fillMaxSize(),
             )
         }

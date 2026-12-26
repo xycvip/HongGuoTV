@@ -25,7 +25,7 @@ android {
         // targetSdk 34：兼容 Play 2024 起的最低要求。本项目没有 Service/通知，
         // 主要适配点是 Scoped Storage（备份目录已迁到应用专属存储）与导出组件声明。
         targetSdk = 34
-        versionCode = System.getenv("HONGGUOTV_VERSION_CODE")?.toInt() ?: 26
+        versionCode = System.getenv("HONGGUOTV_VERSION_CODE")?.toInt() ?: 37
         versionName = System.getenv("HONGGUOTV_VERSION_NAME") ?: appVersionProperties.getProperty("APP_VERSION", "1.1.8")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // 过滤 AAR 里携带的原生库（实测 0.0.101 发布包把 x86/x86_64 的 libquickjs.so 也打了进去）

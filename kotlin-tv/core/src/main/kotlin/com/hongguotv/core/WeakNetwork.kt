@@ -71,7 +71,7 @@ object WeakNetworkPolicy {
  *  - 升档后短时间内又跌回视为抖动，进入惩罚期不再尝试升档。
  */
 class WeakNetworkDetector(
-    private val confirmMs: Long = 1_200L,
+    private val confirmMs: Long = 3_000L,
     /** 无新带宽样本时，每升一档需要的稳定播放时长。 */
     private val recoverMs: Long = 6_000L,
 ) {

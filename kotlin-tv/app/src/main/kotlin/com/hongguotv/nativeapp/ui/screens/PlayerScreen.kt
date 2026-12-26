@@ -5,13 +5,12 @@ import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
@@ -127,6 +126,7 @@ import com.hongguotv.core.VideoFrameMode
 import com.hongguotv.core.VideoRotation
 import com.hongguotv.core.PlaybackQuality
 import com.hongguotv.core.PlaybackSpeed
+import com.hongguotv.nativeapp.ui.components.animatedPlaybackProgress
 import com.hongguotv.nativeapp.ui.components.AppDialog
 import com.hongguotv.nativeapp.ui.components.ButtonTone
 import com.hongguotv.nativeapp.ui.components.Choice
@@ -905,13 +905,16 @@ internal fun PlayerScreen(
             )
         }
         // 第一层 0 帧暖槽：盖在视频层之上、导览层之下，主会话首帧未出时贴出已解好的第 0 帧。
+        // 命中晋升时主会话直接跑在这块 TextureView 上，必须保持可见，不能因首帧置位而撤掉。
         val warmSlot = warmPool?.takeIf { introLayer }?.slotFor(safeStartupIndex)
         if (warmSlot != null) {
+            val promoted = session.feedPromotedOutput?.takeIf { it.slot === warmSlot }
             WarmSlotFrame(
                 slot = warmSlot,
-                visible = warmSlot.ready && !session.firstFrameReady && session.error == null,
+                visible = promoted != null || (warmSlot.ready && !session.firstFrameReady && session.error == null),
                 zoom = session.frameMode == VideoFrameMode.ZOOM ||
                     session.frameMode == VideoFrameMode.FILL,
+                immediate = promoted != null,
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -3318,32 +3321,13 @@ private fun danmakuColorName(mode: Int): String = when (mode) {
  *  - 只有三类事件允许重新锚定：首次拿到时长、时长变化、[epoch] 变化（真实 seek/切集/重建，
  *    以及跨端同步这类大跳变），400ms 心跳与 5 秒落盘带来的小幅抖动一律吸收，不回跳。
  */
-/** 播放进度比例：与手机端一致，直接由 400ms 心跳的 position/duration 计算，不做时间外推。 */
-private fun progressFraction(position: Long, duration: Long): Float =
-    if (duration > 0L) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f
-
-/**
- * TV 进度条显示比例：目标值只看 400ms 心跳的真实 position（不外推、不超跑），
- * 心跳之间用 400ms 线性动画补间，避免进度条每拍跳一格像掉帧。
- * 缓冲/暂停时 position 停住，动画自然停在当前位置，不会回退。
- */
-@Composable
-private fun rememberAnimatedProgress(position: Long, duration: Long): Float {
-    val state = animateFloatAsState(
-        targetValue = progressFraction(position, duration),
-        animationSpec = tween(durationMillis = 400, easing = LinearEasing),
-        label = "tvProgress",
-    )
-    return state.value
-}
-
 @Composable
 private fun PersistentProgress(
     position: Long,
     duration: Long,
     modifier: Modifier = Modifier,
 ) {
-    val progress = rememberAnimatedProgress(position, duration)
+    val progress = animatedPlaybackProgress(position, duration)
     Box(
         modifier
             .fillMaxWidth()
@@ -3371,7 +3355,7 @@ private fun SeekBar(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    val progress = rememberAnimatedProgress(position, duration)
+    val progress = animatedPlaybackProgress(position, duration)
     val density = LocalDensity.current
     val barHeightFocused = with(density) { d(6).toPx() }
     val barHeightIdle = with(density) { d(4).toPx() }
@@ -3504,7 +3488,7 @@ private fun StartupSeekBar(
     position: Long,
     duration: Long,
 ) {
-    val progress = rememberAnimatedProgress(position, duration)
+    val progress = animatedPlaybackProgress(position, duration)
     val density = LocalDensity.current
     val barHeight = with(density) { d(4).toPx() }
     val thumbRadius = with(density) { d(4).toPx() }

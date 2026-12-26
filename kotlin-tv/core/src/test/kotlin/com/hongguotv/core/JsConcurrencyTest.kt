@@ -9,11 +9,11 @@ import org.junit.Test
  * 任务并发档位表的回归测试。
  *
  * 设置页直接按 [JsConcurrency.entries] 渲染选项，所以这张表同时是「产品文案」和
- * 「运行时许可数」。四个不变量必须成立，否则会出现用户能选、但设置项错位或无效的情况：
- *  - 许可严格递增（选项从稳到快，符合直觉）；
+ * 「启动时预热的 runtime 池大小」。必须成立：
+ *  - 许可严格递增，且最低档为 4（2 路保守档已删除，旧 key 回落均衡）；
  *  - key 唯一且稳定（历史版本存过 key，改 key 会让老用户的档位静默回落到默认）；
  *  - 未知/空 key 回落默认档（旧版本写入的脏值不能让 App 起不来）；
- *  - 许可不超过 runtime 池大小 8（超过的部分拿不到实例，属无效配置）。
+ *  - 许可不超过可选最大档 8（池容量按所选档位实际创建）。
  */
 class JsConcurrencyTest {
 
@@ -31,12 +31,20 @@ class JsConcurrencyTest {
     }
 
     @Test
-    fun `历史 key 仍然可用`() {
-        // 这三个 key 是旧版本写入 SharedPreferences 的值，不能改名。
-        assertEquals(JsConcurrency.CONSERVATIVE, JsConcurrency.of("conservative"))
+    fun `历史 key 仍然可用且保守档回落到均衡`() {
+        // 现行 key 保持不变；已删除的 2 路保守档不能让老用户起不来，统一回落到均衡 4 路。
+        assertEquals(JsConcurrency.BALANCED, JsConcurrency.of("conservative"))
+        assertEquals(4, JsConcurrency.of("conservative").permits)
         assertEquals(JsConcurrency.BALANCED, JsConcurrency.of("balanced"))
         assertEquals(JsConcurrency.EXTREME, JsConcurrency.of("extreme"))
         assertEquals(JsConcurrency.ADVANCED, JsConcurrency.of("advanced"))
+    }
+
+    @Test
+    fun `最低档为四路`() {
+        assertEquals(4, JsConcurrency.entries.first().permits)
+        assertTrue("不应再有低于 4 路的档位", JsConcurrency.entries.all { it.permits >= 4 })
+        assertEquals(listOf(4, 6, 8), JsConcurrency.entries.map { it.permits })
     }
 
     @Test
@@ -68,19 +76,13 @@ class JsConcurrencyTest {
     }
 
     @Test
-    fun `预留只在三路及以上档位生效`() {
-        // 保守档 2 路：预留 1 个会把后台砍到 1 路，收益（少等一个任务）远小于吞吐损失。
-        JsConcurrencySettings.set(JsConcurrency.CONSERVATIVE.key)
+    fun `推荐放映预留所有档位都生效`() {
+        // 最低档已是 4 路：预留 1 个后后台仍剩 3 路，所有档位都可生效 1 个专属位。
         JsConcurrencySettings.setInteractiveReserve(true)
-        assertEquals(0, JsConcurrencySettings.interactiveReserve())
-
-        // 均衡及以上：生效 1 个专属位。
-        JsConcurrencySettings.set(JsConcurrency.BALANCED.key)
-        assertEquals(1, JsConcurrencySettings.interactiveReserve())
-        JsConcurrencySettings.set(JsConcurrency.ADVANCED.key)
-        assertEquals(1, JsConcurrencySettings.interactiveReserve())
-        JsConcurrencySettings.set(JsConcurrency.EXTREME.key)
-        assertEquals(1, JsConcurrencySettings.interactiveReserve())
+        for (level in JsConcurrency.entries) {
+            JsConcurrencySettings.set(level.key)
+            assertEquals("${level.key} 应保留 1 个交互位", 1, JsConcurrencySettings.interactiveReserve())
+        }
 
         // 关掉请求后立刻归零，与档位无关。
         JsConcurrencySettings.setInteractiveReserve(false)
@@ -88,17 +90,15 @@ class JsConcurrencyTest {
     }
 
     @Test
-    fun `播放中改档位预留即时跟着变`() {
-        // 场景：在推荐放映里把档位从均衡降到保守——预留必须同时失效，否则后台只剩 1 路。
+    fun `改档请求不会改变预留开关状态`() {
         JsConcurrencySettings.set(JsConcurrency.BALANCED.key)
         JsConcurrencySettings.setInteractiveReserve(true)
         assertEquals(1, JsConcurrencySettings.interactiveReserve())
 
-        JsConcurrencySettings.set(JsConcurrency.CONSERVATIVE.key)
-        assertEquals(0, JsConcurrencySettings.interactiveReserve())
-
-        // 再升回进阶：请求还在，预留自动恢复，不需要重进播放器。
+        // 设置页只改档位（重启后生效）；预留请求仍在，所有档位都支持，继续保留 1 个。
         JsConcurrencySettings.set(JsConcurrency.ADVANCED.key)
+        assertEquals(1, JsConcurrencySettings.interactiveReserve())
+        JsConcurrencySettings.set(JsConcurrency.EXTREME.key)
         assertEquals(1, JsConcurrencySettings.interactiveReserve())
     }
 

@@ -94,6 +94,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.hongguotv.nativeapp.ui.components.requestFocusWithRetry
 import com.hongguotv.nativeapp.ui.components.tryRequestFocus
 import com.hongguotv.core.DanmakuPrefs
 import com.hongguotv.core.DnsProvider
@@ -181,6 +182,7 @@ fun SettingsScreen(
     val rotation by vm.rotation.collectAsStateWithLifecycle()
     val rotationProgress by vm.rotationProgress.collectAsStateWithLifecycle()
     val rotationCountdown by vm.rotationRestartCountdown.collectAsStateWithLifecycle()
+    val restartPrompt by vm.restartPrompt.collectAsStateWithLifecycle()
     // 冷启动那次检测被系统打断时，进入网络栏补一次。
     LaunchedEffect(section) {
         if (section == SettingsSection.NETWORK && !apiStatus.running && apiStatus.okCount == 0 && apiStatus.failedCount == 0) {
@@ -559,6 +561,16 @@ fun SettingsScreen(
                 }
             },
             content = dialogContent,
+        )
+    }
+    restartPrompt?.let { message ->
+        AppDialog(
+            title = "重启应用",
+            message = message,
+            confirmText = "立即重启",
+            dismissText = "稍后",
+            onConfirm = { vm.restartAppNow() },
+            onDismiss = { vm.dismissRestartPrompt() },
         )
     }
     if (blockEditor) {
@@ -1041,7 +1053,7 @@ private fun MergeRulesDialog(
                 Text("完成", style = MaterialTheme.typography.titleSmall, color = Paper.Pure, fontWeight = FontWeight.SemiBold)
             }
             // 打开弹窗时焦点落在第一行选项，不再抢占底部「完成」。
-            LaunchedEffect(Unit) { runCatching { firstRowFocus.requestFocus() } }
+            LaunchedEffect(Unit) { firstRowFocus.requestFocusWithRetry() }
         }
     }
 }
@@ -1293,7 +1305,7 @@ private fun FocusDetailDialog(
                 Text("完成", style = MaterialTheme.typography.titleSmall, color = Paper.Pure, fontWeight = FontWeight.SemiBold)
             }
             // 打开弹窗时焦点落在第一行选项，不再抢占底部「完成」。
-            LaunchedEffect(Unit) { runCatching { firstRowFocus.requestFocus() } }
+            LaunchedEffect(Unit) { firstRowFocus.requestFocusWithRetry() }
         }
     }
 }
@@ -1993,7 +2005,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.networkPanel(
         val level = JsConcurrency.of(snapshot.jsConcurrency)
         SettingRow(
             title = "任务并发",
-            description = "路数越多越快，但内存开销越大、稳定性越低；切换后立即生效",
+            description = "路数越多越快，但内存开销越大、稳定性越低；切换后重启应用生效",
             value = level.label,
             onClick = {
                 onChoice(

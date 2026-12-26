@@ -299,7 +299,7 @@ data class SettingsSnapshot(
     val backgroundPlayback: Boolean = false,
     /** 竖屏默认隐藏状态栏。 */
     val portraitHideStatusBar: Boolean = false,
-    /** 长按画面/下滑锁定的加速倍率（2×/3×）。 */
+    /** 长按画面的临时加速倍率（2×/3×）。 */
     val longPressSpeed: Float = 2f,
     /** 横屏手势配置：左/中/右三栏上下滑动与横向滑动。 */
     val playerGestures: com.hongguotv.nativeapp.PlayerGestureSettings = com.hongguotv.nativeapp.PlayerGestureSettings(),

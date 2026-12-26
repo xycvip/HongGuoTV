@@ -161,7 +161,7 @@ fun ComponentLicenseDialog(onDismiss: () -> Unit) {
             }
         }
         // 初始焦点落在列表首行，遥控器上下键即可逐项浏览；关闭按钮仍可由焦点遍历到达。
-        LaunchedEffect(Unit) { runCatching { firstItemFocus.requestFocus() } }
+        LaunchedEffect(Unit) { firstItemFocus.requestFocusWithRetry() }
     }
 }
 

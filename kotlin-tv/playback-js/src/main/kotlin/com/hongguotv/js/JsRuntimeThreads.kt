@@ -8,7 +8,6 @@ import com.hongguotv.core.JsConcurrencySettings
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -20,6 +19,7 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.CoroutineContext
 
 /**
  * QuickJS 专用线程池。
@@ -46,7 +46,7 @@ internal object JsRuntimeThreads {
      *
      * 稳定与并发如何兼得：create 全部集中在池预热阶段、在这把锁下串行完成；
      * 预热结束后进程级 static 槽不再变化，运行期只从池借还 runtime、不再 create/close，
-     * evaluate 阶段对这些槽只读，于是 [MAX_POOL_SIZE] 个 runtime 可以真正并发执行脚本。
+     * evaluate 阶段对这些槽只读，于是池容量个 runtime 可以真正并发执行脚本。
      * 库内 jsMutex/interruptMutex 是实例级的，正好保护每个借出的 runtime。
      *
      * 锁的持有者必须是 [dispatcher] 上的协程：create 要在同一线程上下文，
@@ -54,39 +54,67 @@ internal object JsRuntimeThreads {
      */
     val runtimeGate = Mutex()
 
-    /**
-     * 常驻 runtime 池大小 = 支持的**最大**并发（对应「极致」档）。
-     *
-     * 池按最大档一次预热到位，运行期不再 create/close（native static 槽冻结）。实际并发
-     * 由 [gate] 动态闸门按 [JsConcurrencySettings] 的档位限制，因此改档位无需重建 runtime。
-     * 取 8 且不更高：一个脚本调用在 evaluate 里 await 时，QuickJs 会往 dispatcher 派发
-     * 微任务/promise 回调，需要空闲线程接手；8 个并发 + 2 个余量，避免常驻过多 runtime
-     * 抬高内存（每个 runtime 上限 96MB，实际常驻远小于此）。
-     */
-    private const val MAX_POOL_SIZE = 8
-
-    /**
-     * 线程池大小：需大于 [MAX_POOL_SIZE]，给 QuickJs 内部派发的任务留余量，避免自我阻塞。
-     */
-    private const val THREAD_COUNT = 10
     private const val STACK_SIZE = 8L * 1024 * 1024
     private const val KEEP_ALIVE_SECONDS = 30L
-
     private val sequence = AtomicInteger(0)
 
-    private val executor = ThreadPoolExecutor(
-        THREAD_COUNT,
-        THREAD_COUNT,
-        KEEP_ALIVE_SECONDS,
-        TimeUnit.SECONDS,
-        LinkedBlockingQueue(),
-    ) { runnable ->
-        Thread(null, runnable, "hongguo-js-${sequence.incrementAndGet()}", STACK_SIZE).apply {
-            isDaemon = true
-        }
-    }.apply { allowCoreThreadTimeOut(true) }
+    /**
+     * 本进程的 runtime 池容量：启动时按已保存的「任务并发」档位决定（4 / 6 / 8），
+     * 首次取用即固定。运行中改档位只写偏好，不重建本进程的池，重启后生效。
+     *
+     * 为什么不在运行中按新档位扩缩：quickjs-kt 的 JNI jclass 全局引用是进程级 static，
+     * 运行期 create/close 会与其他正在 evaluate 的 runtime 发生引用 ABA（native SIGABRT）。
+     * 因此 pool 只在启动预热阶段、[runtimeGate] 下串行建立；之后池大小不可变，只借还。
+     */
+    @Volatile private var poolCapacity: Int = 0
+    @Volatile private var activeLevel: JsConcurrency? = null
 
-    val dispatcher: CoroutineDispatcher = executor.asCoroutineDispatcher()
+    /** 首次读档位时锁定池容量；之后即使设置页改了档位，本进程也沿用启动时的容量。 */
+    private fun ensureCapacity(): Int {
+        poolCapacity.takeIf { it > 0 }?.let { return it }
+        synchronized(this) {
+            if (poolCapacity == 0) {
+                val level = JsConcurrencySettings.get()
+                activeLevel = level
+                poolCapacity = level.permits
+            }
+            return poolCapacity
+        }
+    }
+
+    /**
+     * 线程池大小跟随池容量：runtime 数 + 2 个余量，给 QuickJs 内部派发的微任务回调接手，
+     * 避免自我阻塞（例如 4 路池 = 6 线程；8 路池 = 10 线程）。
+     */
+    private val executorLock = Any()
+    @Volatile private var executor: ThreadPoolExecutor? = null
+
+    private fun executor(): ThreadPoolExecutor {
+        executor?.let { return it }
+        synchronized(executorLock) {
+            executor?.let { return it }
+            val threadCount = ensureCapacity() + 2
+            val created = ThreadPoolExecutor(
+                threadCount,
+                threadCount,
+                KEEP_ALIVE_SECONDS,
+                TimeUnit.SECONDS,
+                LinkedBlockingQueue(),
+            ) { runnable ->
+                Thread(null, runnable, "hongguo-js-${sequence.incrementAndGet()}", STACK_SIZE).apply {
+                    isDaemon = true
+                }
+            }.apply { allowCoreThreadTimeOut(true) }
+            executor = created
+            return created
+        }
+    }
+
+    val dispatcher: CoroutineDispatcher = object : CoroutineDispatcher() {
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            executor().execute(block)
+        }
+    }
 
     // ---------------------------------------------------------------- 常驻 runtime 池
 
@@ -94,44 +122,42 @@ internal object JsRuntimeThreads {
     private const val MEMORY_LIMIT = 96L * 1024 * 1024
 
     /**
-     * 空闲 runtime 队列。借出 = receive，归还 = send；满/空时协程挂起，不阻塞线程。
-     * 池内 runtime 全程不 close（进程生命周期常驻），因此 instance_count 永远 > 0，
-     * native 的 clear_jni_refs_cache 从不触发，static 槽在预热后完全冻结。
+     * 空闲 runtime 队列。借出 = receive，归还 = send；空时协程挂起，不阻塞线程。
+     * 容量不设上限：实际数量由 [poolCapacity] 决定，闸门另行限制并发许可。
+     * 池内 runtime 全程不 close（进程生命周期常驻），因此 native 的 clear_jni_refs_cache
+     * 从不触发，static 槽在预热后完全冻结。
      */
-    private val pool = Channel<QuickJs>(MAX_POOL_SIZE)
+    private val pool = Channel<QuickJs>(Channel.UNLIMITED)
 
     /**
-     * 动态并发闸门：许可上限 = 当前档位的 [JsConcurrency.permits]，运行期可调。
-     * 借 runtime 前先 acquire 一个许可，归还时 release。降档时把上限调小，已借出的调用
-     * 不受影响（归还时 release 会按新上限收敛），新调用排队等待。
+     * 动态并发闸门：许可上限 = 启动时锁定的池容量，支持「交互优先」的预留。
+     * 运行中不再随设置页改档：升档需重启，降档同样下次启动才反映到池大小。
      */
-    private val gate = DynamicGate(JsConcurrencySettings.get().permits)
+    private val gate: DynamicGate by lazy { DynamicGate(ensureCapacity()) }
 
     /** 进程内所有 QuickJs.create 只发生在 ensurePool 里、且在此锁与 runtimeGate 下串行。 */
     private val initGate = Mutex()
     @Volatile private var poolReady = false
 
-    /** 当前生效的并发档位 key 与交互预留数，仅在变化时同步给闸门并打日志。 */
-    @Volatile private var appliedConcurrencyKey: String? = null
-    @Volatile private var appliedReserve: Int = 0
+    /** 当前生效的交互预留数；初值 -1 保证首次 applyConcurrency 一定同步一次闸门。 */
+    @Volatile private var appliedReserve: Int = -1
 
     /**
-     * 把设置页的档位、以及「是否处于推荐放映」的交互预留同步到闸门。
-     * 每次借 runtime 前调用，因此设置页改档、进出推荐放映都在下一次调用即生效。
+     * 只同步「推荐放映」的交互预留；档位/许可在启动时锁定，不再运行期变化。
+     * 每次借 runtime 前调用，因此进出推荐放映在下一次调用即生效。
      */
     private fun applyConcurrency() {
-        val desired = JsConcurrencySettings.get()
         val reserve = JsConcurrencySettings.interactiveReserve()
-        val levelChanged = desired.key != appliedConcurrencyKey
-        val reserveChanged = reserve != appliedReserve
-        if (!levelChanged && !reserveChanged) return
-        appliedConcurrencyKey = desired.key
+        if (reserve == appliedReserve) return
         appliedReserve = reserve
-        gate.setLimits(desired.permits, reserve)
-        // 档位/预留都是低频状态（预留只在进出播放器时变），每次变化各打一条便于对时间线。
+        gate.setLimits(ensureCapacity(), reserve)
         JsRuntimeDiagnostics.event(
             "JS_CONCURRENCY_APPLIED",
-            mapOf("level" to desired.key, "permits" to desired.permits, "reserve" to reserve),
+            mapOf(
+                "level" to (activeLevel?.key ?: JsConcurrency.BALANCED.key),
+                "permits" to ensureCapacity(),
+                "reserve" to reserve,
+            ),
         )
     }
 
@@ -257,7 +283,7 @@ internal object JsRuntimeThreads {
     }
 
     /**
-     * 预热池：一次性串行创建 [MAX_POOL_SIZE] 个 runtime。
+     * 预热池：一次性串行创建 [poolCapacity] 个 runtime（由启动时的任务并发档位决定）。
      *
      * 双重锁：runtimeGate 防止与任何其它 create 路径（如旧的 canCompile）交错；
      * initGate + poolReady 保证只预热一次。全部 create 完成后 static 槽稳定，
@@ -267,9 +293,10 @@ internal object JsRuntimeThreads {
         if (poolReady) return
         initGate.withLock {
             if (poolReady) return
+            val capacity = ensureCapacity()
             withContext(dispatcher) {
                 runtimeGate.withLock {
-                    repeat(MAX_POOL_SIZE) {
+                    repeat(capacity) {
                         val js = QuickJs.create(dispatcher)
                         js.memoryLimit = MEMORY_LIMIT
                         js.maxStackSize = 4L * 1024 * 1024
@@ -279,7 +306,10 @@ internal object JsRuntimeThreads {
             }
             poolReady = true
             applyConcurrency()
-            JsRuntimeDiagnostics.event("JS_POOL_READY", mapOf("size" to MAX_POOL_SIZE))
+            JsRuntimeDiagnostics.event(
+                "JS_POOL_READY",
+                mapOf("size" to capacity, "level" to (activeLevel?.key ?: JsConcurrency.BALANCED.key)),
+            )
         }
     }
 
