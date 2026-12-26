@@ -47,6 +47,19 @@ class LanModelsTest {
         assertEquals(LanModels.PlaybackWatchdog.Decision(false, false), LanModels.PlaybackWatchdog.evaluate(5_000L, 10_000L, 0L))
     }
 
+    @Test fun transferWatchdog() {
+        // 未确认接收：60 秒才超时，59 秒时（差 1s 满 60s）尚未超时。
+        assertFalse(LanModels.TransferWatchdog.isExpired(59_000L, 1_000L, outgoing = true, accepted = false))
+        assertTrue(LanModels.TransferWatchdog.isExpired(61_000L, 1_000L, outgoing = true, accepted = false))
+        // 已确认接收的发送方与接收方：45 秒无字节进展即超时。
+        assertFalse(LanModels.TransferWatchdog.isExpired(45_999L, 1_000L, outgoing = true, accepted = true))
+        assertFalse(LanModels.TransferWatchdog.isExpired(45_999L, 1_000L, outgoing = false, accepted = false))
+        assertTrue(LanModels.TransferWatchdog.isExpired(46_000L, 1_000L, outgoing = false, accepted = false))
+        // 未初始化或时钟回拨不误判。
+        assertFalse(LanModels.TransferWatchdog.isExpired(99_000L, 0L, outgoing = true, accepted = false))
+        assertFalse(LanModels.TransferWatchdog.isExpired(5_000L, 10_000L, outgoing = false, accepted = false))
+    }
+
     @Test fun playbackActualVolumeRoundTrip() {
         val pb = LanModels.Playback(volume = 47, volumeLevel = 7, volumeMax = 15)
         val parsed = LanModels.Playback.fromJson(JSONObject(pb.toJson().toString()))

@@ -897,6 +897,31 @@ object AdbLink {
         }
     }
 
+    /**
+     * 轻量存活探测：供「连接电视」主页核对已连 ADB 会话是否仍存活，避免电视关机/断网后
+     * 底部卡片一直停在「ADB 已连接」。失败沿用一次自动重连，仍失败则落回断开态。
+     */
+    suspend fun probeAlive(): Boolean = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            if (!_status.value.connected || _status.value.busy) return@withLock _status.value.connected
+            val session = kadb ?: run {
+                markDisconnected("ADB 连接已断开，请重新连接电视")
+                return@withLock false
+            }
+            val ok = runCatching {
+                session.shell("echo hongguo_adb").output.orEmpty().contains("hongguo_adb")
+            }.getOrDefault(false)
+            if (ok) {
+                true
+            } else if (reconnectLocked()) {
+                true
+            } else {
+                markDisconnected("ADB 连接已断开，请重新连接电视")
+                false
+            }
+        }
+    }
+
     /** 主动断开 ADB 会话；与其余操作共用互斥锁，避免和进行中的传输/安装竞态。 */
     suspend fun disconnect() = withContext(Dispatchers.IO) {
         mutex.withLock {

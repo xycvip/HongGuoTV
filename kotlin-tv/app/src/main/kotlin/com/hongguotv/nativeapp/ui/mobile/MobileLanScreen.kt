@@ -122,6 +122,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -214,6 +215,8 @@ fun MobileLanScreen(
 
     // 首次连上（或换连另一台电视）时给一个明确、短时的正反馈。
     LaunchedEffect(connectedId) {
+        // 断连或换机时连弹窗待确认标志一起复位：否则旧弹窗只是被隐藏，下次连上旧电视会自动弹出。
+        updateTvConfirm = false
         if (connectedId != null) {
             connectedBanner = true
             selectedDeviceId = null
@@ -433,7 +436,13 @@ fun MobileLanScreen(
                 // ---------------------------------------------------------- 已连接：能做什么
                 lanState.homeResume?.takeIf { it.seriesId.isNotBlank() }?.let { pb ->
                     LanSectionCard {
-                        Text("电视正在播放", color = MobileColors.Gold, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.4.sp)
+                        Text(
+                            if (pb.playing) "电视正在播放" else "电视已暂停",
+                            color = MobileColors.Gold,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.4.sp,
+                        )
                         Spacer(Modifier.height(6.dp))
                         Text("《${pb.title}》", color = MobileColors.Ink, fontSize = 16.sp, fontWeight = FontWeight.Bold)
                         Text(
@@ -1623,17 +1632,26 @@ private fun LanConnectedPanel(
         label = "lanPlayingDotAlpha",
     )
     LanSectionCard {
-        // 状态行：呼吸小点 + 正在电视播放
+        // 状态行：呼吸小点 + 正在电视播放（暂停时停闪并明示「电视已暂停」）
+        val hasRemoteSeries = pb != null && pb.seriesId.isNotBlank()
+        val isRemotePlaying = hasRemoteSeries && pb.playing
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(
                 Modifier
                     .size(7.dp)
                     .clip(CircleShape)
-                    .background(MobileColors.Accent.copy(alpha = dotAlpha)),
+                    .background(
+                        if (isRemotePlaying) MobileColors.Accent.copy(alpha = dotAlpha)
+                        else MobileColors.Muted.copy(alpha = 0.65f),
+                    ),
             )
             Spacer(Modifier.width(7.dp))
             Text(
-                if (pb != null && pb.seriesId.isNotBlank()) "正在电视播放" else "手机副屏 · 播控",
+                when {
+                    isRemotePlaying -> "正在电视播放"
+                    hasRemoteSeries -> "电视已暂停"
+                    else -> "手机副屏 · 播控"
+                },
                 color = MobileColors.AccentText,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
@@ -2882,6 +2900,15 @@ private fun formatLanTime(ms: Long): String {
 @Composable
 private fun AdbEntryCard(onClick: () -> Unit) {
     val adb by com.hongguotv.nativeapp.AdbLink.status.collectAsStateWithLifecycle()
+    // 进入主页立即探测一次，之后每 15s 轻量探测：电视关机/断网/关闭无线调试后不再永久显示「ADB 已连接」。
+    LaunchedEffect(Unit) {
+        while (true) {
+            if (com.hongguotv.nativeapp.AdbLink.status.value.connected) {
+                com.hongguotv.nativeapp.AdbLink.probeAlive()
+            }
+            delay(15_000L)
+        }
+    }
     Row(
         Modifier
             .fillMaxWidth()
@@ -2912,10 +2939,15 @@ private fun AdbEntryCard(onClick: () -> Unit) {
                     Spacer(Modifier.width(6.dp))
                 }
                 Text(
-                    if (adb.connected) "ADB 已连接 · ${adb.deviceModel.ifBlank { "Android TV" }}" else "连接任意安卓电视",
+                    if (adb.connected) {
+                        val hostSuffix = adb.host.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
+                        "ADB 已连接 · ${adb.deviceModel.ifBlank { "Android TV" }}$hostSuffix"
+                    } else "连接任意安卓电视",
                     color = MobileColors.Ink,
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
             Text(

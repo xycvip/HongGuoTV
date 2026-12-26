@@ -118,6 +118,7 @@ class LanHub private constructor(private val app: Context) {
     @Volatile private var lastFallbackReconnectAt = 0L
     /** 传输终态提示的自动收起任务，避免「文件传输完成」常驻页面。 */
     @Volatile private var clearTransferStatusRunnable: Runnable? = null
+    @Volatile private var clearSyncStatusRunnable: Runnable? = null
     private var started = false
     private val seq = AtomicLong(0L)
     private val transfers = ConcurrentHashMap<Long, Transfer>()
@@ -193,7 +194,7 @@ class LanHub private constructor(private val app: Context) {
             instance ?: LanHub(app.applicationContext).also { instance = it }
         }
         /** 诊断用版本号：确认真机装的是本轮局域网状态机修复后的包。 */
-        private const val APP_LAN_VERSION = "lan-2026-12-27-v14"
+        private const val APP_LAN_VERSION = "lan-2026-12-27-v15"
         /** 系统网络回调防抖：换 Wi-Fi 常连续触发可用/能力/地址回调，合并为一次地址校准。 */
         private const val NETWORK_REFRESH_DEBOUNCE_MS = 350L
         /** 已确认在同一子网仍连不上时的统一文案：底层 socket 异常只写日志，不进 UI。 */
@@ -232,6 +233,10 @@ class LanHub private constructor(private val app: Context) {
         private const val AUTO_FLOW_RECENT_SETTLE_MS = 1_800L
         private const val SYNC_SEND_FAILED = "同步发送失败，请检查连接"
         private const val SYNC_RETRY_MAX = 2
+        /** 同步结果/失败提示在页面底部卡片上的驻留时长，到期自动收起。 */
+        private const val SYNC_STATUS_TTL_MS = 6_000L
+        /** 发完字节后等待对端校验回执（FILE_ACK）的最长驻留时间。 */
+        private const val TRANSFER_VERIFY_TIMEOUT_MS = 15_000L
     }
 
     private fun defaultName(): String = when (role) {
@@ -252,11 +257,12 @@ class LanHub private constructor(private val app: Context) {
             currentPeer = alive
             if (cur?.id != alive.id) {
                 val wasNull = cur == null
+                cancelSyncStatusTask()
                 update { st ->
                     st.copy(
                         connected = alive,
                         pairMessage = "",
-                        syncStatus = if (st.syncStatus == SYNC_SEND_FAILED) "" else st.syncStatus,
+                        syncStatus = "",
                     )
                 }
                 logLan("reconcile -> connected id=${alive.id} name=${alive.name} (was=${cur?.id ?: "null"})")
@@ -415,6 +421,9 @@ class LanHub private constructor(private val app: Context) {
             discovery = d
             boundAddress = address.hostAddress.orEmpty()
             cancelPairMessageTask()
+            cancelSyncStatusTask()
+            clearTransferStatusRunnable?.let { main.removeCallbacks(it) }
+            clearTransferStatusRunnable = null
             update {
                 it.copy(
                     available = true,
@@ -423,6 +432,8 @@ class LanHub private constructor(private val app: Context) {
                     pin = if (role == LanProtocol.Role.TV) n.issuePin() else "",
                     connected = null,
                     pairMessage = "",
+                    syncStatus = "",
+                    transferStatus = "",
                     devices = d.devices().filter { it.role != role },
                 )
             }
@@ -555,13 +566,7 @@ class LanHub private constructor(private val app: Context) {
         node = null
         currentPeer = null
         // 在途文件接收流必须关闭并清理临时块，避免反复前后台切换累积文件句柄。
-        transfers.values.forEach { t ->
-            synchronized(fileLock) {
-                runCatching { t.stream?.close() }
-                t.tempFile?.delete()
-            }
-        }
-        transfers.clear()
+        clearAllTransfers()
         syncTransferLocks()
         update { it.copy(available = false, selfAddress = "", connected = null, pin = "", devices = emptyList(), remotePlayback = null, homeResume = null) }
     }
@@ -881,6 +886,19 @@ class LanHub private constructor(private val app: Context) {
         main.postDelayed(task, ttlMs)
     }
 
+    private fun clearAllTransfers() {
+        synchronized(transferLock) {
+            transfers.values.forEach { t ->
+                synchronized(fileLock) {
+                    runCatching { t.stream?.close() }
+                    t.stream = null
+                    t.tempFile?.delete()
+                }
+            }
+            transfers.clear()
+        }
+    }
+
     private fun clearTransientPeerState() {
         LanPrefs.peerWatchStats = false
         pendingHandoff?.let { main.removeCallbacks(it.ackRunnable) }
@@ -891,12 +909,18 @@ class LanHub private constructor(private val app: Context) {
         syncRetryRunnable = null
         syncRetryAttempts = 0
         cancelPairMessageTask()
+        cancelSyncStatusTask()
+        // 断连/换电视时必须连在途传输表与 .part 流一起清：否则 hasActiveTransfer 永久为 true，
+        // 且切后台后因 transfers 非空一直拉起前台通知与 CPU/Wi-Fi 唤醒锁。
+        clearAllTransfers()
         update { st ->
-            var next = st
-            if (st.transferStatus.isNotBlank()) next = next.copy(transferStatus = "")
-            if (st.syncStatus == SYNC_SEND_FAILED) next = next.copy(syncStatus = "")
-            if (st.pairMessage.isNotBlank()) next = next.copy(pairMessage = "")
-            next.copy(remotePlayback = null, homeResume = null)
+            st.copy(
+                syncStatus = "",
+                transferStatus = "",
+                pairMessage = "",
+                remotePlayback = null,
+                homeResume = null,
+            )
         }
         cancelAutoFlowRecentFallback()
         lastRemotePlayStateAt = 0L
@@ -905,6 +929,9 @@ class LanHub private constructor(private val app: Context) {
 
     /** 对端连接丢失（网络断联 / 主动断开）时清理连接态并给手机端明确提示。 */
     private fun handlePeerLost(notify: Boolean) {
+        // 所有断连入口统一清 currentPeer：onStateChanged(false) 直接调本函数时此前不会置空，
+        // 会导致心跳继续发给已死对端、needForeground/hasActiveLanLink 长期误判在线。
+        currentPeer = null
         clearTransientPeerState()
         update { it.copy(connected = null, remotePlayback = null, homeResume = null) }
         syncTransferLocks()
@@ -985,8 +1012,29 @@ class LanHub private constructor(private val app: Context) {
         sendSync(peer, manual)
     }
 
+    private fun cancelSyncStatusTask() {
+        clearSyncStatusRunnable?.let { main.removeCallbacks(it) }
+        clearSyncStatusRunnable = null
+    }
+
+    /** 同步提示（成功摘要或发送失败）统一限时显示，到期只清同一条文案，避免一直挂在页面底部。 */
+    private fun setSyncStatus(text: String, ttlMs: Long = SYNC_STATUS_TTL_MS) {
+        cancelSyncStatusTask()
+        update { it.copy(syncStatus = text) }
+        if (text.isBlank() || ttlMs <= 0L) return
+        val task = Runnable {
+            clearSyncStatusRunnable = null
+            update { st -> if (st.syncStatus == text) st.copy(syncStatus = "") else st }
+        }
+        clearSyncStatusRunnable = task
+        main.postDelayed(task, ttlMs)
+    }
+
     /** 同步发送成功后清掉旧的失败提示，避免错误文案长期挂在连接面板。 */
     private fun clearSyncSendFailure() {
+        // 只在当前确实是失败文案时才取消定时器，绝不能把刚写入的成功摘要的 TTL 撤掉。
+        if (stateFlow.value.syncStatus != SYNC_SEND_FAILED) return
+        cancelSyncStatusTask()
         update { st -> if (st.syncStatus == SYNC_SEND_FAILED) st.copy(syncStatus = "") else st }
     }
 
@@ -1054,7 +1102,7 @@ class LanHub private constructor(private val app: Context) {
         }
         if (failed) {
             android.util.Log.w("LanHub", "sync send failed (peer=${peer.name}, chunks=${parts.size})")
-            update { it.copy(syncStatus = SYNC_SEND_FAILED) }
+            setSyncStatus(SYNC_SEND_FAILED)
             scheduleSyncRetry(peer, manual, askReply)
         } else {
             clearSyncSendFailure()
@@ -1193,6 +1241,7 @@ class LanHub private constructor(private val app: Context) {
                     val id = data.optLong("transferId")
                     val t = transfers[id]?.takeIf { it.outgoing } ?: return@post
                     t.accepted = true
+                    t.lastProgressAt = System.currentTimeMillis()
                     val targetId = peer.id
                     val fileName = t.file.name
                     val expectedSize = t.file.length()
@@ -1216,6 +1265,7 @@ class LanHub private constructor(private val app: Context) {
                                     digest.update(buffer, 0, read)
                                     sentBytes += read
                                     t.received = sentBytes
+                                    t.lastProgressAt = System.currentTimeMillis()
                                 }
                             }
                             if (complete && sentBytes == expectedSize) {
@@ -1225,7 +1275,13 @@ class LanHub private constructor(private val app: Context) {
                                     targetId, LanProtocol.Type.FILE_DONE,
                                     JSONObject().put("transferId", id).put("bytes", sentBytes).put("sha256", sha),
                                 )
-                                main.post { setTransferStatus("已发送 $fileName，等待对方校验…") }
+                                main.post {
+                                    setTransferStatus(
+                                        "已发送 $fileName，等待对方校验…",
+                                        autoClear = true,
+                                        autoClearMs = TRANSFER_VERIFY_TIMEOUT_MS,
+                                    )
+                                }
                             } else {
                                 // 循环中断/字节数不符：发 FILE_ERROR，绝不发 FILE_DONE，也绝不显示发送成功。
                                 node?.send(
@@ -1334,7 +1390,14 @@ class LanHub private constructor(private val app: Context) {
             setTransferStatus("接收失败：未授予存储权限", autoClear = true)
             return
         }
-        val dir = hooks?.incomingTempDir() ?: return
+        val dir = hooks?.incomingTempDir()
+        if (dir == null) {
+            node?.send(
+                peer.id, LanProtocol.Type.FILE_REJECT,
+                JSONObject().put("transferId", offer.transferId).put("reason", "对方无法准备接收目录"),
+            )
+            return
+        }
         val safeName = File(offer.name).name.takeIf { it.isNotBlank() && it != "." && it != ".." && it.none { c -> c == '/' || c == '\\' || c.isISOControl() } }
         if (safeName == null || !dir.isDirectory) {
             node?.send(peer.id, LanProtocol.Type.FILE_REJECT, JSONObject().put("transferId", offer.transferId))
@@ -1424,8 +1487,8 @@ class LanHub private constructor(private val app: Context) {
                 lastSyncAt = System.currentTimeMillis()
                 if (!summary.isNullOrBlank()) {
                     main.post {
-                        update { st -> st.copy(syncStatus = summary.orEmpty()) }
-                        hooks?.toast(summary.orEmpty())
+                        setSyncStatus(summary)
+                        hooks?.toast(summary)
                     }
                 }
             }, "hongguotv-lan-sync").apply { isDaemon = true; start() }
@@ -1448,6 +1511,7 @@ class LanHub private constructor(private val app: Context) {
             synchronized(fileLock) {
                 stream.write(chunk.data)
                 t.received += chunk.data.size
+                t.lastProgressAt = System.currentTimeMillis()
                 if (t.received > t.expectedSize + LanProtocol.MAX_CHUNK_BYTES) throw IllegalStateException("文件超出声明大小")
             }
         }.onFailure {
@@ -1850,6 +1914,7 @@ class LanHub private constructor(private val app: Context) {
                 // 后台周期幂等复检前台服务与 CPU/Wi-Fi/多播锁：
                 // 若服务曾被系统回收或首次拉起被 ROM 拦截，1.5s 内自动补起，避免后台被冻结断联。
                 if (backgroundIdle) syncTransferLocks()
+                checkTransferTimeouts(System.currentTimeMillis())
                 // 电视端配对码 60 秒过期后自动换新：屏幕上始终显示有效码，
                 // 手机端不会输到过期码而被迫让电视手动刷新。
                 if (role == LanProtocol.Role.TV && currentPeer == null && node?.pinExpired() == true) {
@@ -1917,10 +1982,47 @@ class LanHub private constructor(private val app: Context) {
     }
 
     /**
-     * 更新文件传输状态。进行中状态常驻；终态 4 秒后自动收起，
+     * 检查在途传输超时：未确认接收 60 秒、传输中 45 秒无字节增长即清理传输记录/临时流并收起状态。
+     * 避免对端进程仍保活但文件流静默卡死时，「正在接收/等待接收」永久挂在页面上。
+     */
+    private fun checkTransferTimeouts(nowMs: Long) {
+        if (transfers.isEmpty()) return
+        val expired = ArrayList<Transfer>()
+        for (t in transfers.values) {
+            if (LanModels.TransferWatchdog.isExpired(nowMs, t.lastProgressAt, t.outgoing, t.accepted) &&
+                transfers.remove(t.id, t)
+            ) {
+                synchronized(fileLock) {
+                    runCatching { t.stream?.close() }
+                    t.stream = null
+                    t.tempFile?.delete()
+                }
+                expired.add(t)
+            }
+        }
+        if (expired.isEmpty()) return
+        expired.forEach { t ->
+            currentPeer?.let { peer ->
+                node?.send(
+                    peer.id, LanProtocol.Type.FILE_ERROR,
+                    JSONObject().put("transferId", t.id).put("reason", "传输超时"),
+                )
+            }
+            val msg = when {
+                t.outgoing && !t.accepted -> "发送失败：等待对方接收超时"
+                t.outgoing -> "发送失败：传输超时已中断"
+                else -> "文件接收失败：传输超时已中断"
+            }
+            setTransferStatus(msg, autoClear = true)
+        }
+        syncTransferLocks()
+    }
+
+    /**
+     * 更新文件传输状态。进行中状态由 [checkTransferTimeouts] 兜底超时；终态默认 4 秒后自动收起，
      * 且只清除自己那一条（新传输开始或状态变化时不会误清）。
      */
-    private fun setTransferStatus(text: String, autoClear: Boolean = false) {
+    private fun setTransferStatus(text: String, autoClear: Boolean = false, autoClearMs: Long = 4_000L) {
         clearTransferStatusRunnable?.let { main.removeCallbacks(it) }
         clearTransferStatusRunnable = null
         update { it.copy(transferStatus = text) }
@@ -1930,7 +2032,7 @@ class LanHub private constructor(private val app: Context) {
                 update { st -> if (st.transferStatus == text) st.copy(transferStatus = "") else st }
             }
             clearTransferStatusRunnable = task
-            main.postDelayed(task, 4_000L)
+            main.postDelayed(task, autoClearMs)
         }
     }
 
@@ -1956,6 +2058,7 @@ class LanHub private constructor(private val app: Context) {
         var tempFile: File? = null,
         var name: String = "",
         @Volatile var accepted: Boolean = false,
+        @Volatile var lastProgressAt: Long = System.currentTimeMillis(),
     )
 }
 

@@ -105,6 +105,24 @@ object LanModels {
         }
     }
 
+    /**
+     * 文件传输超时看门狗（纯逻辑）：
+     * - 发出 FILE_OFFER 后等待对方接收（未 accepted）：最长 [WAIT_ACCEPT_TIMEOUT_MS]；
+     * - 传输中（或接收方收块中）：超过 [STALL_TIMEOUT_MS] 字节进度无增长即判超时。
+     */
+    object TransferWatchdog {
+        const val WAIT_ACCEPT_TIMEOUT_MS = 60_000L
+        const val STALL_TIMEOUT_MS = 45_000L
+
+        fun isExpired(nowMs: Long, lastProgressAtMs: Long, outgoing: Boolean, accepted: Boolean): Boolean {
+            if (lastProgressAtMs <= 0L) return false
+            val idleMs = nowMs - lastProgressAtMs
+            if (idleMs < 0L) return false // 时钟回拨不误判
+            val limit = if (outgoing && !accepted) WAIT_ACCEPT_TIMEOUT_MS else STALL_TIMEOUT_MS
+            return idleMs >= limit
+        }
+    }
+
     /** 视频流转：与 [Playback] 同构，额外带一次请求 id，便于回执匹配。 */
     fun handoffJson(playback: Playback, requestId: Long, includeEpisodes: Boolean = true): JSONObject =
         if (includeEpisodes) playback.toJson().put("requestId", requestId)
