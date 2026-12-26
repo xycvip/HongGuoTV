@@ -3103,8 +3103,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 put("favorites", com.hongguotv.nativeapp.LanSyncCodec.favoritesJson(favorites))
                 put("history", com.hongguotv.nativeapp.LanSyncCodec.historyJson(history))
-                // 观看统计由「同步观看统计」开关控制：关闭时统计不带进同步包，各端独立记录。
-                if (com.hongguotv.nativeapp.LanPrefs.syncWatchStats) {
+                // 观看统计由「同步观看统计」开关控制（本机或对端开启均纳入并随包协商），
+                // 关闭时统计不带进同步包，各端独立记录。
+                val includeWatchStats = com.hongguotv.nativeapp.LanPrefs.syncWatchStats ||
+                    com.hongguotv.nativeapp.LanPrefs.peerWatchStats
+                put("watchStats", includeWatchStats)
+                if (includeWatchStats) {
                     val snapshot = library.watchTime.snapshot()
                     val dayObj = JSONObject()
                     snapshot.days.forEach { (day, bySeries) ->
@@ -3139,7 +3143,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // 本回调运行在 LanHub 的后台同步线程：JSON 解析与纯计算留在后台避免卡 UI，
                 // 但 LibraryIndex 是主线程独占的无锁结构，所有库读写与写回必须切回主线程，
                 // 与 UI 刷新同线程，避免与播放主链路/云同步产生数据结构竞态。
-                val syncWatchStats = com.hongguotv.nativeapp.LanPrefs.syncWatchStats
+                // 本机或对端任一方开启「同步观看统计」即合并对端统计；两边都关则各端独立。
+                val syncWatchStats = com.hongguotv.nativeapp.LanPrefs.syncWatchStats ||
+                    data.optBoolean("watchStats") || com.hongguotv.nativeapp.LanPrefs.peerWatchStats
                 val remoteFav = com.hongguotv.nativeapp.LanSyncCodec.favorites(data)
                 // 用包内 sentAt 与本机收到时刻估算两端时钟偏移，把远端 updatedAt 归一化到本机时钟；
                 // 小于 5s 的偏差（网络延迟/正常抖动）不校正，避免无谓改写本地历史时间。

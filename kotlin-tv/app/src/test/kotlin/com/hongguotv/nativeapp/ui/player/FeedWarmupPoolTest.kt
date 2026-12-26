@@ -39,11 +39,11 @@ class FeedWarmupPoolTest {
     }
 
     @Test
-    fun `普通手机保留前后两页且只预热下一页`() {
+    fun `普通手机按加一减一铺满两槽`() {
         val plan = planFeedWarmup(index = 5, pageCount = 10, capacity = 2)
-        assertEquals(setOf(4, 6), plan.keep)
+        assertEquals(setOf(6, 4), plan.keep)
         assertEquals(6, plan.warm)
-        assertEquals(listOf(6), plan.targets)
+        assertEquals(listOf(6, 4), plan.targets)
     }
 
     @Test
@@ -82,17 +82,17 @@ class FeedWarmupPoolTest {
     @Test
     fun `首边界不保留负数页`() {
         val plan = planFeedWarmup(index = 0, pageCount = 4, capacity = 2)
-        assertEquals(setOf(1), plan.keep)
+        assertEquals(setOf(1, 2), plan.keep)
         assertEquals(1, plan.warm)
         val tv = planFeedWarmup(index = 0, pageCount = 4, capacity = 2, forward = true)
         assertEquals(listOf(1, 2), tv.targets)
     }
 
     @Test
-    fun `末页无下一页可预热`() {
+    fun `末页无下一页时只回退上一页`() {
         val plan = planFeedWarmup(index = 3, pageCount = 4, capacity = 2)
         assertEquals(setOf(2), plan.keep)
-        assertNull(plan.warm)
+        assertEquals(2, plan.warm)
         val tv = planFeedWarmup(index = 3, pageCount = 4, capacity = 2, forward = true)
         assertEquals(emptySet<Int>(), tv.keep)
         assertNull(tv.warm)

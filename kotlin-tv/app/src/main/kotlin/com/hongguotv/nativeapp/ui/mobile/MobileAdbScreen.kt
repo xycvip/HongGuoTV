@@ -219,6 +219,7 @@ fun MobileAdbScreen(onBack: () -> Unit) {
                     onLaunch = { scope.launch { AdbLink.launchApp() } },
                     onRefresh = { scope.launch { AdbLink.refresh() } },
                     onDisconnect = { scope.launch { AdbLink.disconnect() } },
+                    onOpenInstaller = { scope.launch { AdbLink.openInstallerOnTv() } },
                 )
                 Spacer(Modifier.height(12.dp))
                 AdbNextStepCard(installed = status.appInstalled)
@@ -741,6 +742,7 @@ private fun AdbInstallCard(
     onLaunch: () -> Unit,
     onRefresh: () -> Unit,
     onDisconnect: () -> Unit,
+    onOpenInstaller: () -> Unit,
 ) {
     val progress by animateFloatAsState(
         targetValue = status.transferPercent.coerceAtLeast(0) / 100f,
@@ -773,7 +775,12 @@ private fun AdbInstallCard(
         Text(
             when {
                 status.appInstalled -> "电视已安装红果TV，可启动后回「连接电视」配对解锁视频流转与数据同步。"
-                status.installBlocked -> "电视系统拦截了 ADB 安装，APK 已推送到电视本地目录，在电视上打开即可安装。"
+                status.installBlocked && status.installerOpened ->
+                    "电视系统拦截了 ADB 安装，已在电视上打开系统安装界面，请用遥控器确认。"
+                status.installBlocked ->
+                    "电视系统拦截了 ADB 安装，APK 已推送到电视本地目录，可点下方「在电视上打开安装」或在文件管理中打开。"
+                status.installerOpened ->
+                    "ADB 静默安装未完成，已在电视上打开系统安装界面，请用遥控器确认。"
                 else -> "把当前安装包推送到电视 /sdcard/Download/红果TV/ 并尝试安装。"
             },
             color = MobileColors.Muted,
@@ -856,7 +863,7 @@ private fun AdbInstallCard(
                 }
             }
         }
-        if (status.installBlocked && status.apkPathOnTv.isNotBlank()) {
+        if (!status.appInstalled && !status.busy && status.apkPathOnTv.isNotBlank()) {
             Spacer(Modifier.height(10.dp))
             Box(
                 Modifier
@@ -867,12 +874,24 @@ private fun AdbInstallCard(
                     .padding(horizontal = 12.dp, vertical = 10.dp),
             ) {
                 Text(
-                    "本地安装路径：${status.apkPathOnTv}\n在电视「文件管理 / 应用市场本地安装」中打开，装完点下方刷新。",
+                    "本地安装路径：${status.apkPathOnTv}\n" + if (status.installerOpened) {
+                        "已在电视上唤起系统安装器，请用遥控器确认；若界面被关闭，可点下方按钮重新打开。"
+                    } else {
+                        "可点下方「在电视上打开安装」唤起系统安装器，也可在电视「文件管理」中打开，装完点刷新。"
+                    },
                     color = MobileColors.AccentText,
                     fontSize = 11.5.sp,
                     lineHeight = 17.sp,
                 )
             }
+            Spacer(Modifier.height(8.dp))
+            AdbActionButton(
+                label = if (status.installerOpened) "再次在电视上打开安装" else "在电视上打开安装",
+                icon = Icons.Rounded.Tv,
+                enabled = !status.busy,
+                onClick = onOpenInstaller,
+                modifier = Modifier.fillMaxWidth(),
+            )
         }
         Spacer(Modifier.height(14.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

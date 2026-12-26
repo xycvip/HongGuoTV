@@ -25,7 +25,7 @@ android {
         // targetSdk 34：兼容 Play 2024 起的最低要求。本项目没有 Service/通知，
         // 主要适配点是 Scoped Storage（备份目录已迁到应用专属存储）与导出组件声明。
         targetSdk = 34
-        versionCode = System.getenv("HONGGUOTV_VERSION_CODE")?.toInt() ?: 20
+        versionCode = System.getenv("HONGGUOTV_VERSION_CODE")?.toInt() ?: 26
         versionName = System.getenv("HONGGUOTV_VERSION_NAME") ?: appVersionProperties.getProperty("APP_VERSION", "1.1.8")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // 过滤 AAR 里携带的原生库（实测 0.0.101 发布包把 x86/x86_64 的 libquickjs.so 也打了进去）
@@ -51,7 +51,13 @@ android {
     // 侧载 TV 应用；targetSdk 与 Play 商店要求保持一致。
     lint { disable += "ExpiredTargetSdkVersion" }
     // bcprov 只用到 SM3Digest，PQC/X509 的附属资源文件（约 1.2MB）用不到，打包时排除
-    packaging { resources.excludes += setOf("META-INF/versions/**", "META-INF/*.kotlin_module", "org/bouncycastle/pqc/**", "org/bouncycastle/x509/**") }
+    packaging {
+        resources.excludes += setOf("META-INF/versions/**", "META-INF/*.kotlin_module", "org/bouncycastle/pqc/**", "org/bouncycastle/x509/**")
+        // 原生库按传统方式压缩打包（安装时解压到 lib 目录）：
+        // 1) 避免 minSdk 23 的 Android 6 老式 v1 校验在「未压缩 + 页对齐扩展字段」的 .so 上误报摘要不符；
+        // 2) libquickjs.so 压缩后 APK 更小，安装器提取原生库的兼容性也更稳。
+        jniLibs { useLegacyPackaging = true }
+    }
     testOptions {
         unitTests {
             isIncludeAndroidResources = true

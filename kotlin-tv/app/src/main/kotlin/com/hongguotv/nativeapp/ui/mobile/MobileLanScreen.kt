@@ -23,6 +23,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.lazy.LazyRow
@@ -394,6 +396,7 @@ fun MobileLanScreen(
                     LanPairingDeck(
                         devices = lanDevices,
                         selfAddress = lanState.selfAddress,
+                        selfAvailable = lanState.available,
                         selectedDeviceId = selectedDeviceId,
                         pinInput = pinInput,
                         ipInput = ipInput,
@@ -974,6 +977,7 @@ private fun LanStageScanButton(
 private fun LanPairingDeck(
     devices: List<LanProtocol.Device>,
     selfAddress: String,
+    selfAvailable: Boolean,
     selectedDeviceId: String?,
     pinInput: String,
     ipInput: String,
@@ -1003,7 +1007,7 @@ private fun LanPairingDeck(
             Text("附近的电视", color = MobileColors.Ink, fontSize = 16.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.weight(1f))
             Text(
-                "本机 ${selfAddress.ifBlank { "获取中…" }}",
+                "本机 ${selfAddress.ifBlank { if (selfAvailable) "获取中…" else "未连接局域网" }}",
                 color = MobileColors.Subtle,
                 fontSize = 11.sp,
             )
@@ -2220,7 +2224,8 @@ private fun LanRemoteCard(
     }
 }
 
-/** 环形触控盘：在盘上滑动即连续发方向键，中心实心「确定」；手势节流 140ms 连发。 */
+/** 环形触控盘：四个方向图标可点按（单击一次/长按也发），也支持在盘上滑动连续发方向键；
+ *  中心实心「确定」；按下即消费事件，避免外层页面滚动把圆盘手势抢走；滑动节流 110ms 连发。 */
 @Composable
 private fun ColumnScope.LanRemoteDial(onKey: (Int) -> Unit) {
     var activeDir by remember { mutableIntStateOf(0) }
@@ -2229,13 +2234,35 @@ private fun ColumnScope.LanRemoteDial(onKey: (Int) -> Unit) {
         activeDir = dir
         onKey(code)
         scope.launch {
-            delay(260)
+            delay(240)
             if (activeDir == dir) activeDir = 0
         }
     }
     val accentColor = MobileColors.Accent
     val mutedColor = MobileColors.Muted
     val dirColor = { dir: Int -> if (activeDir == dir) accentColor else mutedColor }
+    @Composable
+    fun DialArrow(
+        label: String,
+        dir: Int,
+        code: Int,
+        fontSize: androidx.compose.ui.unit.TextUnit,
+        modifier: Modifier,
+    ) {
+        Box(
+            modifier
+                .size(54.dp)
+                .clip(CircleShape)
+                .background(
+                    if (activeDir == dir) accentColor.copy(alpha = 0.16f) else Color.Transparent,
+                    CircleShape,
+                )
+                .clickable { fire(code, dir) },
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(label, color = dirColor(dir), fontSize = fontSize, fontWeight = FontWeight.Bold)
+        }
+    }
     Box(
         Modifier
             .align(Alignment.CenterHorizontally)
@@ -2248,52 +2275,51 @@ private fun ColumnScope.LanRemoteDial(onKey: (Int) -> Unit) {
             )
             .border(1.dp, MobileColors.Line, CircleShape)
             .pointerInput(onKey) {
-                var accX = 0f
-                var accY = 0f
-                var lastAt = 0L
-                detectDragGestures(
-                    onDragStart = { accX = 0f; accY = 0f; lastAt = 0L },
-                    onDragEnd = { accX = 0f; accY = 0f },
-                    onDragCancel = { accX = 0f; accY = 0f },
-                ) { change, dragAmount ->
-                    change.consume()
-                    accX += dragAmount.x
-                    accY += dragAmount.y
-                    val now = System.currentTimeMillis()
-                    val threshold = 20.dp.toPx()
-                    if (now - lastAt >= 140L &&
-                        (kotlin.math.abs(accX) >= threshold || kotlin.math.abs(accY) >= threshold)
-                    ) {
-                        val code: Int
-                        val dir: Int
-                        if (kotlin.math.abs(accX) >= kotlin.math.abs(accY)) {
-                            if (accX > 0) { code = KeyEvent.KEYCODE_DPAD_RIGHT; dir = 4 } else { code = KeyEvent.KEYCODE_DPAD_LEFT; dir = 3 }
-                            accX = 0f
-                        } else {
-                            if (accY > 0) { code = KeyEvent.KEYCODE_DPAD_DOWN; dir = 2 } else { code = KeyEvent.KEYCODE_DPAD_UP; dir = 1 }
-                            accY = 0f
+                val threshold = 14.dp.toPx()
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    // 按下即消费：外层是 verticalScroll，不拦截的话滑动会被当成翻页滚走。
+                    down.consume()
+                    var accX = 0f
+                    var accY = 0f
+                    var lastAt = 0L
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        val dx = change.position.x - change.previousPosition.x
+                        val dy = change.position.y - change.previousPosition.y
+                        change.consume()
+                        if (!change.pressed) break
+                        accX += dx
+                        accY += dy
+                        val now = System.currentTimeMillis()
+                        if (now - lastAt >= 110L &&
+                            (kotlin.math.abs(accX) >= threshold || kotlin.math.abs(accY) >= threshold)
+                        ) {
+                            if (kotlin.math.abs(accX) >= kotlin.math.abs(accY)) {
+                                if (accX > 0) fire(KeyEvent.KEYCODE_DPAD_RIGHT, 4) else fire(KeyEvent.KEYCODE_DPAD_LEFT, 3)
+                                accX = 0f
+                            } else {
+                                if (accY > 0) fire(KeyEvent.KEYCODE_DPAD_DOWN, 2) else fire(KeyEvent.KEYCODE_DPAD_UP, 1)
+                                accY = 0f
+                            }
+                            lastAt = now
                         }
-                        lastAt = now
-                        fire(code, dir)
                     }
                 }
             },
         contentAlignment = Alignment.Center,
     ) {
-        Text("⌃", color = dirColor(1), fontSize = 18.sp, fontWeight = FontWeight.Bold,
-            modifier = Modifier.align(Alignment.TopCenter).padding(top = 12.dp))
-        Text("⌄", color = dirColor(2), fontSize = 18.sp, fontWeight = FontWeight.Bold,
-            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp))
-        Text("‹", color = dirColor(3), fontSize = 20.sp, fontWeight = FontWeight.Bold,
-            modifier = Modifier.align(Alignment.CenterStart).padding(start = 14.dp))
-        Text("›", color = dirColor(4), fontSize = 20.sp, fontWeight = FontWeight.Bold,
-            modifier = Modifier.align(Alignment.CenterEnd).padding(end = 14.dp))
+        DialArrow("⌃", 1, KeyEvent.KEYCODE_DPAD_UP, 20.sp, Modifier.align(Alignment.TopCenter).padding(top = 4.dp))
+        DialArrow("⌄", 2, KeyEvent.KEYCODE_DPAD_DOWN, 20.sp, Modifier.align(Alignment.BottomCenter).padding(bottom = 4.dp))
+        DialArrow("‹", 3, KeyEvent.KEYCODE_DPAD_LEFT, 22.sp, Modifier.align(Alignment.CenterStart).padding(start = 4.dp))
+        DialArrow("›", 4, KeyEvent.KEYCODE_DPAD_RIGHT, 22.sp, Modifier.align(Alignment.CenterEnd).padding(end = 4.dp))
         Box(
             Modifier
                 .size(68.dp)
                 .clip(CircleShape)
                 .background(MobileColors.Accent)
-                .clickable { onKey(KeyEvent.KEYCODE_DPAD_CENTER) },
+                .clickable { fire(KeyEvent.KEYCODE_DPAD_CENTER, 5) },
             contentAlignment = Alignment.Center,
         ) {
             Text("确定", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)

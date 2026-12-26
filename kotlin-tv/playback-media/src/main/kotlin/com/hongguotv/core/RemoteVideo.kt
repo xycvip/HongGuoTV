@@ -78,6 +78,23 @@ class RemoteVideo(
         val aheadShare: Int get() { val all=readerChunks+aheadChunks; return if(all==0) 0 else aheadChunks*100/all }
         override fun toString()="$readerChunks reader / $aheadChunks ahead chunks, hit=$cacheHits miss=$cacheMisses, aheadShare=$aheadShare%, fetched=${fetchedBytes/1048576}MB"
     }
+    /**
+     * 最近一次真实网络分段下载的实测吞吐（bps）与时间戳（epoch ms），供弱网判定使用。
+     * 本地缓存/离线文件不更新；第一条请求包含建连/TLS 握手，不采样避免低估带宽。
+     */
+    @Volatile var lastDownloadBps: Long = 0L; private set
+    @Volatile var lastDownloadBytes: Int = 0; private set
+    @Volatile var lastDownloadAtMs: Long = 0L; private set
+    private val downloadSampleArmed = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private fun recordDownloadSample(bytes: Int, elapsedNs: Long) {
+        if (bytes < 32 * 1024 || elapsedNs <= 0L) return
+        // 第一条请求包含建连/TLS 握手，跳过避免把强网首块误判成弱网。
+        if (!downloadSampleArmed.getAndSet(true)) return
+        lastDownloadBps = (bytes.toLong() * 8_000_000_000L) / elapsedNs
+        lastDownloadBytes = bytes
+        lastDownloadAtMs = System.currentTimeMillis()
+    }
     fun stats(): Stats = synchronized(lock) { Stats(readerChunks,aheadChunks,hitChunks,missChunks,fetchedBytes) }
 
     private fun range(start: Long,end: Long,maxAttempts: Int = 3, trackAsAhead: Boolean = false): Range {
@@ -113,6 +130,7 @@ class RemoteVideo(
         }
         val request=builder.build()
         return NetworkRetry.execute(request, maxAttempts) {
+            val attemptStartedNs=System.nanoTime()
             val call=http.newCall(request)
             if (trackAsAhead) {
                 // 先登记再复核暂停标记，与 pauseAhead 互斥：
@@ -140,6 +158,7 @@ class RemoteVideo(
                     val n=(last-start+1).toInt(); val body=response.body ?: throw IOException("视频分段为空")
                     val bytes=body.source().readByteArray(n.toLong())
                     if(bytes.size!=n) throw java.io.EOFException("视频分段长度不完整：期望 ${n} 字节，实际 ${bytes.size} 字节")
+                    recordDownloadSample(bytes.size,System.nanoTime()-attemptStartedNs)
                     Range(bytes,full)
                 }
             } finally {
@@ -443,6 +462,32 @@ class RemoteVideo(
         val decrypted=MediaCrypto.decrypt(target.copyOfRange(targetOffset,targetOffset+size),start,info.key,prepared)
         decrypted.copyInto(target,targetOffset)
         return size
+    }
+
+    /**
+     * 轻量带宽探测：从流尾部（避开播放已缓存的前段）发一次小的 Range 请求，
+     * 实测吞吐写入 [lastDownloadBps]/[lastDownloadAtMs] 供弱网恢复判定消费。
+     * 仅在「已降档且没有自然下载样本」时调用；离线本地文件或流未就绪直接返回 0。
+     */
+    fun probeBandwidth(bytes: Int = 256 * 1024): Long {
+        if (closed || localFile != null) return 0L
+        val size = total
+        if (size <= 0L || bytes <= 0) return 0L
+        val want = minOf(bytes.toLong(), size).toInt().coerceAtLeast(1)
+        val start = (size - want).coerceAtLeast(0L)
+        return try {
+            val t0 = System.nanoTime()
+            val res = range(start, size - 1, maxAttempts = 1, trackAsAhead = false)
+            val elapsed = System.nanoTime() - t0
+            if (res.bytes.size < 32 * 1024 || elapsed <= 0L) return 0L
+            val bps = (res.bytes.size.toLong() * 8_000_000_000L) / elapsed
+            lastDownloadBps = bps
+            lastDownloadBytes = res.bytes.size
+            lastDownloadAtMs = System.currentTimeMillis()
+            bps
+        } catch (t: Throwable) {
+            0L
+        }
     }
 
     /** 校验读取范围、推进预读游标、把覆盖到的缓存块补齐。返回 (字节数, 结束偏移)；已到 EOF 返回 null。 */

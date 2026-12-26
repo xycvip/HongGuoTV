@@ -8,6 +8,7 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -1276,8 +1277,6 @@ internal fun PlayerScreen(
                         StartupSeekBar(
                             position = session.position,
                             duration = session.duration,
-                            playing = session.playing,
-                            buffering = session.buffering,
                         )
                         // 进度条正下方：按键操作说明文字（键帽胶囊已去除），淡色小字。
                         Spacer(Modifier.height(d(12)))
@@ -1385,8 +1384,6 @@ internal fun PlayerScreen(
                                 SeekBar(
                                     position = session.position,
                                     duration = session.duration,
-                                    playing = session.playing,
-                                    buffering = session.buffering,
                                     showRemaining = showRemaining,
                                     onToggleRemaining = { showRemaining = !showRemaining },
                                     onSeek = { session.seekTo(it) },
@@ -1668,8 +1665,6 @@ internal fun PlayerScreen(
                 PersistentProgress(
                     position = session.position,
                     duration = session.duration,
-                    playing = session.playing,
-                    buffering = session.buffering,
                     modifier = Modifier.align(Alignment.BottomCenter),
                 )
             }
@@ -3319,68 +3314,36 @@ private fun danmakuColorName(mode: Int): String = when (mode) {
  *
  * 现在改为单调显示时钟：
  *  - 只在「播放中且不缓冲」时按真实帧间隔 dt 线性推进，缓冲/暂停立即冻结；
- *  - 显示进度最多领先真实 position 800ms，即便 buffering 标志迟到也不会无限前冲；
- *  - 只有 seek/切集/跨端同步这类大跳变（>2s）或时长变化才重新锚定，
- *    400ms 刷新带来的小幅抖动一律吸收，绝不回跳。
+ *  - 显示进度只允许领先真实 position 900ms：超过后原地等待真实位置追上来，绝不回退；
+ *  - 只有三类事件允许重新锚定：首次拿到时长、时长变化、[epoch] 变化（真实 seek/切集/重建，
+ *    以及跨端同步这类大跳变），400ms 心跳与 5 秒落盘带来的小幅抖动一律吸收，不回跳。
+ */
+/** 播放进度比例：与手机端一致，直接由 400ms 心跳的 position/duration 计算，不做时间外推。 */
+private fun progressFraction(position: Long, duration: Long): Float =
+    if (duration > 0L) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f
+
+/**
+ * TV 进度条显示比例：目标值只看 400ms 心跳的真实 position（不外推、不超跑），
+ * 心跳之间用 400ms 线性动画补间，避免进度条每拍跳一格像掉帧。
+ * 缓冲/暂停时 position 停住，动画自然停在当前位置，不会回退。
  */
 @Composable
-private fun rememberSmoothProgress(
-    position: Long,
-    duration: Long,
-    playing: Boolean,
-    buffering: Boolean = false,
-): Float {
-    val latest = rememberUpdatedState(Triple(position, duration, playing && !buffering))
-    val shown = remember { mutableFloatStateOf(if (duration > 0L) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f) }
-    LaunchedEffect(Unit) {
-        var displayMs = -1L
-        var lastDur = 0L
-        var lastPos = -1L
-        var posStallMs = 0L
-        var lastFrameNanos = System.nanoTime()
-        while (true) {
-            val now = System.nanoTime()
-            val dt = ((now - lastFrameNanos) / 1_000_000L).coerceIn(0L, 100L)
-            lastFrameNanos = now
-            val (pos, dur, advance) = latest.value
-            if (dur <= 0L) {
-                displayMs = -1L
-                lastDur = 0L
-                lastPos = -1L
-                posStallMs = 0L
-                shown.value = 0f
-            } else {
-                // 首次、时长变化或大幅跳变（seek/切集/跨端同步）才重新锚定真实位置
-                if (lastDur != dur || displayMs < 0L || kotlin.math.abs(pos - displayMs) > 2_000L) {
-                    displayMs = pos
-                    lastDur = dur
-                }
-                // 心跳正常时（400ms 一拍）posStallMs 不会超过 400ms，显示最多领先 800ms；
-                // 心跳偶发漏拍/短时停超时，允许显示再按帧间隔走一小段（最多领先 5s），
-                // 避免被冻结的 pos+800ms 钉死成「视频在播、进度条不动」，也不至于空跑到片尾。
-                posStallMs = if (pos == lastPos) posStallMs + dt else 0L
-                lastPos = pos
-                val normalCeiling = (pos + 800L).coerceAtMost(dur)
-                val ceiling = if (advance && posStallMs > 1_000L) (pos + 5_000L).coerceAtMost(dur) else normalCeiling
-                displayMs = if (advance) (displayMs + dt).coerceAtMost(ceiling)
-                else displayMs.coerceAtMost(normalCeiling)
-                shown.value = (displayMs.toFloat() / dur).coerceIn(0f, 1f)
-            }
-            withFrameNanos { }
-        }
-    }
-    return shown.value
+private fun rememberAnimatedProgress(position: Long, duration: Long): Float {
+    val state = animateFloatAsState(
+        targetValue = progressFraction(position, duration),
+        animationSpec = tween(durationMillis = 400, easing = LinearEasing),
+        label = "tvProgress",
+    )
+    return state.value
 }
 
 @Composable
 private fun PersistentProgress(
     position: Long,
     duration: Long,
-    playing: Boolean,
-    buffering: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val progress = rememberSmoothProgress(position, duration, playing, buffering)
+    val progress = rememberAnimatedProgress(position, duration)
     Box(
         modifier
             .fillMaxWidth()
@@ -3400,8 +3363,6 @@ private fun PersistentProgress(
 private fun SeekBar(
     position: Long,
     duration: Long,
-    playing: Boolean,
-    buffering: Boolean,
     showRemaining: Boolean,
     onToggleRemaining: () -> Unit,
     onSeek: (Long) -> Unit,
@@ -3410,7 +3371,7 @@ private fun SeekBar(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    val progress = rememberSmoothProgress(position, duration, playing, buffering)
+    val progress = rememberAnimatedProgress(position, duration)
     val density = LocalDensity.current
     val barHeightFocused = with(density) { d(6).toPx() }
     val barHeightIdle = with(density) { d(4).toPx() }
@@ -3542,10 +3503,8 @@ private fun StartupInfoChip(label: String) {
 private fun StartupSeekBar(
     position: Long,
     duration: Long,
-    playing: Boolean,
-    buffering: Boolean,
 ) {
-    val progress = rememberSmoothProgress(position, duration, playing, buffering)
+    val progress = rememberAnimatedProgress(position, duration)
     val density = LocalDensity.current
     val barHeight = with(density) { d(4).toPx() }
     val thumbRadius = with(density) { d(4).toPx() }

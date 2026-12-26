@@ -31,6 +31,7 @@ import okio.source
 import java.io.File
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.URLEncoder
 import java.util.Locale
 
 /**
@@ -54,6 +55,8 @@ object AdbLink {
         val apkPathOnTv: String = "",
         /** 厂商安装校验策略拦截（TCL/雷鸟等），非连接或遥控失败。 */
         val installBlocked: Boolean = false,
+        /** 已通过 ADB 在电视上拉起系统安装器（等用户用遥控器确认安装）。 */
+        val installerOpened: Boolean = false,
         val message: String = "",
         val busy: Boolean = false,
         /** 安装子阶段：""=空闲，"transfer"=传输安装包，"install"=电视端安装。 */
@@ -73,6 +76,11 @@ object AdbLink {
 
     private const val PHASE_TRANSFER = "transfer"
     private const val PHASE_INSTALL = "install"
+    /** `am start` 输出中代表真正拉起失败的关键字；命中则换下一种 URI 写法重试。 */
+    private val INSTALLER_START_ERRORS = listOf(
+        "Error:", "Exception", "Permission Denial", "SecurityException",
+        "unable to resolve", "does not exist", "doesn't exist", "Activity class", "not found",
+    )
     private const val REMOTE_DIR = "/sdcard/Download/红果TV"
     /** ADB sync DATA 文件权限 0644，与 Kadb 内部 pmInstall 一致。 */
     private const val REMOTE_FILE_MODE = 420
@@ -420,6 +428,7 @@ object AdbLink {
             publish {
                 it.copy(
                     busy = true, phase = PHASE_TRANSFER, transferPercent = 0,
+                    installBlocked = false, installerOpened = false, apkPathOnTv = "",
                     transferredBytes = 0L, totalBytes = apk.length(), speedText = "",
                     message = "正在传输安装包 $apkName…",
                 )
@@ -434,7 +443,8 @@ object AdbLink {
                 if (installedVersion == localVersion && localVersion != "unknown") {
                     publish {
                         it.copy(
-                            appInstalled = true, installBlocked = false, busy = false, phase = "",
+                            appInstalled = true, installBlocked = false, installerOpened = false,
+                            busy = false, phase = "",
                             transferPercent = -1, speedText = "",
                             message = "电视已安装相同版本 $localVersion，可直接启动",
                         )
@@ -470,10 +480,11 @@ object AdbLink {
                 val res = session.shell("pm install -r -d '$remoteApk'")
                 val out = res.output.orEmpty()
                 val ok = res.exitCode == 0 && out.contains("Success", ignoreCase = true)
-                if (ok) {
+                if (ok || isTargetVersionInstalled(session, p, localVersion)) {
                     publish {
                         it.copy(
-                            appInstalled = true, installBlocked = false, busy = false, phase = "",
+                            appInstalled = true, installBlocked = false, installerOpened = false,
+                            busy = false, phase = "",
                             transferPercent = -1, message = "安装成功，正在启动红果TV…",
                         )
                     }
@@ -482,10 +493,16 @@ object AdbLink {
                 val reason = out.ifBlank { "exit=${res.exitCode}" }
                 when {
                     reason.contains("INSTALL_FAILED_VERIFICATION_FAILURE", ignoreCase = true) -> {
+                        val opened = startInstallerOnTv(session, remoteApk)
                         publish {
                             it.copy(
-                                installBlocked = true, busy = false, phase = "", transferPercent = -1,
-                                message = "ADB 安装被电视系统拦截（厂商校验策略）。APK 已放到 $remoteApk，可在电视上本地安装。",
+                                installBlocked = true, installerOpened = opened,
+                                busy = false, phase = "", transferPercent = -1,
+                                message = if (opened) {
+                                    "电视系统拦截了 ADB 安装，已在电视上打开系统安装界面，请用遥控器确认。"
+                                } else {
+                                    "ADB 安装被电视系统拦截（厂商校验策略）。APK 已放到 $remoteApk，可在电视上本地安装。"
+                                },
                             )
                         }
                         InstallOutcome.BLOCKED_BY_VENDOR
@@ -493,7 +510,8 @@ object AdbLink {
                     reason.contains("INSTALL_FAILED_ALREADY_EXISTS", ignoreCase = true) -> {
                         publish {
                             it.copy(
-                                appInstalled = true, installBlocked = false, busy = false, phase = "",
+                                appInstalled = true, installBlocked = false, installerOpened = false,
+                                busy = false, phase = "",
                                 transferPercent = -1, message = "电视已安装红果TV",
                             )
                         }
@@ -501,26 +519,34 @@ object AdbLink {
                     }
                     else -> {
                         // 少数电视不允许从 /sdcard 走 pm install，回退一次 Kadb 流式安装。
+                        // 流式安装期间保持「正在安装」态，不能退回空的传输进度条让用户以为回到起点。
                         publish {
                             it.copy(
-                                phase = PHASE_TRANSFER, transferPercent = -1,
-                                message = "本地路径安装不可用，改用流式安装…",
+                                phase = PHASE_INSTALL, transferPercent = 100, speedText = "",
+                                message = "本地路径安装不可用，正在改用流式安装…",
                             )
                         }
                         val fallbackOk = runCatching { session.install(apk) }.isSuccess
                         if (fallbackOk) {
                             publish {
                                 it.copy(
-                                    appInstalled = true, installBlocked = false, busy = false, phase = "",
+                                    appInstalled = true, installBlocked = false, installerOpened = false,
+                                    busy = false, phase = "",
                                     transferPercent = -1, message = "安装成功，正在启动红果TV…",
                                 )
                             }
                             InstallOutcome.INSTALLED
                         } else {
+                            val opened = startInstallerOnTv(session, remoteApk)
                             publish {
                                 it.copy(
-                                    installBlocked = false, busy = false, phase = "", transferPercent = -1,
-                                    message = "安装失败：${friendlyInstallReason(reason)}。APK 已放到 $remoteApk，可本地安装。",
+                                    installBlocked = false, installerOpened = opened,
+                                    busy = false, phase = "", transferPercent = -1,
+                                    message = if (opened) {
+                                        "已推送安装包并在电视上打开系统安装界面，请用遥控器确认安装。"
+                                    } else {
+                                        "安装失败：${friendlyInstallReason(reason)}。APK 已放到 $remoteApk，可本地安装。"
+                                    },
                                 )
                             }
                             InstallOutcome.FAILED
@@ -536,6 +562,104 @@ object AdbLink {
                 }
             }
         }
+    }
+
+    /**
+     * 手动在电视上重新唤起系统安装器（复用已推送到电视的 APK，无需再次传输）。
+     * 适合首次拦截后安装界面被遥控器误关、或电视端完成「允许未知来源」后重试。
+     */
+    suspend fun openInstallerOnTv(): Result<Unit> = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val session = runCatching { requireKadb() }.getOrElse { e ->
+                publish { it.copy(message = friendlyAdbError(e, "ADB 未连接，请先连接电视")) }
+                return@withLock Result.failure(e)
+            }
+            val path = _status.value.apkPathOnTv
+            if (path.isBlank()) {
+                publish { it.copy(message = "还没有推送安装包，请先点「推送并安装」") }
+                return@withLock Result.failure(IllegalStateException("尚未推送安装包"))
+            }
+            val opened = runCatching { startInstallerOnTv(session, path) }.getOrElse { e ->
+                publish {
+                    it.copy(
+                        installerOpened = false,
+                        message = friendlyAdbError(e, "未能唤起电视安装界面，请在电视「文件管理」中打开安装包"),
+                    )
+                }
+                return@withLock Result.failure(e)
+            }
+            if (opened) {
+                publish {
+                    it.copy(
+                        installerOpened = true,
+                        message = "已在电视上打开系统安装界面，请用遥控器确认安装。",
+                    )
+                }
+            } else {
+                publish {
+                    it.copy(
+                        installerOpened = false,
+                        message = "未能唤起电视安装界面，请在电视「文件管理」中打开 $path",
+                    )
+                }
+            }
+            Result.success(Unit)
+        }
+    }
+
+    /**
+     * 校验目标版本是否真的已装到电视：个别 ROM 的 `pm install` 返回成功文本不标准，
+     * 通过 `pm path` 与版本号二次确认，避免误判失败后又走一遍流式安装。
+     */
+    private fun isTargetVersionInstalled(session: Kadb, pkg: String, expectedVersion: String): Boolean {
+        if (expectedVersion.isBlank() || expectedVersion == "unknown") return false
+        val present = runCatching { session.shell("pm path $pkg") }.getOrNull() ?: return false
+        if (present.exitCode != 0 || present.output.isBlank()) return false
+        val version = runCatching {
+            session.shell("dumpsys package $pkg").output.lineSequence()
+                .firstOrNull { it.contains("versionName=") }
+                ?.substringAfter("versionName=")?.trim().orEmpty()
+        }.getOrDefault("")
+        return version == expectedVersion ||
+            version.replace(Regex("[^A-Za-z0-9._-]"), "_") == expectedVersion
+    }
+
+    /**
+     * 在电视上使用系统 PackageInstaller 打开已推送的 APK（与局域网收到安装包时一致，由用户遥控确认）。
+     *
+     * 依次尝试三种写法，适配不同 Android TV 版本对 file:// 与 content:// 的限制：
+     * 1. ACTION_VIEW + file://（多数电视 / 老系统安装器直接接受）
+     * 2. ExternalStorage DocumentsProvider 的 content:// + 读权限授权（Android 7+ 更稳）
+     * 3. 旧版 ACTION_INSTALL_PACKAGE + file://
+     */
+    private fun startInstallerOnTv(session: Kadb, remoteApk: String): Boolean {
+        val mime = "application/vnd.android.package-archive"
+        val fileUri = "file://$remoteApk"
+        val docUri = externalStorageDocUri(remoteApk)
+        val commands = listOf(
+            "am start -a android.intent.action.VIEW -d '$fileUri' -t $mime",
+            "am start -a android.intent.action.VIEW -d '$docUri' -t $mime --grant-read-uri-permission",
+            "am start -a android.intent.action.INSTALL_PACKAGE -d '$fileUri'",
+        )
+        for (cmd in commands) {
+            val res = runCatching { session.shell(cmd) }.getOrNull() ?: continue
+            val out = listOfNotNull(res.output, res.errorOutput).joinToString("\n").trim()
+            val failed = res.exitCode != 0 || INSTALLER_START_ERRORS.any { out.contains(it, ignoreCase = true) }
+            if (!failed && (out.contains("Starting:", ignoreCase = true) ||
+                    out.contains("Activity not started", ignoreCase = true))
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /** `/sdcard/Download/红果TV/x.apk` → `content://com.android.externalstorage.documents/document/primary%3ADownload%2F...`。 */
+    private fun externalStorageDocUri(remoteApk: String): String {
+        val relative = remoteApk.removePrefix("/sdcard/").removePrefix("/storage/emulated/0/")
+        val docId = "primary:$relative"
+        val encoded = URLEncoder.encode(docId, "UTF-8").replace("+", "%20")
+        return "content://com.android.externalstorage.documents/document/$encoded"
     }
 
     /** 启动电视上已安装的红果TV。 */

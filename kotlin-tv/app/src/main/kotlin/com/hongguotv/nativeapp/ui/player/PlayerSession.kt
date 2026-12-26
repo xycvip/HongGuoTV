@@ -47,6 +47,8 @@ import com.hongguotv.core.RemoteVideo
 import com.hongguotv.core.StreamInfo
 import com.hongguotv.core.PlaybackQuality
 import com.hongguotv.core.Series
+import com.hongguotv.core.WeakNetworkDetector
+import com.hongguotv.core.WeakNetworkPolicy
 import com.hongguotv.core.VideoFrameMode
 import com.hongguotv.core.VideoRotation
 import com.hongguotv.core.VideoRotation.Companion.next
@@ -257,6 +259,7 @@ class PlayerSession(
     private var firstFrameSettleAt = 0L
     var position by mutableLongStateOf(0L)
         private set
+
     var duration by mutableLongStateOf(0L)
         private set
 
@@ -955,7 +958,33 @@ class PlayerSession(
      */
     private var recoveryToken = 0
 
-    private val effectiveQuality: Int get() = qualityOverride ?: library.maxQuality
+    /**
+     * 弱网自动降档的清晰度上限（0=不限制），与解码降档 [qualityOverride] 独立叠加取更低档；
+     * 可跨集保留，网络恢复后自动释放。
+     * 仅当默认清晰度是「自动」时启用；固定某个档位由用户说了算，不自动降。
+     */
+    @Volatile private var weakNetQualityCap = WeakNetworkPolicy.CAP_NONE
+    private val weakNetDetector = WeakNetworkDetector()
+    /** 平滑后的实测下载带宽（bps）。 */
+    private var weakNetSmoothedBps = 0L
+    /** 最近一条原始样本带宽（bps）：升档比平滑值更敏感，二者取大作为恢复证据。 */
+    @Volatile private var weakNetRawBps = 0L
+    /** 最近一次采用样本的墙钟时刻（与 RemoteVideo.lastDownloadAtMs 同口径）。 */
+    private var weakNetSampleWallMs = 0L
+    private var weakNetConsumedSampleAtMs = 0L
+    private var weakNetLastApplyAtMs = 0L
+    /** 降档后主动测速：没有自然下载样本时由它来抢带宽证据。 */
+    private var weakNetProbeJob: Job? = null
+    private var weakNetLastProbeAtMs = 0L
+    private var weakNetBufferStartAtMs = 0L
+    private var weakNetBufferWindowAtMs = 0L
+    private var weakNetBufferEvents = 0
+    private var weakNetBufferedTotalMs = 0L
+    /** 弱网换档时暂存给 [prepareNormal] 的加载文案，避免被「正在解析第 N 集」覆盖。 */
+    @Volatile private var pendingPrepareLabel: String? = null
+
+    private val effectiveQuality: Int get() =
+        WeakNetworkPolicy.effectiveQuality(qualityOverride ?: library.maxQuality, weakNetQualityCap)
 
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -1093,12 +1122,17 @@ class PlayerSession(
             when (playbackState) {
                 Player.STATE_BUFFERING -> {
                     buffering = true
+                    // 已出首帧后的再次缓冲才计入弱网重缓冲统计（切集/冷起播本身不算）。
+                    if (firstFrameReady && owner.playWhenReady && weakNetBufferStartAtMs == 0L) {
+                        weakNetBufferStartAtMs = SystemClock.elapsedRealtime()
+                    }
                     // 已经出过首帧后的再次缓冲（典型是拉进度 seek）：绝不能沿用「正在切换第 N 集」。
                     if (firstFrameReady) clearSwitchLoadingLabel()
                 }
                 Player.STATE_READY -> {
                     buffering = false
                     ready = true
+                    recordWeakNetworkBufferResume()
                     clearSwitchLoadingLabel()
                     // 首帧回调丢失兜底：READY 且视频轨已就绪、feed 画面层已绑定时撤掉封面。
                     // 放在 downgrading 等提前 return 之前，弱网/降档路径同样能救回画面。
@@ -2079,7 +2113,7 @@ class PlayerSession(
         }
     }
 
-    fun prepare(targetIndex: Int, startMs: Long) {
+    fun prepare(targetIndex: Int, startMs: Long, forceNormal: Boolean = false) {
         if (released) return
         if (targetIndex !in episodes.indices) return
         // 帧停滞看门狗按「当前集」计时：新一轮 prepare 必须先清零旧集最后一帧时间戳，
@@ -2131,27 +2165,27 @@ class PlayerSession(
         // 17:19 弱网日志 8 次 AUX_PROMOTE 有 7 次 firstFrameReady=false、state=BUFFERING，
         // 正是因为 AUX_READY 只代表开始拉首块、不代表首帧已出。先冻结旧主把带宽让给目标槽，
         // 等真正解出首帧再主备互换，切过去直接出画（强网同样等，彻底 0 缓冲）。
-        if (startMs == 0L && auxPreloadEnabled &&
+        if (!forceNormal && startMs == 0L && auxPreloadEnabled &&
             auxSlotAwaitingFirstFrame(targetIndex) &&
             tryTakeOverPendingAux(targetIndex, startMs, awaitFirstFrame = true)
         ) {
             return
         }
         // 第二层相邻集预渲染命中（对齐官方 f/g 主备互换）：直接晋升预渲染槽，零取流零缓冲。
-        if (startMs == 0L && auxPreloadEnabled && tryPromotePreload(targetIndex)) {
+        if (!forceNormal && startMs == 0L && auxPreloadEnabled && tryPromotePreload(targetIndex)) {
             return
         }
         // 回切命中已播池（上一集暂停实例）：pull + resume，零取流零缓冲。
-        if (startMs == 0L && auxPreloadEnabled && tryResumeShared(targetIndex, startMs)) {
+        if (!forceNormal && startMs == 0L && auxPreloadEnabled && tryResumeShared(targetIndex, startMs)) {
             return
         }
         // 极端连切：目标集的邻槽还在解析（尚未 setMediaSource）时接管等待，不取消重解析；
         // 等槽把媒体源挂上后仍走主备互换（期间旧主暂停但保留画面）。
-        if (startMs == 0L && auxPreloadEnabled && tryTakeOverPendingAux(targetIndex, startMs)) {
+        if (!forceNormal && startMs == 0L && auxPreloadEnabled && tryTakeOverPendingAux(targetIndex, startMs)) {
             return
         }
         // 目标正是同一播放器 playlist 里预载好的下一集，直接前进，不重建。
-        if (startMs == 0L && switchToQueued(targetIndex)) {
+        if (!forceNormal && startMs == 0L && switchToQueued(targetIndex)) {
             loadControl.endFastStart()
             return
         }
@@ -2185,6 +2219,12 @@ class PlayerSession(
             decodeRetries = 0
             sourceRetries = 0
             errorKind = ""
+            // 弱网档位本身跨集保留：网络仍弱时下一集直接按低档取流，避免每集都先缓冲再降。
+            // 但上一集的恢复计时与慢首块证据不跨集：新集网络恢复时从这一集重新累计稳定窗口，
+            // 不会因为上一集已跑了一部分恢复计时而提前升档，也不会被旧慢首块证据拖住恢复。
+            weakNetDetector.resetRecovery()
+            slowFirstChunkAt = 0L
+            resetWeakNetworkRuntime()
         }
         if (index != targetIndex || duration > 0 || position > 0) saveLeavingEpisode(targetIndex)
         val fromIndex = index
@@ -2208,7 +2248,8 @@ class PlayerSession(
         ready = false
         position = startMs.coerceAtLeast(0L)
         duration = 0L
-        loadingLabel = if (inflight != null) "正在切换第 ${targetIndex + 1} 集" else "正在解析第 ${targetIndex + 1} 集"
+        loadingLabel = pendingPrepareLabel?.also { pendingPrepareLabel = null }
+            ?: if (inflight != null) "正在切换第 ${targetIndex + 1} 集" else "正在解析第 ${targetIndex + 1} 集"
         loadJob?.cancel()
         stopDanmaku()
         danmakuLoaded = 0
@@ -2851,8 +2892,180 @@ class PlayerSession(
     private fun constrainedNetwork(): Boolean {
         val bps = runCatching { bandwidthMeter.bitrateEstimate }.getOrDefault(-1L)
         if (bps in 1..AUX_WEAK_NETWORK_BPS) return true
+        // 自采样本补充：DefaultBandwidthMeter 未接自定义 DataSource 时不会更新，
+        // 这里用 RemoteVideo 实测吞吐兜底，让弱网下的首块/预取收敛立即生效。
+        if (weakNetSmoothedBps in 1..AUX_WEAK_NETWORK_BPS &&
+            System.currentTimeMillis() - weakNetSampleWallMs <= AUX_SLOW_WINDOW_MS
+        ) return true
         val slowAt = slowFirstChunkAt
         return slowAt > 0L && SystemClock.elapsedRealtime() - slowAt < AUX_SLOW_WINDOW_MS
+    }
+
+    /** 弱网运行态复位：清重缓冲窗口与在途探测，不清已有档位/网络估计。 */
+    private fun resetWeakNetworkRuntime() {
+        weakNetProbeJob?.cancel()
+        weakNetProbeJob = null
+        weakNetBufferStartAtMs = 0L
+        weakNetBufferWindowAtMs = 0L
+        weakNetBufferEvents = 0
+        weakNetBufferedTotalMs = 0L
+    }
+
+    private fun resetWeakNetworkBufferWindow() {
+        weakNetBufferWindowAtMs = 0L
+        weakNetBufferEvents = 0
+        weakNetBufferedTotalMs = 0L
+    }
+
+    /** 播放中一次缓冲恢复：持续超过阈值才计为重缓冲事件，供弱网判定收紧档位。 */
+    private fun recordWeakNetworkBufferResume() {
+        val start = weakNetBufferStartAtMs
+        weakNetBufferStartAtMs = 0L
+        if (start <= 0L) return
+        val now = SystemClock.elapsedRealtime()
+        val duration = now - start
+        if (duration < WEAK_NET_REBUFFER_MIN_MS) return
+        if (weakNetBufferWindowAtMs <= 0L || now - weakNetBufferWindowAtMs > WEAK_NET_STALL_WINDOW_MS) {
+            weakNetBufferWindowAtMs = now
+            weakNetBufferEvents = 0
+            weakNetBufferedTotalMs = 0L
+        }
+        weakNetBufferEvents += 1
+        weakNetBufferedTotalMs += duration
+    }
+
+    private fun weakNetworkStalled(now: Long): Boolean {
+        if (weakNetBufferWindowAtMs <= 0L) return false
+        if (now - weakNetBufferWindowAtMs > WEAK_NET_STALL_WINDOW_MS) {
+            resetWeakNetworkBufferWindow()
+            return false
+        }
+        return weakNetBufferEvents >= WEAK_NET_REBUFFER_EVENTS ||
+            weakNetBufferedTotalMs >= WEAK_NET_BUFFER_TOTAL_MS
+    }
+
+    /** 消费主路 RemoteVideo 的最新实测下载样本，按样本大小加权平滑带宽。 */
+    private fun sampleWeakNetwork() {
+        val video = remote ?: return
+        val at = video.lastDownloadAtMs
+        if (at <= weakNetConsumedSampleAtMs) return
+        weakNetConsumedSampleAtMs = at
+        val bytes = video.lastDownloadBytes
+        val bps = video.lastDownloadBps
+        if (bps <= 0L || bytes < 32 * 1024) return
+        val alpha = if (bytes >= 256 * 1024) 0.45 else 0.25
+        weakNetRawBps = bps
+        weakNetSmoothedBps = if (weakNetSmoothedBps <= 0L) bps
+        else (weakNetSmoothedBps * (1.0 - alpha) + bps * alpha).toLong()
+        weakNetSampleWallMs = at
+    }
+
+    /**
+     * 弱网判定与自动降档（400ms 心跳驱动），仅在默认清晰度为「自动」时生效：
+     * - 新鲜实测带宽按档位映射清晰度上限；无样本但首块超慢时用保守兜底值；
+     * - 播放中持续重缓冲且带宽本身不足时再收紧一档；
+     * - 降档 1.2s 确认；升档/恢复：有新样本直接按证据升（带 30% 余量），
+     *   没有新样本时靠稳定播放逐档恢复，每档 6s；
+     * - 暂停时冻结计时（不清零也不推进）；已降档且无自然下载样本时主动测速抢证据。
+     */
+    private fun maybeAutoAdjustQualityForWeakNetwork() {
+        if (released || !error.isNullOrEmpty()) return
+        val exo = player ?: return
+        if (loadJob?.isActive == true || switchingTo >= 0) return
+        if (remote == null) return
+        val now = SystemClock.elapsedRealtime()
+        val wallNow = System.currentTimeMillis()
+        if (!exo.playWhenReady) {
+            // 用户暂停是主动行为，不是网络不稳的证据：冻结计时，继续播放后接着累计。
+            weakNetDetector.onTick(now, 0L, false, paused = true)
+            return
+        }
+        val autoQuality = PlaybackQuality.normalize(library.maxQuality) == PlaybackQuality.AUTO_HIGH
+        if (!autoQuality) {
+            // 固定清晰度由用户说了算：不自动降档；若此前在自动档降过档，这里顺手释放。
+            weakNetDetector.reset()
+            if (weakNetQualityCap > WeakNetworkPolicy.CAP_NONE) {
+                applyWeakNetCap(WeakNetworkPolicy.CAP_NONE, 0L)
+            }
+            return
+        }
+        val sampleFresh = weakNetSmoothedBps > 0L && weakNetSampleWallMs > 0L &&
+            wallNow - weakNetSampleWallMs <= WEAK_NET_SAMPLE_FRESH_MS
+        val slowFresh = slowFirstChunkAt > 0L && now - slowFirstChunkAt < AUX_SLOW_WINDOW_MS
+        val steadyPlay = !buffering && exo.playbackState == Player.STATE_READY &&
+            runCatching { exo.isPlaying }.getOrDefault(false)
+        var freshEvidence = false
+        val bps = when {
+            sampleFresh -> {
+                freshEvidence = true
+                // 升档对证据更敏感：原始样本与平滑值取大，网络一恢复就能尽快升回。
+                maxOf(weakNetSmoothedBps, weakNetRawBps)
+            }
+            slowFresh -> WeakNetworkPolicy.SLOW_CHUNK_FALLBACK_BPS
+            weakNetQualityCap > WeakNetworkPolicy.CAP_NONE -> {
+                if (steadyPlay) {
+                    // 稳定播放且无新样本：按逐档恢复窗口推断网络已恢复。
+                    WeakNetworkPolicy.BANDWIDTH_720_BPS
+                } else {
+                    // 缓冲打断恢复计时，避免缓冲恢复后拿着旧时间直接升档。
+                    weakNetDetector.onTick(now, 0L, true)
+                    return
+                }
+            }
+            else -> return // 未降档且无新鲜带宽证据：保持现状。
+        }
+        if (now - weakNetLastApplyAtMs < WEAK_NET_APPLY_COOLDOWN_MS) return
+        val cap = weakNetDetector.onTick(now, bps, weakNetworkStalled(now), freshSample = freshEvidence)
+        // 已降档但没有自然下载样本时，主动发一次小请求测速，别让恢复干等稳定窗口。
+        if (weakNetQualityCap > WeakNetworkPolicy.CAP_NONE && !sampleFresh && steadyPlay) {
+            requestWeakNetworkProbe(now)
+        }
+        if (cap == weakNetQualityCap) return
+        applyWeakNetCap(cap, bps)
+    }
+
+    /** 主动带宽探测：拿不到自然下载样本时，每 [WEAK_NET_PROBE_INTERVAL_MS] 发一次小 Range 请求。 */
+    private fun requestWeakNetworkProbe(now: Long) {
+        if (weakNetProbeJob?.isActive == true) return
+        if (now - weakNetLastProbeAtMs < WEAK_NET_PROBE_INTERVAL_MS) return
+        val video = remote ?: return
+        weakNetLastProbeAtMs = now
+        weakNetProbeJob = scope.launch(Dispatchers.IO) {
+            val bps = runCatching { video.probeBandwidth(WEAK_NET_PROBE_BYTES) }.getOrDefault(0L)
+            if (bps > 0L) {
+                PlaybackDiagnostics.event("WEAK_NET_PROBE", "bandwidth probe", mapOf(
+                    "bps" to bps, "cap" to weakNetQualityCap, "episodeIndex" to index,
+                ))
+            }
+        }
+    }
+
+    /** 应用弱网档位上限：记录诊断、在档位变化时按原进度重建当前集。 */
+    private fun applyWeakNetCap(cap: Int, bps: Long) {
+        val before = effectiveQuality
+        weakNetQualityCap = cap
+        weakNetLastApplyAtMs = SystemClock.elapsedRealtime()
+        resetWeakNetworkBufferWindow()
+        val after = effectiveQuality
+        PlaybackDiagnostics.event("WEAK_NET_QUALITY", if (cap > 0) "weak network cap applied" else "weak network cap released", mapOf(
+            "cap" to cap, "bandwidthBps" to bps, "smoothedBps" to weakNetSmoothedBps,
+            "fromQuality" to before, "toQuality" to after,
+            "episodeIndex" to index, "positionMs" to position,
+        ))
+        if (before == after) return
+        val resumeAt = (runCatching { player?.currentPosition }.getOrNull() ?: position).coerceAtLeast(0L)
+        position = resumeAt
+        pendingPrepareLabel = if (cap > 0) {
+            "当前网络较慢，已自动切换到 ${PlaybackQuality.label(after)}"
+        } else {
+            "网络已恢复，正在切换清晰度"
+        }
+        // 旧清晰度的预解析/邻槽/共享池/队列全部作废，避免切下一集时又命中高码率流。
+        if (auxPreloadEnabled) resetAuxForNavigate()
+        clearAuxPreparedCache()
+        clearSharePool()
+        discardQueue()
+        prepare(index, resumeAt, forceNormal = true)
     }
 
     /** 完全首帧优先：弱网邻槽只取 64KB、强网 256KB，够解出第 0 帧即可，绝不为缓冲多下一字节。 */
@@ -4284,7 +4497,13 @@ class PlayerSession(
             val actualIndex = exo.currentMediaItem?.mediaId?.let(episodes::indexOf) ?: -1
             if (actualIndex >= 0 && actualIndex != index) applyEpisodeTransition(actualIndex)
         }
-        networkMbps = runCatching { bandwidthMeter.bitrateEstimate / 1_000_000f }.getOrDefault(0f)
+        sampleWeakNetwork()
+        networkMbps = if (weakNetSmoothedBps > 0L) {
+            weakNetSmoothedBps / 1_000_000f
+        } else {
+            runCatching { bandwidthMeter.bitrateEstimate / 1_000_000f }.getOrDefault(0f)
+        }
+        maybeAutoAdjustQualityForWeakNetwork()
         // STATE_READY 只来一次：若那一刻时长/集号还没就绪，弹幕会整集静默。
         // 每 400ms 的刷新顺带补一次启动，失败也能自愈。
         if (danmakuEnabled && danmakuLoader == null && duration > 0L &&
@@ -4802,6 +5021,7 @@ class PlayerSession(
             nonAlignedDowngraded = false
             autoDowngraded = false
             qualityOverride = null
+            resetWeakNetworkRuntime()
             error = null
             settleWatchTime() // 旧季账本结算，新季起播后重新计时
             series = detail.series
@@ -4900,6 +5120,7 @@ class PlayerSession(
         // 不影响「切回同一部剧保持暂停」的补丁（在首页切剧 effect 里处理）。
         pauseAfterAsyncReady = false
         qualityOverride = null
+        resetWeakNetworkRuntime()
         error = null
         settleWatchTime() // 旧剧账本结算，新剧起播后由 onIsPlaying 重新计时（归到新剧名下）
         series = next
@@ -5010,11 +5231,17 @@ class PlayerSession(
         quality = value
         library.maxQuality = value
         // 用户手动选清晰度后，之前那次自动降档就该失效。
+        // 选「自动」则弱网自动降档继续生效；选固定档位则由用户决定，不再自动降。
         qualityOverride = null
         autoDowngraded = false
         nonAlignedDowngraded = false
         failedQualityLabel = ""
         decodeRetries = 0
+        weakNetQualityCap = WeakNetworkPolicy.CAP_NONE
+        weakNetDetector.reset()
+        weakNetLastProbeAtMs = 0L
+        resetWeakNetworkRuntime()
+        pendingPrepareLabel = null
         clearAuxPreparedCache()
         prepare(index, position)
     }
@@ -5365,6 +5592,16 @@ class PlayerSession(
         const val AUX_WEAK_NETWORK_BPS = 3_000_000L
         const val AUX_SLOW_FIRST_CHUNK_MS = 2_500L
         const val AUX_SLOW_WINDOW_MS = 30_000L
+        /** 弱网自动降档：样本有效期、换档冷却、重缓冲统计窗口与阈值。 */
+        const val WEAK_NET_SAMPLE_FRESH_MS = 15_000L
+        /** 已降档且无自然下载样本时，主动测速的间隔与探测块大小（尾部 Range 小请求）。 */
+        const val WEAK_NET_PROBE_INTERVAL_MS = 8_000L
+        const val WEAK_NET_PROBE_BYTES = 256 * 1024
+        const val WEAK_NET_APPLY_COOLDOWN_MS = 4_000L
+        const val WEAK_NET_REBUFFER_MIN_MS = 700L
+        const val WEAK_NET_STALL_WINDOW_MS = 20_000L
+        const val WEAK_NET_REBUFFER_EVENTS = 2
+        const val WEAK_NET_BUFFER_TOTAL_MS = 3_000L
         /** 弱网下等邻槽首帧就绪再起 +2 深预取的上限。 */
         const val AUX_WEAK_ADJ_WAIT_MS = 6_000L
 

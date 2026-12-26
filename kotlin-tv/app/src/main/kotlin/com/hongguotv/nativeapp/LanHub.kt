@@ -6,6 +6,11 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
@@ -96,6 +101,11 @@ class LanHub private constructor(private val app: Context) {
 
     private var discovery: LanDiscovery? = null
     private var node: LanNode? = null
+    /** 当前 node / discovery 实际绑定的本机 IPv4；用于发现网络切换后旧地址失效。 */
+    @Volatile private var boundAddress: String = ""
+    /** 监听系统网络变化，Wi-Fi 切换 / 续租 / 断开时及时刷新本机 IP 或停掉局域网通道。 */
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private val networkRefreshTask = Runnable { refreshLanAddress() }
     private var multicastLock: WifiManager.MulticastLock? = null
     /** 有在途文件传输或后台仍连着电视时持有，防止 CPU / Wi-Fi 休眠打断心跳与文件流。 */
     private val transferLock = Any()
@@ -181,7 +191,9 @@ class LanHub private constructor(private val app: Context) {
             instance ?: LanHub(app.applicationContext).also { instance = it }
         }
         /** 诊断用版本号：确认真机装的是本轮局域网状态机修复后的包。 */
-        private const val APP_LAN_VERSION = "lan-2026-12-24-v12"
+        private const val APP_LAN_VERSION = "lan-2026-12-26-v13"
+        /** 系统网络回调防抖：换 Wi-Fi 常连续触发可用/能力/地址回调，合并为一次地址校准。 */
+        private const val NETWORK_REFRESH_DEBOUNCE_MS = 350L
         /** 已确认在同一子网仍连不上时的统一文案：底层 socket 异常只写日志，不进 UI。 */
         private const val LAN_CONNECT_FAILED_TEXT = "连不上这台电视，请确认电视已打开「互联」"
         /** 目标 IP 与本机当前 Wi-Fi 不同子网时的明确提示，不再发起无意义的 TCP 连接。 */
@@ -257,12 +269,96 @@ class LanHub private constructor(private val app: Context) {
         if (started) restart()
     }
 
-    /** App 回前台：启动发现与连接。 */
-    fun start() {
-        if (started) return
-        val address = LanProtocol.primaryLanAddress()
+    /**
+     * 当前真正承载局域网业务的本机 IPv4：
+     * 只认系统活跃网络且传输类型为 Wi-Fi / 有线，并读该网络当前分配的地址。
+     * 不直接用网卡枚举，避免切到移动数据后仍读到旧 Wi-Fi 网卡 / 历史租约，或把蜂窝内网地址当作局域网 IP。
+     */
+    private fun detectLanAddress(): Inet4Address? {
+        val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return LanProtocol.primaryLanAddress()
+        val network = runCatching { cm.activeNetwork }.getOrNull() ?: return null
+        val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull() ?: return null
+        val isLanTransport = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        if (!isLanTransport) return null
+        return runCatching {
+            cm.getLinkProperties(network)?.linkAddresses
+                ?.map { it.address }
+                ?.filterIsInstance<Inet4Address>()
+                ?.firstOrNull { it.isSiteLocalAddress }
+        }.getOrNull()
+    }
+
+    /** 注册系统网络回调（只注册一次），回调里防抖后重算局域网地址。 */
+    private fun ensureNetworkCallback() {
+        if (networkCallback != null) return
+        val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) = scheduleNetworkRefresh()
+
+            override fun onLost(network: Network) = scheduleNetworkRefresh()
+
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = scheduleNetworkRefresh()
+
+            override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) = scheduleNetworkRefresh()
+        }
+        val ok = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                cm.registerDefaultNetworkCallback(cb)
+            } else {
+                cm.registerNetworkCallback(NetworkRequest.Builder().build(), cb)
+            }
+        }.isSuccess
+        if (ok) networkCallback = cb
+    }
+
+    /** 网络变化可能连续回调多次（可用 / 能力 / 地址），合并成一次刷新，避免反复重启通道。 */
+    private fun scheduleNetworkRefresh() {
+        main.removeCallbacks(networkRefreshTask)
+        main.postDelayed(networkRefreshTask, NETWORK_REFRESH_DEBOUNCE_MS)
+    }
+
+    /** 按系统当前活跃网络校准本机 IP：地址变化则重启通道；无局域网则清空地址并停掉广播。 */
+    private fun refreshLanAddress() {
+        val address = detectLanAddress()
+        val next = address?.hostAddress.orEmpty()
+        if (!started) {
+            if (stateFlow.value.selfAddress != next) {
+                update { it.copy(selfAddress = next) }
+            }
+            if (address != null && !backgroundIdle) start()
+            return
+        }
+        if (next == boundAddress) {
+            if (stateFlow.value.selfAddress != next) update { it.copy(selfAddress = next) }
+            return
+        }
+        logLan("network changed old=${boundAddress.ifBlank { "null" }} new=${next.ifBlank { "null" }}")
         if (address == null) {
-            update { it.copy(available = false, message = "未检测到 Wi-Fi / 网线局域网，请连接同一网络") }
+            stop()
+            update { it.copy(available = false, selfAddress = "", message = "未检测到 Wi-Fi / 网线局域网，请连接同一网络") }
+        } else {
+            restart()
+        }
+    }
+
+    /** App 回前台 / 进入互联页：启动发现与连接；网络已切换时按新地址重建。 */
+    fun start() {
+        ensureNetworkCallback()
+        var address = detectLanAddress()
+        if (started) {
+            val next = address?.hostAddress.orEmpty()
+            if (next == boundAddress) {
+                if (stateFlow.value.selfAddress != next) update { it.copy(selfAddress = next) }
+                return
+            }
+            logLan("start: network changed old=${boundAddress.ifBlank { "null" }} new=${next.ifBlank { "null" }}")
+            stop()
+            address = detectLanAddress()
+        }
+        if (address == null) {
+            update { it.copy(available = false, selfAddress = "", message = "未检测到 Wi-Fi / 网线局域网，请连接同一网络") }
             return
         }
         started = true
@@ -298,6 +394,7 @@ class LanHub private constructor(private val app: Context) {
             n.setPongTimeoutMs(if (backgroundIdle) BACKGROUND_PONG_TIMEOUT_MS else LanProtocol.PONG_TIMEOUT_MS)
             node = n
             discovery = d
+            boundAddress = address.hostAddress.orEmpty()
             cancelPairMessageTask()
             update {
                 it.copy(
@@ -319,6 +416,7 @@ class LanHub private constructor(private val app: Context) {
         } catch (e: Exception) {
             // 启动失败要允许下次回前台重试，不能把 started 永久卡在 true。
             started = false
+            boundAddress = ""
             runCatching { multicastLock?.takeIf { it.isHeld }?.release() }
             multicastLock = null
             update { it.copy(available = false, message = "局域网通道启动失败，请确认已连接 Wi-Fi") }
@@ -421,9 +519,11 @@ class LanHub private constructor(private val app: Context) {
         if (started) logLan("stop connected=${stateFlow.value.connected?.id ?: "null"}")
         started = false
         backgroundReconnectUntil = 0L
+        boundAddress = ""
         main.removeCallbacks(reportTick)
         main.removeCallbacks(reconnectTick)
         main.removeCallbacks(syncTick)
+        main.removeCallbacks(networkRefreshTask)
         clearTransientPeerState()
         runCatching { discovery?.close() }
         runCatching { node?.close() }
@@ -443,7 +543,7 @@ class LanHub private constructor(private val app: Context) {
         }
         transfers.clear()
         syncTransferLocks()
-        update { it.copy(available = false, connected = null, pin = "", devices = emptyList(), remotePlayback = null, homeResume = null) }
+        update { it.copy(available = false, selfAddress = "", connected = null, pin = "", devices = emptyList(), remotePlayback = null, homeResume = null) }
     }
 
     fun restart() {
@@ -762,6 +862,7 @@ class LanHub private constructor(private val app: Context) {
     }
 
     private fun clearTransientPeerState() {
+        LanPrefs.peerWatchStats = false
         pendingHandoff?.let { main.removeCallbacks(it.ackRunnable) }
         pendingHandoff = null
         clearTransferStatusRunnable?.let { main.removeCallbacks(it) }
@@ -938,7 +1039,14 @@ class LanHub private constructor(private val app: Context) {
             clearSyncSendFailure()
             // 手动点同步顺带请对端回发一份：否则只有本机 → 对端单向，
             // 对端刚播的历史要等它自己也点一次或下一轮自动同步才回来。
-            if (askReply) node?.send(peer.id, LanProtocol.Type.SYNC_REQUEST, JSONObject())
+            // 同时把本端「同步观看统计」意愿带给对端，电视端无开关入口也能按此回发统计。
+            if (askReply) {
+                node?.send(
+                    peer.id,
+                    LanProtocol.Type.SYNC_REQUEST,
+                    JSONObject().put("watchStats", LanPrefs.syncWatchStats || LanPrefs.peerWatchStats),
+                )
+            }
         }
     }
 
@@ -1036,6 +1144,8 @@ class LanHub private constructor(private val app: Context) {
                 LanProtocol.Type.SYNC_REQUEST -> {
                     // 对端点了「同步」：回发本机资料，但不再请求回发，避免来回打乒乓。
                     // 即使本机 autoSync 关闭也响应，因为这是对端显式发起的一次同步。
+                    // 对端随请求携带其「同步观看统计」开关，回包沿用该意愿（手机开启即可拉回电视统计）。
+                    LanPrefs.peerWatchStats = data.optBoolean("watchStats")
                     sendSync(peer, manual = true, askReply = false)
                 }
                 LanProtocol.Type.FILE_OFFER -> {
@@ -1240,6 +1350,8 @@ class LanHub private constructor(private val app: Context) {
     }
 
     private fun applyRemoteSync(data: JSONObject) {
+        // 记录对端本轮同步是否开启观看统计（供回包协商），合并时 AppViewModel 亦按包内标记判断。
+        LanPrefs.peerWatchStats = data.optBoolean("watchStats")
         // 合并可能涉及数千条收藏/历史/观看时长，放后台线程，避免卡 UI。
         val run = {
             Thread({
