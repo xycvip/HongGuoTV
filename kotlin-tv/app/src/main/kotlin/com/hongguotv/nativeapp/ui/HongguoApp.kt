@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -434,9 +435,15 @@ fun HongguoApp(vm: AppViewModel) {
     LaunchedEffect(state.lanOpen) {
         val open = state.lanOpen ?: return@LaunchedEffect
         vm.consumeLanOpen()
-        // 同剧同集已在播放页（如手机接回后手动流转回电视）：直接复用会话 seek+play，
+        val current = route
+        // 推荐放映第一层/第二层仍带启动候选池时，流转必须退出放映态并重建普通会话：
+        // 不能复用当前会话，否则 introLayer/startupMode 还停在第一层，进度心跳也会留在旧会话。
+        val inStartupPlayback = current is Route.Player && current.startupCandidates.isNotEmpty()
+        // 普通播放页内同剧同集（如手机接回后手动流转回电视）：直接复用会话 seek+play，
         // 避免只重设 route 而 remember(series.id) 不重建导致流转不动。
-        if (!vm.applyHandoffToActivePlayer(open.series.id, open.episodeIndex, open.positionMs)) {
+        val reused = !inStartupPlayback && current is Route.Player &&
+            vm.applyHandoffToActivePlayer(open.series.id, open.episodeIndex, open.positionMs)
+        if (!reused) {
             route = Route.Player(
                 open.series, open.episodes, open.episodeIndex, open.positionMs,
                 handoffNonce = open.nonce,
@@ -915,8 +922,8 @@ private fun PlayerRoute(
     // 用 firstFrameReady（onRenderedFirstFrame 置位）而不是 ready/route 提交——后者在首集
     // 还在解析地址时就已成立，预热会挤进同一把 JS 闸门，正是「标签切过去视频跟不上」的根因。
     // 带 startupCandidates 才算启动放映；普通点剧进来不触发。只烧一次，避免切剧/换集重跑。
-    var startupWarmed by remember(route.series.id) { mutableStateOf(false) }
-    LaunchedEffect(session.firstFrameReady) {
+    var startupWarmed by remember(route.series.id, route.handoffNonce) { mutableStateOf(false) }
+    LaunchedEffect(session, session.firstFrameReady) {
         if (!startupWarmed && session.firstFrameReady && route.startupCandidates.isNotEmpty()) {
             startupWarmed = true
             vm.notifyStartupPlaybackReady()
@@ -927,7 +934,7 @@ private fun PlayerRoute(
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { session.onAppBackground() }
     LifecycleEventEffect(Lifecycle.Event.ON_START) { session.onAppForeground() }
     // 定时关闭·暂停播放：到点落到当前播放器会话（切剧/跨季后这里会指向新 session）。
-    LaunchedEffect(Unit) {
+    LaunchedEffect(session) {
         vm.sleepFire.collect { action ->
             if (action == com.hongguotv.nativeapp.ui.data.SleepAction.PAUSE) {
                 session.pause()
@@ -935,6 +942,9 @@ private fun PlayerRoute(
             }
         }
     }
+    // key(session)：流转/重建会话时整棵播放页子树连同心跳、手势、导览层状态一起重建，
+    // 避免 LaunchedEffect(Unit)/pointerInput(Unit)/remember 继续捕获已释放的旧会话。
+    key(session) {
     PlayerScreen(
         session = session,
         warmPool = warmPool,
@@ -984,6 +994,7 @@ private fun PlayerRoute(
         },
         isSeriesReserved = { seriesId -> vm.isReservedFor(seriesId) },
     )
+    }
 }
 
 @Composable

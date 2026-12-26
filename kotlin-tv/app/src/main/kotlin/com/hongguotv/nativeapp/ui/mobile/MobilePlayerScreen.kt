@@ -300,14 +300,16 @@ fun MobilePlayerScreen(
     }
     // 点剧名进详情覆盖层：静默暂停并落盘（session 留在后台、不销毁），关闭后原样续播。
     // 不用 session.pause() 的界面态：覆盖层全屏遮住播放页，这里只管播放器本身。
-    LaunchedEffect(detailOverlayOpen) {
+    LaunchedEffect(session, detailOverlayOpen) {
         if (detailOverlayOpen) {
             session.pauseAndSave()
         } else {
             session.play()
         }
     }
-    LaunchedEffect(Unit) {
+    // 心跳必须绑定当前 session：流转导致会话替换时 LaunchedEffect(Unit) 不会重启，
+    // 否则会一直刷新已释放的旧会话，进度条停在旧位置不动。
+    LaunchedEffect(session) {
         while (true) {
             runCatching { session.refreshPosition() }
             delay(350)
@@ -325,7 +327,7 @@ fun MobilePlayerScreen(
         if (!inPictureInPicture) session.onAppBackground()
     }
     LifecycleEventEffect(Lifecycle.Event.ON_START) { session.onAppForeground() }
-    LaunchedEffect(Unit) {
+    LaunchedEffect(session) {
         vm.sleepFire.collect { action ->
             if (action == SleepAction.PAUSE) {
                 session.pauseAndSave()
@@ -430,7 +432,7 @@ fun MobilePlayerScreen(
             }
         }
     }
-    LaunchedEffect(backgroundPlayback) {
+    LaunchedEffect(session, backgroundPlayback) {
         if (!backgroundPlayback) {
             BackgroundPlaybackService.stop()
             return@LaunchedEffect
@@ -3146,8 +3148,8 @@ private fun ColumnScope.EpisodePickerSheet(
     onPicked: () -> Unit,
 ) {
     // 打开面板时按需拉系列季列表；关闭时清掉预览季，下次打开回到当前播放季。
-    LaunchedEffect(Unit) { session.loadSeasons() }
-    DisposableEffect(Unit) { onDispose { session.clearPanelPreview() } }
+    LaunchedEffect(session) { session.loadSeasons() }
+    DisposableEffect(session) { onDispose { session.clearPanelPreview() } }
 
     val previewEntry = session.panelEntry
     val isPreviewing = previewEntry != null

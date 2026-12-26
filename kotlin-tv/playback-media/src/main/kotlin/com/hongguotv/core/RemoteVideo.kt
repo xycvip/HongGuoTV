@@ -8,6 +8,7 @@ import java.io.Closeable
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** 脚本未返回 referer 时的兜底值，保持改动前行为。 */
 private const val DEFAULT_REFERER = "https://novel.snssdk.com/"
@@ -38,6 +39,8 @@ class RemoteVideo(
 ): Closeable {
     private var aheadBytes: Long = aheadBytes
     @Volatile private var closed=false
+    /** close 幂等：会话释放/切集/取消任务等多条清理路径可能重复关闭同一条流。 */
+    private val closeGuard = AtomicBoolean(false)
     /** 后台预读暂停开关：流被暂停/存入已播池/切走后停读，避免多个 8~32MB 预读同时吃满带宽。 */
     @Volatile private var aheadPaused=false
     /** 正在进行的预读请求；pauseAhead 时立即取消，不等它下完一整个 512KB。 */
@@ -532,9 +535,16 @@ class RemoteVideo(
         }
     }
     override fun close() {
+        // 多路径清理（主播放器/邻槽/已播池/取消协程）可能同时调用 close：
+        // 只有第一条路径真正拆资源，后续调用直接返回，避免重复 cancel/close 干扰已移交的调用。
+        if (!closeGuard.compareAndSet(false, true)) return
         synchronized(lock) { closed=true; lock.notifyAll() }
         aheadThread?.interrupt()
-        synchronized(calls) { closed=true; calls.toList().forEach { it.cancel() }; calls.clear() }
+        synchronized(calls) {
+            closed=true
+            calls.toList().forEach { runCatching { it.cancel() } }
+            calls.clear()
+        }
         runCatching { localRaf?.close() }
         localRaf = null
     }

@@ -17,6 +17,38 @@ class LanModelsTest {
         assertEquals(pb, parsed)
     }
 
+    @Test fun playbackActualVolumeRoundTrip() {
+        val pb = LanModels.Playback(volume = 47, volumeLevel = 7, volumeMax = 15)
+        val parsed = LanModels.Playback.fromJson(JSONObject(pb.toJson().toString()))
+        assertEquals(47, parsed.volume)
+        assertEquals(7, parsed.volumeLevel)
+        assertEquals(15, parsed.volumeMax)
+        // 老电视只报百分比时，档位字段保持未知，手机端回退到百分比显示。
+        val legacy = LanModels.Playback.fromJson(JSONObject().put("volume", 30))
+        assertEquals(30, legacy.volume)
+        assertEquals(-1, legacy.volumeLevel)
+        assertEquals(0, legacy.volumeMax)
+        // 异常/超大档位字段直接丢弃，避免对端报文污染本地显示与滑条范围。
+        val bogus = LanModels.Playback.fromJson(JSONObject()
+            .put("volume", 50).put("volumeLevel", 99999).put("volumeMax", 5000))
+        assertEquals(-1, bogus.volumeLevel)
+        assertEquals(0, bogus.volumeMax)
+    }
+
+    @Test fun volumeLevelPercentConversionRoundTrip() {
+        // 常见电视音量档位（15 档 / 100 档）下，档位 → 百分比 → 档位都能精确还原，
+        // 保证手机端 ±1 微调在真实系统刻度上就是 ±1 档。
+        for (max in listOf(1, 15, 30, 100)) {
+            for (level in 0..max) {
+                val percent = LanModels.volumePercent(level, max)
+                assertEquals(level, LanModels.volumeLevel(percent, max))
+            }
+        }
+        assertEquals(-1, LanModels.volumePercent(3, 0))
+        assertEquals(-1, LanModels.volumeLevel(50, 0))
+        assertEquals(-1, LanModels.volumeLevel(-1, 15))
+    }
+
     @Test fun commandAndDanmaku() {
         val cmd = LanModels.Command(LanProtocol.Action.SEEK, positionMs = 30_000L)
         assertEquals(cmd, LanModels.Command.fromJson(JSONObject(cmd.toJson().toString())))

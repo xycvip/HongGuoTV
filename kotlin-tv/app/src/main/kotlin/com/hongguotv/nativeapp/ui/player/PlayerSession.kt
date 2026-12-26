@@ -46,6 +46,7 @@ import com.hongguotv.core.DanmakuPrefs
 import com.hongguotv.core.RemoteVideo
 import com.hongguotv.core.StreamInfo
 import com.hongguotv.core.PlaybackQuality
+import com.hongguotv.core.PlaybackResourceLedger
 import com.hongguotv.core.Series
 import com.hongguotv.core.WeakNetworkDetector
 import com.hongguotv.core.WeakNetworkPolicy
@@ -54,6 +55,7 @@ import com.hongguotv.core.VideoRotation
 import com.hongguotv.core.VideoRotation.Companion.next
 import com.hongguotv.js.HongguoJsStreamSource
 import com.hongguotv.js.JsFirstFrameGate
+import com.hongguotv.js.JsRuntimePressure
 import com.hongguotv.nativeapp.CrashReporter
 import com.hongguotv.nativeapp.DanmakuCache
 import com.hongguotv.nativeapp.DanmakuRenderer
@@ -77,6 +79,7 @@ import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import java.util.IdentityHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 // Android 14 及以下仍会回调 RUNNING_CRITICAL；Android 14 起系统不再发送该级别。
@@ -480,6 +483,8 @@ class PlayerSession(
     private var auxDirection = 1
     /** 主路首帧前 300ms 的门控任务是否已排期，避免重复 postDelayed。 */
     private var firstFrameGatePosted = false
+    /** 本会话在首帧闸门持有的令牌：只有它能解除自己的挂起，避免影响重叠的其它播放会话。 */
+    private var firstFrameTicket: JsFirstFrameGate.Ticket? = null
     /** 本集 prepare 起始时刻（elapsedRealtime），用于官方同款首帧前 300ms 预渲染门控。 */
     private var mainPrepareAt = 0L
     /** 300ms 首帧门控只在会话首次冷起播生效一次；之后切集不再拖 300ms，否则连切备路永远追不上。 */
@@ -705,7 +710,7 @@ class PlayerSession(
     private fun Job?.abortRemoteOnCancel(slot: AtomicReference<RemoteVideo?>) {
         if (this == null) return
         invokeOnCompletion(onCancelling = true, invokeImmediately = true) { cause ->
-            if (cause != null) slot.get()?.let { runCatching { it.close() } }
+            if (cause != null) slot.get()?.let { closeRemote(it) }
         }
     }
 
@@ -766,9 +771,11 @@ class PlayerSession(
                 PlaybackDiagnostics.event("STREAM_OFFLINE_HIT", "play from local content uri", mapOf(
                     "episodeId" to episodeId, "path" to localCached,
                 ))
-                return PreparedStream(RemoteVideo(client, localInfo), localInfo.quality)
+                val contentVideo = RemoteVideo(client, localInfo).also(::trackRemoteResource)
+                return PreparedStream(contentVideo, localInfo.quality)
             }
             val localVideo = RemoteVideo(client, localInfo, localFile = java.io.File(localCached))
+                .also(::trackRemoteResource)
             return try {
                 localVideo.prepare()
                 PlaybackDiagnostics.event("STREAM_OFFLINE_HIT", "play from local cache", mapOf(
@@ -777,7 +784,7 @@ class PlayerSession(
                 PreparedStream(localVideo, localInfo.quality)
             } catch (failure: Throwable) {
                 // 本地文件损坏/被删：关掉后回落到正常联网取流。
-                runCatching { localVideo.close() }
+                closeRemote(localVideo)
                 PlaybackDiagnostics.event("STREAM_OFFLINE_FALLBACK", failure.toString(), mapOf("episodeId" to episodeId))
                 downloadManager.removeByPath(localCached, deleteFile = true)
                 createPreparedStream(client, episodeId, notifyOnFallback, qualityHint, allowGreenDowngrade, primaryPlayback, avoidUrl, aheadBytes, firstChunkBytes, cancelCheck, onVideoCreated)
@@ -792,7 +799,7 @@ class PlayerSession(
                 url = url, key = null, quality = merged.qualityLabel, mimeType = MimeTypes.VIDEO_MP4,
             )
             // 本地切片由 MediaSource + ContentDataSource/FileDataSource 直接读取，这里只做轻量占位。
-            val mergedVideo = RemoteVideo(client, localInfo)
+            val mergedVideo = RemoteVideo(client, localInfo).also(::trackRemoteResource)
             PlaybackDiagnostics.event("STREAM_MERGED_HIT", "play from merged segment", mapOf(
                 "episodeId" to episodeId, "path" to merged.path,
                 "startUs" to merged.startUs, "endUs" to merged.endUs,
@@ -828,10 +835,10 @@ class PlayerSession(
                 firstChunkBytes = firstChunkBytes ?: mainFirstChunkBytes(),
                 aheadBytes = aheadBytes,
             )
-        }
+        }.also(::trackRemoteResource)
         onVideoCreated(video)
         if (cancelCheck()) {
-            runCatching { video.close() }
+            closeRemote(video)
             throw java.util.concurrent.CancellationException("预取已取消")
         }
         return try {
@@ -842,7 +849,7 @@ class PlayerSession(
             val prepareStartedAt = SystemClock.elapsedRealtime()
             video.prepare()
             if (cancelCheck()) {
-                runCatching { video.close() }
+                closeRemote(video)
                 throw java.util.concurrent.CancellationException("预取已取消")
             }
             val prepareElapsed = SystemClock.elapsedRealtime() - prepareStartedAt
@@ -871,7 +878,7 @@ class PlayerSession(
                         "size" to "${w}x${h}", "fromQuality" to requestedQuality.toString(),
                         "toQuality" to next.toString(), "episodeId" to episodeId,
                     ))
-                    runCatching { video.close() }
+                    closeRemote(video)
                     // 局部递归重取：只靠 qualityHint 传低档，绝不污染全局档位。
                     return createPreparedStream(
                         client, episodeId, notifyOnFallback,
@@ -888,7 +895,7 @@ class PlayerSession(
                 "episodeId" to episodeId, "elapsedMs" to (SystemClock.elapsedRealtime() - startedAt),
                 "failureType" to failure.javaClass.name,
             ))
-            runCatching { video.close() }
+            closeRemote(video)
             throw failure
         }
     }
@@ -1083,7 +1090,45 @@ class PlayerSession(
     /** 跨季连播的异步取季任务与令牌：换季 IO 期间用户若手动切集/退出，用令牌作废迟到的结果。 */
     private var crossSeasonJob: Job? = null
     private var crossSeasonToken = 0
-    private var released = false
+    /** 严格一次性释放闸门：release() 多线程/重复调用只有第一次能进入清理流程。 */
+    private val releaseGuard = AtomicBoolean(false)
+    private val released: Boolean get() = releaseGuard.get()
+    /** 本会话创建的 ExoPlayer / RemoteVideo 账本：检测重复释放与遗漏泄漏。 */
+    private val resources = PlaybackResourceLedger()
+
+    private fun holdFirstFrameGate() {
+        if (firstFrameTicket == null) firstFrameTicket = JsFirstFrameGate.hold()
+    }
+
+    /** 只解除本会话令牌对应的挂起；未持有/已解除时是安全 no-op，绝不影响其它会话。 */
+    private fun openFirstFrameGate(graceMs: Long = 0L) {
+        val ticket = firstFrameTicket
+        firstFrameTicket = null
+        JsFirstFrameGate.open(ticket, graceMs)
+    }
+
+    private fun trackPlayerResource(exo: ExoPlayer) {
+        resources.trackPlayer(exo)
+    }
+
+    /** 播放器实例统一释放入口：账本保证重复释放被跳过并记录，未登记的实例仍安全释放。 */
+    private fun releasePlayerResource(exo: ExoPlayer?) {
+        if (exo == null) return
+        when (resources.releasePlayer(exo)) {
+            PlaybackResourceLedger.ReleaseOutcome.RELEASED -> runCatching { exo.release() }
+            PlaybackResourceLedger.ReleaseOutcome.ALREADY_RELEASED ->
+                PlaybackDiagnostics.event("PLAYER_RELEASE_DUPLICATE", "skip duplicate ExoPlayer release")
+            PlaybackResourceLedger.ReleaseOutcome.UNKNOWN -> {
+                PlaybackDiagnostics.event("PLAYER_RELEASE_UNTRACKED", "release untracked ExoPlayer")
+                runCatching { exo.release() }
+            }
+        }
+    }
+
+    private fun trackRemoteResource(video: RemoteVideo) {
+        resources.trackRemote(video)
+    }
+
     /** 供上层共享会话判断是否可以继续复用（feed → 播放页交接时核对）。 */
     val isReleased: Boolean get() = released
     private var lastSavedAt = 0L
@@ -1319,7 +1364,7 @@ class PlayerSession(
             loadControl.endFastStart()
             // 首帧失败（错误而非正常出画）也要立即放行首帧闸门：否则详情/弹幕/账号等
             // 后台 JS 会被挂到 12s 超时兜底才恢复，错误自愈/重试期间列表与资料全部空转。
-            if (!firstFrameEverRendered) JsFirstFrameGate.open()
+            if (!firstFrameEverRendered) openFirstFrameGate()
             PlaybackDiagnostics.event("PLAYER_ERROR", "code=${playerError.errorCode} ${playerError.errorCodeName}", mapOf(
                 "episodeIndex" to index, "positionMs" to owner.currentPosition,
                 "message" to (playerError.message ?: "").take(500),
@@ -1471,7 +1516,7 @@ class PlayerSession(
                 // 第一层首帧已出画：放行被闸门挂起的后台 JS（详情/弹幕/账号/剧内预热）。
                 // 第二层会立刻启动首帧池，后台 JS（preloadVideos/弹幕/账号/目录）延后 800ms
                 // 再放行，先把 JS 运行时与弱网出口让给邻槽的交互取流与首块。
-                JsFirstFrameGate.open(if (auxPreloadEnabled) 800L else 0L)
+                openFirstFrameGate(if (auxPreloadEnabled) 800L else 0L)
             }
             renderedFirstFrame[owner] = true
             markPageFrame(owner)
@@ -1496,6 +1541,8 @@ class PlayerSession(
     private val memoryCallback = object : ComponentCallbacks2 {
         override fun onTrimMemory(level: Int) {
             PlaybackDiagnostics.event("MEMORY_TRIM", "onTrimMemory level=$level", mapOf("episodeIndex" to index))
+            // 同步给 QuickJS 池：降低有效并发并收紧后续创建上限，避免多路 runtime 同时吃穿堆。
+            JsRuntimePressure.onTrimMemory(level)
             if (level >= TRIM_MEMORY_RUNNING_CRITICAL_LEVEL) {
                 // 预热槽是纯锦上添花，系统吃紧时第一时间让出解码器与内存给主画面。
                 FeedWarmupHolder.releaseAll()
@@ -1512,6 +1559,7 @@ class PlayerSession(
         @Deprecated("Android 14 and newer use onTrimMemory instead.")
         override fun onLowMemory() {
             PlaybackDiagnostics.event("LOW_MEMORY", "onLowMemory", mapOf("episodeIndex" to index))
+            JsRuntimePressure.onLowMemory()
             FeedWarmupHolder.releaseAll()
             if (auxPreloadEnabled) {
                 clearAllAuxSlots()
@@ -1627,6 +1675,8 @@ class PlayerSession(
     }
 
     private fun buildPlayer(): Boolean {
+        // 已释放会话绝不再新建播放器（迟到的重建任务/回调必须被挡在这里）。
+        if (released) return false
         var created: ExoPlayer? = null
         return try {
             // 主播放器每次重建都换一份独立的 LoadControl（主备互换后 loadControl 可能指向辅助路）。
@@ -1641,6 +1691,7 @@ class PlayerSession(
                 .setLoadControl(loadControl)
                 .build()
             created = exo
+            trackPlayerResource(exo)
             // 统一音频属性：不各自申请焦点（handleAudioFocus=false），
             // 焦点由会话级 AudioFocusRequest 统一持有，切换播放器实例不会丢焦点。
             // 主实例此前没设这个，默认也是 USAGE_MEDIA 但 contentType=UNKNOWN。
@@ -1665,7 +1716,7 @@ class PlayerSession(
             if (auxPreloadEnabled) refreshPagePlayers()
             true
         } catch (problem: Exception) {
-            created?.let { runCatching { it.release() } }
+            created?.let(::releasePlayerResource)
             player = null
             activeMainListener = null
             buffering = false
@@ -1812,7 +1863,7 @@ class PlayerSession(
         activeMainListener?.let { listener -> runCatching { player?.removeListener(listener) } }
         activeMainListener = null
         runCatching { playerView?.player = null }
-        runCatching { player?.release() }
+        releasePlayerResource(player)
         player = null
         // 第二层页面不能再挂着已释放的主播放器；清空映射，等 buildPlayer + prepare 后重绑。
         if (auxPreloadEnabled) {
@@ -1871,7 +1922,7 @@ class PlayerSession(
         // 重建前先让 PlayerView 脱离旧实例；若新实例构建失败，View 也不会继续持有已 release 的播放器。
         runCatching { playerView?.player = null }
         detachDecoderWatch()
-        runCatching { player?.release() }
+        releasePlayerResource(player)
         player = null
         // 第二层页面不能再挂着已释放的主播放器；清空映射，等 buildPlayer + prepare 后重绑。
         if (auxPreloadEnabled) {
@@ -2148,7 +2199,7 @@ class PlayerSession(
         firstFrameReady = true
         if (!firstFrameEverRendered) {
             firstFrameEverRendered = true
-            JsFirstFrameGate.open()
+            openFirstFrameGate()
         }
         renderedFirstFrame[exo] = true
         markPageFrame(exo)
@@ -2196,7 +2247,7 @@ class PlayerSession(
         // 冷起播第一层首帧前挂起所有后台 JS（详情/弹幕/账号/目录/剧内预热），
         // 让首集 resolveMedia 独占弱网带宽；首帧出画后立即放行，连切不再触发。
         // TV 端恢复正式版：不开首帧门禁（远端无此机制），后台 JS 一律正常调度。
-        if (!isTvDevice() && !firstFrameEverRendered && startMs == 0L) JsFirstFrameGate.hold()
+        if (!isTvDevice() && !firstFrameEverRendered && startMs == 0L) holdFirstFrameGate()
         // 新一轮准备重置首帧状态：递增 generation、归零 ready，保证首帧事件与当前剧/集对应。
         firstFrameGeneration += 1
         firstFrameReady = false
@@ -2268,6 +2319,7 @@ class PlayerSession(
      * 与顶层 [prepare] 拆开，便于预渲染槽等待路径在失败时回落到这里。
      */
     private fun prepareNormal(targetIndex: Int, startMs: Long, silent: Boolean = false) {
+        if (released) return
         // 未命中暖槽、走常规取流：解除贴图输出接管，让主画面层重新承载播放器。
         clearFeedPromotedOutput()
         switchingTo = -1
@@ -2401,7 +2453,7 @@ class PlayerSession(
                         val used = r.getOrNull()
                         val previous = pending.getAndSet(used)
                         if (previous != null && previous !== used) {
-                            runCatching { previous.video.close() }
+                            closeRemote(previous.video)
                         }
                     }
                 }
@@ -2415,7 +2467,7 @@ class PlayerSession(
                     ) {
                         PlayerLog.warn("降档未换流（${preparedStream.quality}），直接切软解")
                         pending.compareAndSet(preparedStream, null)
-                        runCatching { preparedStream.video.close() }
+                        closeRemote(preparedStream.video)
                         rebuildForDecoderIssue(softwareOnly = true)
                         return@onSuccess
                     }
@@ -2460,24 +2512,28 @@ class PlayerSession(
                             fatal -> message
                             else -> "无法获取播放地址：${message.takeIf { it.isNotBlank() } ?: "未知错误"}"
                         }
+                        // 解析最终失败（自动重试已用尽）：立即放行首帧闸门，
+                        // 不让详情/弹幕/账号等后台 JS 空等到 12s 超时兜底。
+                        if (!firstFrameEverRendered) openFirstFrameGate()
                     }
                 }
             } finally {
-                pending.getAndSet(null)?.video?.let { runCatching { it.close() } }
+                pending.getAndSet(null)?.video?.let(::closeRemote)
             }
         }
     }
 
     private fun attach(prepared: RemoteVideo, targetIndex: Int, startMs: Long) {
         if (released) {
-            runCatching { prepared.close() }
+            closeRemote(prepared)
             return
         }
         val exo = player
         if (exo == null) {
-            runCatching { prepared.close() }
+            closeRemote(prepared)
             buffering = false
             error = "播放器尚未初始化，请重试"
+            if (!firstFrameEverRendered) openFirstFrameGate()
             return
         }
         try {
@@ -2506,12 +2562,14 @@ class PlayerSession(
                 remote = null
                 releaseSoon(prepared)
             } else {
-                runCatching { prepared.close() }
+                closeRemote(prepared)
             }
             buffering = false
             ready = false
             playing = false
             error = "播放器准备失败：${problem.message ?: problem::class.java.simpleName}"
+            // 起播失败（非正常出画）同样立即放行首帧闸门，避免后台 JS 被挂到 12s 超时。
+            if (!firstFrameEverRendered) openFirstFrameGate()
             PlayerLog.error("attach 失败：${problem::class.java.simpleName}: ${problem.message}")
         }
     }
@@ -2765,6 +2823,7 @@ class PlayerSession(
             .setBandwidthMeter(bandwidthMeter)
             .setLoadControl(lc)
             .build()
+        trackPlayerResource(exo)
         val offscreen = createOffscreenSurfaceView()
         if (offscreen != null) runCatching { exo.setVideoSurfaceView(offscreen) }
         exo.addListener(firstFrameObserverFor(exo))
@@ -2837,7 +2896,7 @@ class PlayerSession(
         val key = auxCacheKey(id)
         val removed = synchronized(auxPreparedCacheLock) { auxPreparedCache.remove(key) } ?: return null
         if (SystemClock.elapsedRealtime() - removed.atElapsedMs > AUX_PREPARED_TTL_MS) {
-            runCatching { removed.prepared.video.close() }
+            closeRemote(removed.prepared.video)
             return null
         }
         return removed.prepared
@@ -2857,7 +2916,7 @@ class PlayerSession(
             }
         }
         for (old in evicted) {
-            if (old.video !== remote) runCatching { old.video.close() }
+            if (old.video !== remote) closeRemote(old.video)
         }
     }
 
@@ -2874,7 +2933,7 @@ class PlayerSession(
             auxPreparedCache.clear()
             all
         }
-        cached.forEach { if (it.video !== remote) runCatching { it.video.close() } }
+        cached.forEach { if (it.video !== remote) closeRemote(it.video) }
     }
 
     /** 剔除当前集窗口之外的缓存与解析任务，避免来回切集时内存/请求无界增长。 */
@@ -2901,7 +2960,7 @@ class PlayerSession(
                 }
             }
         }
-        stale.forEach { if (it.video !== remote) runCatching { it.video.close() } }
+        stale.forEach { if (it.video !== remote) closeRemote(it.video) }
     }
 
     /** 后台预解析一集：地址 + 首块字节预热，单飞去重；结果进缓存供槽位/主路直接接管。 */
@@ -2952,7 +3011,7 @@ class PlayerSession(
                 if (auxPrefetchJobs[key]?.job === coroutineContext[Job]) {
                     auxPrefetchJobs.remove(key)
                 }
-                pending.getAndSet(null)?.video?.let { runCatching { it.close() } }
+                pending.getAndSet(null)?.video?.let(::closeRemote)
             }
         }
         if (job.isActive) auxPrefetchJobs[key] = PrefetchFlight(index, job)
@@ -3163,6 +3222,7 @@ class PlayerSession(
         weakNetLastProbeAtMs = now
         weakNetProbeJob = scope.launch(Dispatchers.IO) {
             val bps = runCatching { video.probeBandwidth(WEAK_NET_PROBE_BYTES) }.getOrDefault(0L)
+            if (released) return@launch
             if (bps > 0L) {
                 PlaybackDiagnostics.event("WEAK_NET_PROBE", "bandwidth probe", mapOf(
                     "bps" to bps, "cap" to weakNetQualityCap, "episodeIndex" to index,
@@ -3173,6 +3233,7 @@ class PlayerSession(
 
     /** 应用弱网档位上限：记录诊断、在档位变化时按原进度重建当前集。 */
     private fun applyWeakNetCap(cap: Int, bps: Long) {
+        if (released) return
         val before = effectiveQuality
         val prevCap = weakNetQualityCap
         weakNetQualityCap = cap
@@ -3278,7 +3339,7 @@ class PlayerSession(
         if (released || !auxPreloadEnabled || slot.generation != generation ||
             slot.episodeIndex != target || slot.episodeId != id
         ) {
-            runCatching { prepared.video.close() }
+            closeRemote(prepared.video)
             return
         }
         slot.remote = prepared.video
@@ -3607,7 +3668,7 @@ class PlayerSession(
         feedPromotedOutput?.closeClient()
         feedPromotedOutput = null
         oldRemote?.let { runCatching { it.pauseAhead() }; releaseSoon(it) }
-        if (oldExo != null && oldExo !== newExo) runCatching { oldExo.release() }
+        if (oldExo != null && oldExo !== newExo) releasePlayerResource(oldExo)
         // 旧 feedSurfaceView 仍绑着旧实例时先摘掉，避免新主路出画前定格旧剧尾帧。
         feedSurfaceView?.let { view -> if (view.player === oldExo) view.player = null }
 
@@ -3642,7 +3703,7 @@ class PlayerSession(
         firstFrameEverRendered = true
         firstFrameSettleAt = 0L
         // 暖槽已出画：放行冷起播期间挂起的后台 JS，避免没有新的 onRenderedFirstFrame 回调而一直挂起。
-        JsFirstFrameGate.open()
+        openFirstFrameGate()
         duration = runCatching { newExo.duration }.getOrDefault(0L).coerceAtLeast(0L)
         position = runCatching { newExo.currentPosition }.getOrDefault(0L).coerceAtLeast(0L)
         loadingLabel = ""
@@ -3682,7 +3743,7 @@ class PlayerSession(
         // 从暖槽 TextureView 迁回 feed SurfaceView：否则常规取流的新首帧会被
         // promoteFirstFrameIfReady 的 surface 绑定校验挡住，出现「有声无画/卡封面」。
         feedSurfaceView?.let { view ->
-            if (view.player !== player) view.player = player
+            if (!released && view.player !== player) view.player = player
         }
     }
 
@@ -3746,7 +3807,7 @@ class PlayerSession(
         } else {
             oldRemote?.let(::releaseSoon)
             // 旧主不再复用：立刻释放解码器，避免活跃实例无限增长。
-            runCatching { oldExo?.release() }
+            releasePlayerResource(oldExo)
         }
 
         // 主播放器切换：新主接管监听、解码器看门狗、音频属性与画面输出绑定。
@@ -3872,7 +3933,7 @@ class PlayerSession(
     private fun rememberSharedMain(entry: SharedMain) {
         val key = episodeKey(episodes.getOrNull(entry.episodeIndex).orEmpty())
         if (key.isBlank()) {
-            runCatching { entry.exo.release() }
+            releasePlayerResource(entry.exo)
             closeRemote(entry.remote)
             return
         }
@@ -3883,7 +3944,7 @@ class PlayerSession(
         }
         // 同 vid 旧实例或超容量淘汰实例一并释放，杜绝隐藏的播放器堆积。
         if (evicted != null && evicted.exo !== entry.exo) {
-            runCatching { evicted.exo.release() }
+            releasePlayerResource(evicted.exo)
             closeRemote(evicted.remote)
         }
         // 入池即暂停后台预读并冻结 ExoPlayer 加载：回切前它不应继续抢带宽。
@@ -3897,7 +3958,7 @@ class PlayerSession(
 
     private fun clearSharePool() {
         sharePool.values.forEach { entry ->
-            runCatching { entry.exo.release() }
+            releasePlayerResource(entry.exo)
             closeRemote(entry.remote)
         }
         sharePool.clear()
@@ -3933,7 +3994,7 @@ class PlayerSession(
                 rememberSharedMain(SharedMain(oldExo, oldLc, oldRemote, oldIndex, oldQuality, oldGreen))
             } else {
                 oldRemote?.let(::releaseSoon)
-                runCatching { oldExo.release() }
+                releasePlayerResource(oldExo)
             }
         }
         activeMainListener = null
@@ -4021,7 +4082,7 @@ class PlayerSession(
         detachPageViews()
         auxSlots.forEach { slot ->
             clearAuxSlot(slot)
-            runCatching { slot.exo.release() }
+            releasePlayerResource(slot.exo)
         }
         auxSlots.clear()
         auxSurfaceHost?.let { host ->
@@ -4135,11 +4196,11 @@ class PlayerSession(
                         queuedIndex = -1
                         queuedStream = null
                         queuedAppended = false
-                        runCatching { prepared.video.close() }
+                        closeRemote(prepared.video)
                     }
             }
             } finally {
-                pending.getAndSet(null)?.video?.let { runCatching { it.close() } }
+                pending.getAndSet(null)?.video?.let(::closeRemote)
             }
         }
     }
@@ -4186,7 +4247,7 @@ class PlayerSession(
             }
             if (released || previousGeneration != generation || prepared == null) {
                 if (previousGeneration == generation) previousPreparingIndex = -1
-                prepared?.video?.let { runCatching { it.close() } }
+                prepared?.video?.let(::closeRemote)
                 return@launch
             }
             previousPrepared = prepared
@@ -4421,10 +4482,15 @@ class PlayerSession(
 
     /** 切集后旧数据源可能仍被上一个 MediaItem 的 MediaSource 引用，延后关闭。 */
     private fun releaseSoon(video: RemoteVideo) {
+        // 会话已释放：不再排延迟任务，直接关闭（release 期间 mainHandler 已清空）。
+        if (released) {
+            closeRemote(video)
+            return
+        }
         PlaybackDiagnostics.event("REMOTE_RELEASE_SCHEDULED", "remote close scheduled after 800ms", mapOf("delayMs" to 800L, "episodeIndex" to index))
         retiredRemotes += video
         mainHandler.postDelayed({
-            retiredRemotes.remove(video)
+            if (!retiredRemotes.remove(video)) return@postDelayed
             PlaybackDiagnostics.event("REMOTE_RELEASE_BEGIN", "closing retired RemoteVideo")
             closeRemote(video)
             PlaybackDiagnostics.event("REMOTE_RELEASE_END", "retired RemoteVideo closed")
@@ -4471,9 +4537,16 @@ class PlayerSession(
             .build()
     }
 
-    /** 关闭流；主链路共享 repository.http，不在此表登记。 */
+    /**
+     * 关闭流；主链路共享 repository.http，不在此表登记。
+     * 账本记录首次关闭，重复路径（主路/邻槽/已播池/取消任务）不会重复拆资源。
+     */
     private fun closeRemote(video: RemoteVideo) {
-        runCatching { video.close() }
+        when (resources.releaseRemote(video)) {
+            PlaybackResourceLedger.ReleaseOutcome.ALREADY_RELEASED -> return
+            PlaybackResourceLedger.ReleaseOutcome.RELEASED,
+            PlaybackResourceLedger.ReleaseOutcome.UNKNOWN -> runCatching { video.close() }
+        }
     }
 
     // ---------------------------------------------------------------- 弹幕
@@ -5043,6 +5116,7 @@ class PlayerSession(
     }
 
     fun togglePlay() {
+        if (released) return
         val exo = player ?: return
         // 用户主动切换播放态：取消「焦点回来自动续播」的挂起意图。
         resumeOnAudioFocusGain = false
@@ -5064,6 +5138,8 @@ class PlayerSession(
     }
 
     fun play() {
+        // 已释放会话绝不能再抢占协调器：claim 会暂停其它仍存活的会话。
+        if (released) return
         // 用户主动恢复播放：取消「焦点回来自动续播」与「离页压制异步起播」的挂起意图。
         resumeOnAudioFocusGain = false
         pauseAfterAsyncReady = false
@@ -5073,6 +5149,7 @@ class PlayerSession(
     }
 
     fun pause() {
+        if (released) return
         // 用户主动暂停：焦点回来就不该再自动续播。
         resumeOnAudioFocusGain = false
         player?.pause()
@@ -5083,6 +5160,7 @@ class PlayerSession(
      * 之前这些位置只调 pause() 不保存，导致「播放满 N 秒 / 全部」等策略在切走前从未写入历史。
      */
     fun pauseAndSave() {
+        if (released) return
         pause()
         // 挂起「异步起播压制」：离页暂停后，在途的 switchSeries→prepare→attach 完成时
         // 不得再自动起播（缓冲阶段切 tab 后台偷偷播放的根因）。用户主动 play() 会清掉。
@@ -5097,6 +5175,7 @@ class PlayerSession(
      * 但已有历史进度时不拿 0 去覆盖旧记录。
      */
     fun saveFullscreenView(report: Boolean = true) {
+        if (released) return
         refreshPosition()
         if (position <= 0L && library.progress(series.id) != null) return
         allowZeroPositionWrite = true
@@ -5159,6 +5238,7 @@ class PlayerSession(
     }
 
     fun seekTo(ms: Long) {
+        if (released) return
         val exo = player ?: return
         val target = ms.coerceIn(0L, if (duration > 0) duration else Long.MAX_VALUE)
         // 拉进度是用户主动 seek，不是切集：清掉可能残留的切集文案，缓冲时显示通用提示。
@@ -5170,6 +5250,7 @@ class PlayerSession(
     }
 
     fun seekBy(deltaMs: Long) {
+        if (released) return
         seekTo(position + deltaMs)
     }
 
@@ -5437,6 +5518,7 @@ class PlayerSession(
     }
 
     fun next() {
+        if (released) return
         if (index < episodes.lastIndex) {
             noticeManualSwitch()
             nonAlignedDowngraded = false; pauseAfterAsyncReady = false; prepare(index + 1, 0L)
@@ -5444,6 +5526,7 @@ class PlayerSession(
     }
 
     fun previous() {
+        if (released) return
         if (index > 0) {
             noticeManualSwitch()
             nonAlignedDowngraded = false; pauseAfterAsyncReady = false; prepare(index - 1, 0L)
@@ -5451,6 +5534,7 @@ class PlayerSession(
     }
 
     fun selectEpisode(target: Int) {
+        if (released) return
         if (target != index) {
             noticeManualSwitch()
             // 切走前先把当前集进度记入会话表并落盘，避免心跳还没到就切集导致进度环缺一格。
@@ -5466,6 +5550,7 @@ class PlayerSession(
     }
 
     fun changeSpeed(value: Float) {
+        if (released) return
         speed = value
         player?.setPlaybackSpeed(value)
     }
@@ -5514,6 +5599,7 @@ class PlayerSession(
     }
 
     fun changeQuality(value: Int) {
+        if (released) return
         quality = value
         library.maxQuality = value
         // 用户手动选清晰度后，之前那次自动降档就该失效。
@@ -5534,6 +5620,7 @@ class PlayerSession(
     }
 
     fun changeFrameMode(mode: VideoFrameMode) {
+        if (released) return
         frameMode = mode
         library.frameMode = mode
     }
@@ -5569,7 +5656,7 @@ class PlayerSession(
             activeMainListener = null
             detachDecoderWatch()
             runCatching { player?.stop() }
-            runCatching { player?.release() }
+            releasePlayerResource(player)
             player = null
             error = null
             buffering = true
@@ -5592,6 +5679,7 @@ class PlayerSession(
     }
 
     fun toggleDanmaku() {
+        if (released) return
         danmakuEnabled = !danmakuEnabled
         library.danmaku = danmakuEnabled
         if (danmakuEnabled) startDanmaku() else stopDanmaku()
@@ -5701,7 +5789,8 @@ class PlayerSession(
     }
 
     fun release() {
-        if (released) return
+        // 严格幂等：并发/重复调用只有第一次能进入清理流程，其余直接返回，绝不重复触碰任何状态。
+        if (!releaseGuard.compareAndSet(false, true)) return
         val releaseStartedAt = android.os.SystemClock.elapsedRealtime()
         val caller = Throwable().stackTrace
             .drop(1).take(8)
@@ -5710,54 +5799,91 @@ class PlayerSession(
             "episodeIndex" to index, "positionMs" to position, "mediaItemCount" to (player?.mediaItemCount ?: -1),
             "caller" to caller,
         ))
+        // 1) 结算类工作必须在播放器/数据源仍可读时完成：落盘进度、结算观看时长、解除暖槽输出。
         saveLeavingEpisode()
         settleWatchTime() // 结算最后一段真实观看秒数，退出不丢账
         clearFeedPromotedOutput()
-        released = true
-        // 会话退出时兜底放开首帧闸门，避免首帧失败的会话把后台 JS 永久挂起。
-        JsFirstFrameGate.open()
+        // 2) 只解除本会话令牌对应的首帧挂起，避免首帧失败的会话把后台 JS 永久挂起，
+        //    同时绝不提前放行其它仍在等首帧的会话。
+        openFirstFrameGate()
         // 尽早取消本会话触发的剧内批预热，避免退出后继续占着 JS 闸门。
         onRelease?.invoke()
-        // 销毁第二层相邻集预渲染槽（先停后放，解除页面映射）。
-        releaseAuxPlayers()
-        PlaybackCoordinator.unregister(this)
-        // 会话结束放弃音频焦点，避免退出后仍占用焦点影响其它 app。
-        abandonAudioFocus()
-        // 退出会话时先静音、摘掉监听并主动断开当前视频流。
-        // ExoPlayer 的加载线程很可能正阻塞在网络读取上，player.release() 会等它退出，
-        // 最坏要等到 socket 读超时才返回；这段时间全在主线程上，表现就是
-        // 「播完返回详情页要等好几秒」。先关流能让阻塞中的 read 立刻抛错返回，
-        // release 随即结束。此时已经 released = true，不会再回调上层。
-        activeMainListener?.let { listener -> runCatching { player?.removeListener(listener) } }
-        activeMainListener = null
-        detachDecoderWatch()
-        runCatching { player?.volume = 0f }
-        runCatching { remote?.close() }
-        runCatching { player?.stop() }
-        discardQueue()
+        // 3) 停止所有异步来源与主线程回调：置位 released 后，迟到的协程/回调既不能改状态，
+        //    也不能重新创建或启动播放器（buildPlayer / loadJob 等入口均有 released 守卫）。
         mainHandler.removeCallbacksAndMessages(null)
-        stopDanmaku()
-        danmakuView = null
-        runCatching { context.unregisterComponentCallbacks(memoryCallback) }
         loadGeneration += 1
         queueGeneration += 1
         crossSeasonToken += 1
         crossSeasonJob?.cancel()
         crossSeasonJob = null
         loadJob?.cancel()
+        loadJob = null
+        queueJob?.cancel()
+        queueJob = null
+        previousJob?.cancel()
+        previousJob = null
+        auxLookaheadJob?.cancel()
+        auxLookaheadJob = null
+        weakNetProbeJob?.cancel()
+        weakNetProbeJob = null
+        watchJob?.cancel()
+        watchJob = null
+        // 取消会话协程：挂起中的解析/预取立即中断，abortRemoteOnCancel 会走账本关闭在途数据源。
         scope.cancel()
+        // 清理队列与上一集缓存（已 released，releaseSoon 直接关闭，不再排延迟任务）。
+        discardQueue()
+        stopDanmaku()
+        danmakuView = null
+        runCatching { context.unregisterComponentCallbacks(memoryCallback) }
+        // 4) 解除画面绑定与主播放器监听（只摘一次）、停解码看门狗。
         activeMainListener?.let { listener -> runCatching { player?.removeListener(listener) } }
         activeMainListener = null
-        // 保持「先 release 播放器、再收流」的顺序，避免数据源在播放器仍读取时被关闭。
-        runCatching { player?.release() }
-        player = null
-        remote?.let(::closeRemote)
+        detachDecoderWatch()
+        runCatching { playerView?.player = null }
+        runCatching { feedSurfaceView?.player = null }
+        // 5) 先释放辅助播放器与预渲染槽：它们只服务于本会话的预取/邻集缓存，先摘画面再释放，
+        //    释放顺序为「辅助池 → 主播放器」，避免主播放器仍持解码器时再叠加一批辅助 codec。
+        releaseAuxPlayers()
+        PlaybackCoordinator.unregister(this)
+        // 会话结束放弃音频焦点，避免退出后仍占用焦点影响其它 app。
+        abandonAudioFocus()
+        // 6) 主播放器：先静音、关闭当前数据源让阻塞中的网络读取立即抛错返回（ExoPlayer 加载线程
+        //    可能正阻塞在网络 read 上，先关流可避免 release() 卡到 socket 超时），再停播并释放。
+        //    此时已 released，不会再回调上层；所有数据源统一走账本，多路径不会重复关闭。
+        val mainPlayer = player
+        val mainRemote = remote
+        runCatching { mainPlayer?.volume = 0f }
+        mainRemote?.let(::closeRemote)
+        runCatching { mainPlayer?.stop() }
         remote = null
+        releasePlayerResource(mainPlayer)
+        player = null
+        playerView = null
+        feedSurfaceView = null
         retiredRemotes.toList().forEach(::closeRemote)
         retiredRemotes.clear()
-        // view 解绑播放器（view 本身由 Compose 负责销毁）。
-        runCatching { playerView?.player = null }
-        playerView = null
+        // 7) 账本兜底：任何遗漏登记的资源在此回收并记录泄漏诊断（正常路径应为 0）。
+        val leaks = resources.forceReleaseOpen()
+        if (!leaks.isEmpty) {
+            PlaybackDiagnostics.event("PLAYER_RESOURCE_LEAK", "PlayerSession left resources open", mapOf(
+                "players" to leaks.players.size, "remotes" to leaks.remotes.size,
+            ))
+            leaks.players.forEach { (it as? ExoPlayer)?.let { exo -> runCatching { exo.release() } } }
+            leaks.remotes.forEach { (it as? RemoteVideo)?.let { video -> runCatching { video.close() } } }
+        }
+        val ledger = resources.snapshot()
+        PlaybackDiagnostics.event("PLAYER_RESOURCE_LEDGER", "PlayerSession resource ledger", mapOf(
+            "createdPlayers" to ledger.createdPlayers,
+            "releasedPlayers" to ledger.releasedPlayers,
+            "createdRemotes" to ledger.createdRemotes,
+            "releasedRemotes" to ledger.releasedRemotes,
+            "duplicateReleases" to ledger.duplicateReleases,
+            "unknownReleases" to ledger.unknownReleases,
+            "peakLivePlayers" to ledger.peakLivePlayers,
+            "peakLiveRemotes" to ledger.peakLiveRemotes,
+            "livePlayers" to ledger.livePlayers,
+            "liveRemotes" to ledger.liveRemotes,
+        ))
         PlaybackDiagnostics.event(
             "PLAYER_RELEASE_END",
             "PlayerSession released",

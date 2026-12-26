@@ -292,6 +292,8 @@ class ComposeActivity : ComponentActivity() {
             DeviceFormPrefs.consumePhoneTrial(this)
         }
         PlaybackDiagnostics.initialize(applicationContext)
+        // QuickJS 池的内存压力回调：进程级注册一次，播放页内外都能收到 onTrimMemory。
+        com.hongguotv.js.JsRuntimePressure.attach(applicationContext)
         if (!isTvDevice) {
             setupPhoneWindow()
             setContent {

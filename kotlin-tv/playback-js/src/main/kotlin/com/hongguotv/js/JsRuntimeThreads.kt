@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.js
 
-import android.os.SystemClock
 import com.dokar.quickjs.QuickJs
 import com.hongguotv.core.JsConcurrency
 import com.hongguotv.core.JsConcurrencySettings
 import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.CoroutineDispatcher
@@ -20,6 +20,7 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.CoroutineContext
 
 /**
@@ -69,6 +70,8 @@ internal object JsRuntimeThreads {
      */
     @Volatile private var poolCapacity: Int = 0
     @Volatile private var activeLevel: JsConcurrency? = null
+    /** 实际建成的 runtime 数：堆余量不足时可能少于档位容量（只减不增，运行期绝不 create/close）。 */
+    @Volatile private var poolSize: Int = 0
 
     /** 首次读档位时锁定池容量；之后即使设置页改了档位，本进程也沿用启动时的容量。 */
     private fun ensureCapacity(): Int {
@@ -121,6 +124,20 @@ internal object JsRuntimeThreads {
 
     /** 单 runtime 内存上限，与 JsScriptRunner 保持一致（32 位进程地址空间紧张）。 */
     private const val MEMORY_LIMIT = 96L * 1024 * 1024
+    /** 系统报告内存吃紧时收紧单 runtime 上限（只是上限，不预分配）。 */
+    private const val PRESSURE_MEMORY_LIMIT = 64L * 1024 * 1024
+    /** 创建下一个 runtime 前要求的最小堆余量；不足时停止扩池（已建实例不 close，避免 native 引用竞态）。 */
+    private const val MIN_POOL_HEADROOM_BYTES = 40L * 1024 * 1024
+    /** 内存压力信号有效期：60s 内没有新的 trim 回调即恢复正常并发。 */
+    private const val PRESSURE_TTL_NS = 60_000_000_000L
+    private const val TRIM_RUNNING_MODERATE = 5
+    private const val TRIM_RUNNING_LOW = 10
+    private const val TRIM_RUNNING_CRITICAL = 15
+    private const val TRIM_BACKGROUND = 40
+    private const val TRIM_MODERATE = 60
+    private const val TRIM_COMPLETE = 80
+
+    internal enum class MemoryPressure { NONE, LOW, CRITICAL }
 
     /**
      * 空闲 runtime 队列。借出 = receive，归还 = send；空时协程挂起，不阻塞线程。
@@ -134,30 +151,117 @@ internal object JsRuntimeThreads {
      * 动态并发闸门：许可上限 = 启动时锁定的池容量，支持「交互优先」的预留。
      * 运行中不再随设置页改档：升档需重启，降档同样下次启动才反映到池大小。
      */
-    private val gate: DynamicGate by lazy { DynamicGate(ensureCapacity()) }
+    private val gateLazy = lazy { DynamicGate(ensureCapacity()) }
+    private val gate: DynamicGate by gateLazy
 
     /** 进程内所有 QuickJs.create 只发生在 ensurePool 里、且在此锁与 runtimeGate 下串行。 */
     private val initGate = Mutex()
     @Volatile private var poolReady = false
 
-    /** 当前生效的交互预留数；初值 -1 保证首次 applyConcurrency 一定同步一次闸门。 */
+    /** 当前生效的交互预留数/许可数；初值 -1 保证首次 applyConcurrency 一定同步一次闸门。 */
     @Volatile private var appliedReserve: Int = -1
+    @Volatile private var appliedPermits: Int = -1
+
+    // ------------------------------------------------------------ 内存压力保护
+
+    private val pressureLock = Any()
+    @Volatile private var pressure: MemoryPressure = MemoryPressure.NONE
+    @Volatile private var pressureAtNs: Long = 0L
+
+    /** 把 Android onTrimMemory 级别映射成并发档压力；UI_HIDDEN 等非内存信号忽略。 */
+    private fun pressureOfTrimLevel(level: Int): MemoryPressure = when {
+        level >= TRIM_COMPLETE || level == TRIM_RUNNING_CRITICAL -> MemoryPressure.CRITICAL
+        level == TRIM_RUNNING_MODERATE || level == TRIM_RUNNING_LOW ||
+            level == TRIM_BACKGROUND || level == TRIM_MODERATE -> MemoryPressure.LOW
+        else -> MemoryPressure.NONE
+    }
 
     /**
-     * 只同步「推荐放映」的交互预留；档位/许可在启动时锁定，不再运行期变化。
-     * 每次借 runtime 前调用，因此进出推荐放映在下一次调用即生效。
+     * 系统内存吃紧：降低有效并发许可并收紧后续创建上限，避免多路 QuickJS 同时把堆吃穿。
+     * 不 close 已建 runtime（quickjs-kt JNI 静态槽竞态），只降闸门许可；压力信号 60s 自动过期。
+     */
+    fun onTrimMemory(level: Int) {
+        val mapped = pressureOfTrimLevel(level)
+        if (mapped == MemoryPressure.NONE) return
+        synchronized(pressureLock) {
+            if (mapped.ordinal >= pressure.ordinal || pressure == MemoryPressure.NONE) pressure = mapped
+            pressureAtNs = System.nanoTime()
+        }
+        applyConcurrency()
+        JsRuntimeDiagnostics.event(
+            "JS_POOL_MEMORY_PRESSURE",
+            mapOf(
+                "trimLevel" to level,
+                "pressure" to mapped.name,
+                "configured" to ensureCapacity(),
+                "poolSize" to poolSize,
+                "permits" to effectivePermits(),
+            ),
+        )
+    }
+
+    private fun currentPressure(): MemoryPressure {
+        val p = pressure
+        if (p == MemoryPressure.NONE) return MemoryPressure.NONE
+        if (System.nanoTime() - pressureAtNs >= PRESSURE_TTL_NS) {
+            synchronized(pressureLock) {
+                if (System.nanoTime() - pressureAtNs >= PRESSURE_TTL_NS) pressure = MemoryPressure.NONE
+            }
+            return MemoryPressure.NONE
+        }
+        return pressure
+    }
+
+    /** 压力下的有效许可：低压力减半（至少 2 路），临界压力收敛到 1~2 路。 */
+    internal fun pressurePermits(capacity: Int, level: MemoryPressure): Int {
+        val base = capacity.coerceAtLeast(1)
+        return when (level) {
+            MemoryPressure.NONE -> base
+            MemoryPressure.LOW -> maxOf(2, base / 2).coerceAtMost(base)
+            MemoryPressure.CRITICAL -> maxOf(1, base / 4).coerceAtMost(base)
+        }
+    }
+
+    /** 仅测试用：清除内存压力状态与已应用闸门限制，避免用例间相互污染。 */
+    internal fun resetPressureForTest() {
+        synchronized(pressureLock) {
+            pressure = MemoryPressure.NONE
+            pressureAtNs = 0L
+        }
+        appliedReserve = -1
+        appliedPermits = -1
+    }
+
+    private fun effectivePermits(): Int {
+        val base = (if (poolReady) poolSize else ensureCapacity()).coerceAtLeast(1)
+        return pressurePermits(base, currentPressure())
+    }
+
+    private fun heapHeadroomBytes(): Long = runCatching {
+        val rt = Runtime.getRuntime()
+        rt.maxMemory() - (rt.totalMemory() - rt.freeMemory())
+    }.getOrDefault(Long.MAX_VALUE)
+
+    /**
+     * 同步交互预留与内存压力许可；档位本身启动后不变。
+     * 每次借 runtime 前调用，因此进出推荐放映、内存压力升降在下一次调用即生效。
      */
     private fun applyConcurrency() {
         val reserve = JsConcurrencySettings.interactiveReserve()
-        if (reserve == appliedReserve) return
+        val permits = effectivePermits()
+        if (reserve == appliedReserve && permits == appliedPermits) return
         appliedReserve = reserve
-        gate.setLimits(ensureCapacity(), reserve)
+        appliedPermits = permits
+        gate.setLimits(permits, reserve)
         JsRuntimeDiagnostics.event(
             "JS_CONCURRENCY_APPLIED",
             mapOf(
                 "level" to (activeLevel?.key ?: JsConcurrency.BALANCED.key),
-                "permits" to ensureCapacity(),
+                "permits" to permits,
+                "configured" to ensureCapacity(),
+                "poolSize" to poolSize,
                 "reserve" to reserve,
+                "pressure" to currentPressure().name,
             ),
         )
     }
@@ -195,6 +299,10 @@ internal object JsRuntimeThreads {
         }
 
         fun permits(): Int = synchronized(lock) { permits }
+
+        fun inUseCount(): Int = synchronized(lock) { inUse }
+
+        fun waitingCount(): Int = synchronized(lock) { interactiveWaiters.size + backgroundWaiters.size }
 
         /** 后台可用的上界：至少留 1 个，避免预留把后台彻底饿死。 */
         private fun backgroundLimitLocked(): Int = (permits - reserve).coerceAtLeast(1)
@@ -316,13 +424,22 @@ internal object JsRuntimeThreads {
             if (poolReady) return
             val capacity = ensureCapacity()
             val created = ArrayList<QuickJs>(capacity)
+            var stopReason = "complete"
             try {
                 withContext(dispatcher) {
                     runtimeGate.withLock {
-                        repeat(capacity) {
+                        for (i in 0 until capacity) {
+                            // 第一个 runtime 必须建出来保证功能可用；后续每个创建前检查堆余量，
+                            // 余量不足就少建几个，绝不运行期 create/close（native 静态槽竞态）。
+                            if (i > 0 && heapHeadroomBytes() < MIN_POOL_HEADROOM_BYTES) {
+                                stopReason = "heap_headroom"
+                                break
+                            }
                             val js = QuickJs.create(dispatcher)
                             runCatching {
-                                js.memoryLimit = MEMORY_LIMIT
+                                js.memoryLimit = if (currentPressure() == MemoryPressure.NONE) {
+                                    MEMORY_LIMIT
+                                } else PRESSURE_MEMORY_LIMIT
                                 js.maxStackSize = 4L * 1024 * 1024
                             }.onFailure { failure ->
                                 runCatching { js.close() }
@@ -352,12 +469,20 @@ internal object JsRuntimeThreads {
                 )
                 throw failure
             }
+            poolSize = created.size
             created.forEach { pool.trySend(it) }
             poolReady = true
+            appliedPermits = -1
             applyConcurrency()
             JsRuntimeDiagnostics.event(
                 "JS_POOL_READY",
-                mapOf("size" to capacity, "level" to (activeLevel?.key ?: JsConcurrency.BALANCED.key)),
+                mapOf(
+                    "size" to created.size,
+                    "configured" to capacity,
+                    "stopped" to stopReason,
+                    "level" to (activeLevel?.key ?: JsConcurrency.BALANCED.key),
+                    "pressure" to currentPressure().name,
+                ),
             )
         }
     }
@@ -370,17 +495,27 @@ internal object JsRuntimeThreads {
      * 交互预留位，不用排在后台预热后面。其余调用一律走后台队列。
      */
     suspend fun borrow(interactive: Boolean = false): QuickJs {
-        ensurePool()
-        applyConcurrency()
-        gate.acquire(interactive)
+        var startedNs = 0L
+        var acquired = false
         var handedOff = false
         try {
+            ensurePool()
+            applyConcurrency()
+            // 等待指标只统计闸门排队与取实例耗时，不把首次建池的冷启动时间算进去。
+            startedNs = System.nanoTime()
+            gate.acquire(interactive)
+            acquired = true
             val js = pool.receive()
             handedOff = true
+            recordBorrowSuccess(System.nanoTime() - startedNs)
             return js
+        } catch (failure: Throwable) {
+            // 调用方主动取消（切页/超时）不是池故障，不计入失败率。
+            if (failure !is CancellationException) borrowFailures.incrementAndGet()
+            throw failure
         } finally {
             // 拿到许可后若在取池中实例的挂起点被取消，许可必须归还；成功借出后由 recycle 归还。
-            if (!handedOff) gate.release()
+            if (acquired && !handedOff) gate.release()
         }
     }
 
@@ -389,6 +524,89 @@ internal object JsRuntimeThreads {
         pool.trySend(js)
         gate.release()
     }
+
+    // ------------------------------------------------------------ 池指标（P2 监控）
+
+    private val borrowedCount = AtomicLong(0L)
+    private val borrowFailures = AtomicLong(0L)
+    private val callTimeouts = AtomicLong(0L)
+    private val totalWaitNs = AtomicLong(0L)
+    private val maxWaitNs = AtomicLong(0L)
+
+    private fun recordBorrowSuccess(waitNs: Long) {
+        val safeWait = waitNs.coerceAtLeast(0L)
+        totalWaitNs.addAndGet(safeWait)
+        maxWaitNs.accumulateAndGet(safeWait) { old, value -> if (value > old) value else old }
+        val count = borrowedCount.incrementAndGet()
+        if (count % STATS_SAMPLE_INTERVAL == 0L) {
+            JsRuntimeDiagnostics.event("JS_POOL_STATS", stats().toEventMap())
+        }
+    }
+
+    /** 脚本调用超时计一次失败：和 borrow 等待失败一起构成池失败率。 */
+    fun noteCallTimeout() {
+        callTimeouts.incrementAndGet()
+    }
+
+    fun stats(): JsRuntimePoolStats {
+        val gateReady = gateLazy.isInitialized()
+        val permits = appliedPermits.takeIf { it > 0 } ?: effectivePermits()
+        val borrowed = borrowedCount.get()
+        val failures = borrowFailures.get()
+        val timeouts = callTimeouts.get()
+        return JsRuntimePoolStats(
+            configuredCapacity = ensureCapacity(),
+            poolSize = if (poolReady) poolSize else 0,
+            permits = permits,
+            inUse = if (gateReady) gate.inUseCount() else 0,
+            waiting = if (gateReady) gate.waitingCount() else 0,
+            borrowed = borrowed,
+            borrowFailures = failures,
+            timeouts = timeouts,
+            totalWaitMs = totalWaitNs.get() / 1_000_000L,
+            maxWaitMs = maxWaitNs.get() / 1_000_000L,
+            pressure = currentPressure().name,
+        )
+    }
+
+    private const val STATS_SAMPLE_INTERVAL = 50L
+}
+
+/** QuickJS 池运行指标：容量、等待时间与失败率，供诊断/压测采样。 */
+data class JsRuntimePoolStats(
+    val configuredCapacity: Int,
+    val poolSize: Int,
+    val permits: Int,
+    val inUse: Int,
+    val waiting: Int,
+    val borrowed: Long,
+    val borrowFailures: Long,
+    val timeouts: Long,
+    val totalWaitMs: Long,
+    val maxWaitMs: Long,
+    val pressure: String,
+) {
+    val failureRate: Double
+        get() {
+            val total = borrowed + borrowFailures + timeouts
+            return if (total <= 0L) 0.0 else (borrowFailures + timeouts).toDouble() / total
+        }
+
+    fun toEventMap(): Map<String, Any?> = mapOf(
+        "configured" to configuredCapacity,
+        "poolSize" to poolSize,
+        "permits" to permits,
+        "inUse" to inUse,
+        "waiting" to waiting,
+        "borrowed" to borrowed,
+        "borrowFailures" to borrowFailures,
+        "timeouts" to timeouts,
+        "avgWaitMs" to if (borrowed > 0) totalWaitMs / borrowed else 0L,
+        "totalWaitMs" to totalWaitMs,
+        "maxWaitMs" to maxWaitMs,
+        "failureRate" to "%.3f".format(java.util.Locale.US, failureRate),
+        "pressure" to pressure,
+    )
 }
 
 /**
@@ -405,32 +623,75 @@ internal object JsRuntimeThreads {
 object JsFirstFrameGate {
     private const val MAX_HOLD_MS = 12_000L
 
-    @Volatile private var held = false
-    @Volatile private var holdStartedAt = 0L
+    /**
+     * 会话闸门凭证：每次 [hold] 产生唯一令牌，只有持有者本人能解除自己的挂起。
+     * 同进程可能有多个播放会话重叠（快速切剧/返回再进），旧会话释放绝不能放行新会话。
+     */
+    class Ticket internal constructor(internal val id: Long)
+
+    private val lock = Any()
+    /** ticket.id -> 挂起开始时刻（单调毫秒）。每个持有者独立计时、独立超时。 */
+    private val holds = LinkedHashMap<Long, Long>()
+    private var nextId = 0L
     /** 放行后的后台宽限期：首帧刚出来时先让交互取流/邻槽首帧跑一会儿，后台 JS 稍后进场。 */
     @Volatile private var backgroundGraceUntil = 0L
 
-    fun hold() {
-        if (!held) {
-            holdStartedAt = SystemClock.elapsedRealtime()
-            held = true
+    private fun nowMs(): Long = System.nanoTime() / 1_000_000L
+
+    /** 注册一个挂起者；返回的令牌必须交回 [open] 才能解除本次挂起。 */
+    fun hold(): Ticket = synchronized(lock) {
+        val ticket = Ticket(++nextId)
+        holds[ticket.id] = nowMs()
+        ticket
+    }
+
+    /**
+     * 解除 [ticket] 对应的挂起；只有持票会话能解除自己的挂起，其它会话的挂起不受影响。
+     * 传 null 或重复调用是安全的 no-op；[graceMs] 是全局后台宽限提示，不影响仍被持有的挂起。
+     */
+    fun open(ticket: Ticket?, graceMs: Long = 0L) {
+        if (ticket != null) synchronized(lock) { holds.remove(ticket.id) }
+        if (graceMs > 0L) {
+            val until = nowMs() + graceMs
+            if (until > backgroundGraceUntil) backgroundGraceUntil = until
         }
     }
 
-    fun open(graceMs: Long = 0L) {
-        if (graceMs > 0L) {
-            val until = SystemClock.elapsedRealtime() + graceMs
-            if (until > backgroundGraceUntil) backgroundGraceUntil = until
+    private fun pruneLocked(now: Long) {
+        val iterator = holds.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (now - entry.value >= MAX_HOLD_MS) iterator.remove()
         }
-        held = false
+    }
+
+    /** 当前仍有效的挂起数（到期持有者会被清理）。 */
+    internal fun activeHoldCount(nowMs: Long = nowMs()): Int = synchronized(lock) {
+        pruneLocked(nowMs)
+        holds.size
+    }
+
+    internal fun owns(ticket: Ticket?): Boolean = ticket != null && synchronized(lock) {
+        pruneLocked(nowMs())
+        holds.containsKey(ticket.id)
+    }
+
+    internal fun resetForTest() {
+        synchronized(lock) { holds.clear() }
+        backgroundGraceUntil = 0L
+    }
+
+    private fun isHeld(): Boolean = synchronized(lock) {
+        pruneLocked(nowMs())
+        holds.isNotEmpty()
     }
 
     suspend fun awaitIfBackground(interactive: Boolean) {
         if (interactive) return
-        while (held && SystemClock.elapsedRealtime() - holdStartedAt < MAX_HOLD_MS) {
+        while (isHeld()) {
             delay(40L)
         }
-        while (SystemClock.elapsedRealtime() < backgroundGraceUntil) {
+        while (nowMs() < backgroundGraceUntil) {
             delay(40L)
         }
     }

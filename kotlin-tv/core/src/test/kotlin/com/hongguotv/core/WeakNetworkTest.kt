@@ -176,4 +176,40 @@ class WeakNetworkTest {
         // 恢复正常样本后仍可正常升级（带 1.3 倍余量后仍高于 4Mbps 阈值，直接解除限制）
         assertEquals(0, d.onTick(10_000L, 9_000_000L, false, freshSample = true))
     }
+
+    @Test fun `弱网抖动与异常样本压力下档位合法且可恢复`() {
+        val d = WeakNetworkDetector()
+        val validTiers = setOf(0, 360, 480, 540, 720)
+        var now = 0L
+        // 100 轮弱网/抖动/异常值交替，每轮 1.5s，验证决策始终落在合法档位且不抛异常。
+        repeat(100) { cycle ->
+            repeat(3) {
+                now += 500
+                val bandwidth = when (cycle % 7) {
+                    0 -> 0L
+                    1 -> -1L
+                    2 -> 20_000_000_000L
+                    3 -> 500_000L
+                    else -> 1_500_000L
+                }
+                val cap = d.onTick(now, bandwidth, stalled = cycle % 3 == 0, freshSample = cycle % 5 == 0)
+                assert(cap in validTiers) { "第 $cycle 轮产生非法档位 $cap" }
+            }
+            // 每 10 轮给一段 3 秒好样本（带新鲜证据），避免长期弱网状态一直保持。
+            if (cycle % 10 == 9) {
+                repeat(3) {
+                    now += 1_000
+                    val cap = d.onTick(now, 9_000_000L, false, freshSample = true)
+                    assert(cap in validTiers) { "恢复阶段产生非法档位 $cap" }
+                }
+            }
+        }
+        // 最终持续稳定强网 60 秒后必须完全解除降档。
+        var finalCap = -1
+        repeat(60) {
+            now += 1_000
+            finalCap = d.onTick(now, 9_000_000L, false, freshSample = true)
+        }
+        assertEquals("持续强网稳定后应恢复不限档", 0, finalCap)
+    }
 }

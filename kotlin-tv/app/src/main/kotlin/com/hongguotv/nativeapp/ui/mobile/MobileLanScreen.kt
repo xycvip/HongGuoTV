@@ -139,6 +139,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
@@ -472,8 +473,11 @@ fun MobileLanScreen(
                     enter = fadeIn(tween(240)) + expandVertically(animationSpec = tween(280, easing = FastOutSlowInEasing)),
                     exit = fadeOut(tween(180)) + shrinkVertically(animationSpec = tween(220, easing = FastOutSlowInEasing)),
                 ) {
+                    val remotePlayback = lanState.remotePlayback
                     LanRemoteCard(
-                        volume = lanState.remotePlayback?.volume ?: 50,
+                        volume = remotePlayback?.volume ?: 50,
+                        volumeLevel = remotePlayback?.volumeLevel ?: -1,
+                        volumeMax = remotePlayback?.volumeMax ?: 0,
                         onVolume = { percent -> vm.lan.sendCommand(LanProtocol.Action.VOLUME, volume = percent) },
                         onKey = { code -> vm.lan.sendCommand(LanProtocol.Action.KEY, keyCode = code) },
                         onCollapse = { remoteExpanded = false },
@@ -1780,7 +1784,7 @@ private fun LanConnectedPanel(
             LanActionChip(Icons.Rounded.FolderOpen, "传送文件", Modifier.weight(1f), onClick = onPickFile)
             LanActionChip(
                 Icons.Rounded.Tv,
-                "遥控",
+                "应用遥控",
                 Modifier.weight(1f),
                 active = remoteExpanded,
                 onClick = onRemoteToggle,
@@ -2177,6 +2181,8 @@ private fun LanGlassProgressCapsule(
 @Composable
 private fun LanRemoteCard(
     volume: Int,
+    volumeLevel: Int,
+    volumeMax: Int,
     onVolume: (Int) -> Unit,
     onKey: (Int) -> Unit,
     onCollapse: () -> Unit,
@@ -2184,9 +2190,9 @@ private fun LanRemoteCard(
     LanSectionCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text("遥控", color = MobileColors.Ink, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                Text("应用遥控", color = MobileColors.Ink, fontSize = 15.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(2.dp))
-                Text("滑动圆盘移动焦点，下方调音量", color = MobileColors.Muted, fontSize = 11.sp)
+                Text("仅电视端应用运行时可用 · 圆盘移焦点", color = MobileColors.Muted, fontSize = 11.sp)
             }
             Box(
                 Modifier
@@ -2202,7 +2208,12 @@ private fun LanRemoteCard(
         Spacer(Modifier.height(16.dp))
         LanRemoteDial(onKey = onKey)
         Spacer(Modifier.height(14.dp))
-        LanRemoteVolumeRow(volume = volume, onVolume = onVolume)
+        LanRemoteVolumeRow(
+            volume = volume,
+            volumeLevel = volumeLevel,
+            volumeMax = volumeMax,
+            onVolume = onVolume,
+        )
         Spacer(Modifier.height(12.dp))
         Box(
             Modifier
@@ -2327,27 +2338,51 @@ private fun ColumnScope.LanRemoteDial(onKey: (Int) -> Unit) {
     }
 }
 
-/** 音量并入遥控：3dp 细轨 + 双环游标 + 两端 ±5 微调 + 图标静音，与进度条同一套视觉语言。 */
+/** 音量并入遥控：3dp 细轨 + 双环游标 + 两端 ±1 微调 + 图标静音，与进度条同一套视觉语言。
+ *  优先显示电视上报的实际系统音量档位（volumeLevel / volumeMax）；老版本电视只报百分比时回退到 0..100。 */
 @Composable
 private fun LanRemoteVolumeRow(
     volume: Int,
+    volumeLevel: Int,
+    volumeMax: Int,
     onVolume: (Int) -> Unit,
 ) {
-    var local by remember { mutableIntStateOf(if (volume in 0..100) volume else 50) }
-    var lastNonZero by remember { mutableIntStateOf(if (volume in 1..100) volume else 50) }
+    val useActual = volumeMax in 1..1000
+    val scaleMax = if (useActual) volumeMax else 100
+    // 电视端心跳是百分比；实际档位缺失时用百分比折算，保证旧版本电视仍可正常调。
+    val incoming = if (useActual) {
+        when {
+            volumeLevel in 0..scaleMax -> volumeLevel
+            volume in 0..100 -> LanModels.volumeLevel(volume, scaleMax).coerceIn(0, scaleMax)
+            else -> -1
+        }
+    } else {
+        volume.takeIf { it in 0..100 } ?: -1
+    }
+    var local by remember(scaleMax) { mutableIntStateOf(if (incoming >= 0) incoming else scaleMax / 2) }
+    var lastNonZero by remember(scaleMax) {
+        mutableIntStateOf(when {
+            incoming > 0 -> incoming
+            incoming == 0 -> maxOf(1, scaleMax / 2)
+            else -> scaleMax / 2
+        })
+    }
     var lastInteractAt by remember { mutableStateOf(0L) }
-    LaunchedEffect(volume) {
-        if (volume in 0..100 && System.currentTimeMillis() - lastInteractAt > 1_500L) {
-            local = volume
-            if (volume > 0) lastNonZero = volume
+    LaunchedEffect(volume, volumeLevel, volumeMax) {
+        if (incoming >= 0 && System.currentTimeMillis() - lastInteractAt > 1_500L) {
+            local = incoming
+            if (incoming > 0) lastNonZero = incoming
         }
     }
+    // 对外仍按协议发送 0..100 百分比（兼容旧版电视）；四舍五入保证实际档位能精确往返。
+    fun toPercent(level: Int): Int =
+        if (useActual) LanModels.volumePercent(level, scaleMax).coerceIn(0, 100) else level.coerceIn(0, 100)
     fun apply(target: Int) {
-        val v = target.coerceIn(0, 100)
+        val v = target.coerceIn(0, scaleMax)
         local = v
         if (v > 0) lastNonZero = v
         lastInteractAt = System.currentTimeMillis()
-        onVolume(v)
+        onVolume(toPercent(v))
     }
     val lineColor = MobileColors.Line
     val accentColor = MobileColors.Accent
@@ -2362,7 +2397,7 @@ private fun LanRemoteVolumeRow(
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        LanVolumeStepButton("−") { apply(local - 5) }
+        LanVolumeStepButton("−") { apply(local - 1) }
         Spacer(Modifier.width(8.dp))
         Icon(
             if (local == 0) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
@@ -2377,11 +2412,11 @@ private fun LanRemoteVolumeRow(
             Modifier
                 .weight(1f)
                 .height(26.dp)
-                .pointerInput(Unit) {
+                .pointerInput(scaleMax) {
                     var lastSent = -1
                     var lastAt = 0L
                     fun applyAt(x: Float, width: Int) {
-                        val target = ((x / width.coerceAtLeast(1)).coerceIn(0f, 1f) * 100).toInt()
+                        val target = ((x / width.coerceAtLeast(1)).coerceIn(0f, 1f) * scaleMax).roundToInt()
                         val now = System.currentTimeMillis()
                         local = target
                         if (target > 0) lastNonZero = target
@@ -2389,13 +2424,13 @@ private fun LanRemoteVolumeRow(
                         if (target != lastSent && now - lastAt > 100L) {
                             lastSent = target
                             lastAt = now
-                            onVolume(target)
+                            onVolume(toPercent(target))
                         }
                     }
                     detectHorizontalDragGestures(
                         onDragStart = { lastSent = -1; lastAt = 0L; applyAt(it.x, size.width) },
-                        onDragEnd = { onVolume(local) },
-                        onDragCancel = { onVolume(local) },
+                        onDragEnd = { onVolume(toPercent(local)) },
+                        onDragCancel = { onVolume(toPercent(local)) },
                     ) { change, _ -> applyAt(change.position.x, size.width) }
                 },
         ) {
@@ -2408,7 +2443,7 @@ private fun LanRemoteVolumeRow(
                     size = Size(size.width, barH),
                     cornerRadius = CornerRadius(barH / 2f),
                 )
-                val filled = (size.width * (local / 100f)).coerceIn(0f, size.width)
+                val filled = (size.width * (local / scaleMax.toFloat())).coerceIn(0f, size.width)
                 if (filled > 0f) {
                     drawRoundRect(
                         color = accentColor,
@@ -2424,7 +2459,7 @@ private fun LanRemoteVolumeRow(
         }
         Spacer(Modifier.width(8.dp))
         Text(
-            "$local%",
+            "$local",
             color = MobileColors.AccentText,
             fontSize = 11.5.sp,
             fontWeight = FontWeight.Bold,
@@ -2432,7 +2467,7 @@ private fun LanRemoteVolumeRow(
             textAlign = TextAlign.Right,
         )
         Spacer(Modifier.width(8.dp))
-        LanVolumeStepButton("+") { apply(local + 5) }
+        LanVolumeStepButton("+") { apply(local + 1) }
     }
 }
 

@@ -74,6 +74,16 @@ data class AppUpdate(val versionCode: Long, val versionName: String, val minSdk:
             require(update.versionCode in 1..Int.MAX_VALUE.toLong() && update.minSdk in 23..100)
             require(update.versionName.matches(Regex("[0-9][0-9A-Za-z.+-]{0,63}")))
             require(update.tag.matches(Regex(Regex.escape(releaseTagPrefix) + "[0-9][0-9A-Za-z.+-]{0,80}")))
+            // 清单内部构建一致性：tag 必须指向同一个 versionName，APK 文件名必须带同一版本号。
+            // 防止手工改错清单 / 复用旧 tag 时把别的构建当成当前版本发布。
+            require(update.tag.removePrefix(releaseTagPrefix) == manifestVersionName) {
+                "更新标签版本与 versionName 不一致"
+            }
+            val versionBase = Regex("^[0-9]+(?:\\.[0-9]+)*").find(manifestVersionName)?.value.orEmpty()
+            val versionToken = Regex("(^|[^0-9])" + Regex.escape(versionBase) + "([^0-9]|$)")
+            require(versionBase.isNotEmpty() && versionToken.containsMatchIn(update.fileName)) {
+                "安装包文件名与 versionName 不一致"
+            }
             val expectedGitHubUrl = "https://github.com/$releaseRepository/releases/download/${update.tag}/${update.fileName}"
             val expectedGitCodeUrls = setOf(
                 "https://gitcode.com/xycvip/hongguotv/releases/download/${update.tag}/${update.fileName}",

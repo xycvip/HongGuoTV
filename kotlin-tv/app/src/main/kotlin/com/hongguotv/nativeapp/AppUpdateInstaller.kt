@@ -10,7 +10,9 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import com.hongguotv.core.ApkBuildIdentity
 import com.hongguotv.core.AppUpdate
+import com.hongguotv.core.UpdateConsistency
 import com.hongguotv.core.UpdateFiles
 import java.io.File
 import java.io.IOException
@@ -33,22 +35,30 @@ internal object AppUpdateInstaller {
         }
         val candidate = pm.getPackageArchiveInfo(apk.path, flags) ?: throw IOException("安装包无法识别")
         val installed = pm.getPackageInfo(context.packageName, flags)
-        val version = if (Build.VERSION.SDK_INT >= 28) candidate.longVersionCode else candidate.versionCode.toLong()
+        fun versionCode(info: android.content.pm.PackageInfo): Long =
+            if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong()
         fun signers(info: android.content.pm.PackageInfo) =
             ((if (Build.VERSION.SDK_INT >= 28) info.signingInfo?.apkContentsSigners else null) ?: info.signatures)
                 ?.map { it.toCharsString() }?.toSet().orEmpty()
-        if (candidate.packageName != context.packageName ||
-            version != update.versionCode ||
-            candidate.versionName != update.versionName ||
-            version <= BuildConfig.VERSION_CODE ||
-            // ApplicationInfo.minSdkVersion 是 API 24 才有的字段；API 23 上跳过此项，
-            // 目标包若要求更高系统版本，系统安装器自身会拒绝安装。
-            (Build.VERSION.SDK_INT >= 24 && candidate.applicationInfo?.minSdkVersion != update.minSdk) ||
-            signers(installed).isEmpty() ||
-            signers(installed) != signers(candidate)
-        ) {
-            throw IOException("新版包名、版本或签名不匹配，已阻止安装")
-        }
+        fun identity(info: android.content.pm.PackageInfo, minSdk: Int?) = ApkBuildIdentity(
+            packageName = info.packageName.orEmpty(),
+            versionCode = versionCode(info),
+            versionName = info.versionName,
+            minSdk = minSdk,
+            signers = signers(info),
+        )
+        UpdateConsistency.verifyInstall(
+            update = update,
+            expectedPackageName = context.packageName,
+            installed = identity(installed, null),
+            candidate = identity(
+                candidate,
+                // ApplicationInfo.minSdkVersion 是 API 24 才有；低版本系统安装器会自行校验。
+                if (Build.VERSION.SDK_INT >= 24) candidate.applicationInfo?.minSdkVersion else null,
+            ),
+            runningVersionCode = BuildConfig.VERSION_CODE.toLong(),
+            deviceSdk = Build.VERSION.SDK_INT,
+        )
     }
 
     /** 版本更新包：先校验签名/版本，再走通用安装流程。 */

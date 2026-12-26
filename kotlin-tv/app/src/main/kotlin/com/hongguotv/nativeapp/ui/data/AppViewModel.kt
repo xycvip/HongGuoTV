@@ -2921,6 +2921,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val session = s ?: return null
         if (session.isReleased) return null
         val local = lan.state.value
+        // 同时上报百分比与实际系统音量档位：手机端优先按实际档位显示和 ±1 微调，
+        // 老版本手机未识别档位字段时仍可继续用百分比。
+        val audio = runCatching {
+            val am = getApplication<Application>().getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
+            val max = am?.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC) ?: 0
+            if (am != null && max > 0) {
+                val level = am.getStreamVolume(android.media.AudioManager.STREAM_MUSIC).coerceIn(0, max)
+                Triple(level, max, com.hongguotv.core.LanModels.volumePercent(level, max))
+            } else {
+                Triple(-1, 0, -1)
+            }
+        }.getOrDefault(Triple(-1, 0, -1))
         return com.hongguotv.core.LanModels.Playback(
             seriesId = session.series.id,
             title = session.series.title,
@@ -2938,11 +2950,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             playing = session.playing,
             episodes = session.episodes,
             senderName = local.deviceName,
-            volume = runCatching {
-                val am = getApplication<Application>().getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
-                val max = am?.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC) ?: 0
-                if (max > 0) am!!.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) * 100 / max else -1
-            }.getOrDefault(-1),
+            volume = audio.third,
+            volumeLevel = audio.first,
+            volumeMax = audio.second,
         )
     }
 
@@ -3066,7 +3076,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             val am = getApplication<Application>().getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
                             val max = am?.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC) ?: 0
                             if (am != null && max > 0) {
-                                val target = (command.volume * max / 100f).toInt().coerceIn(0, max)
+                                val target = com.hongguotv.core.LanModels.volumeLevel(command.volume, max).coerceIn(0, max)
                                 am.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, target, 0)
                             }
                         }

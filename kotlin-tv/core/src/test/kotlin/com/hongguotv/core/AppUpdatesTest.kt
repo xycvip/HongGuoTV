@@ -185,4 +185,24 @@ class AppUpdatesTest {
         ))
     }
 
+    @Test fun manifestTagAndFileNameMustMatchVersionName() {
+        // tag 后缀与 versionName 不一致：拒绝（防止复用旧 tag 发布错版本）。
+        assertThrows(IllegalArgumentException::class.java) {
+            AppUpdate.parse(json().put("tag", "hongguotv-v1.0.0").toString())
+        }
+        // APK 文件名缺少同一版本号 token：拒绝。
+        val wrongName = json()
+        wrongName.getJSONObject("apk").put("name", "HongguoTV-1.0.0-build.1.apk")
+        assertThrows(IllegalArgumentException::class.java) {
+            AppUpdate.parse(wrongName.toString())
+        }
+        // 完整版本号命中文件名时通过；版本号不能只是更长数字串的后缀（0.9 不匹配 10.9）。
+        val extended = json().put("versionName", "0.9.1").put("tag", "hongguotv-v0.9.1")
+        extended.getJSONObject("apk").put("name", "HongguoTV-0.9.1-build.1.apk")
+        assertEquals("HongguoTV-0.9.1-build.1.apk", AppUpdate.parse(extended.toString()).fileName)
+        val partial = json().put("versionName", "0.9").put("tag", "hongguotv-v0.9")
+        partial.getJSONObject("apk").put("name", "HongguoTV-10.9-build.1.apk")
+        assertThrows(IllegalArgumentException::class.java) { AppUpdate.parse(partial.toString()) }
+    }
+
 }

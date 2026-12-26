@@ -111,6 +111,7 @@ class JsScriptRunner(
                 }
             }
         } catch (error: TimeoutCancellationException) {
+            JsRuntimeThreads.noteCallTimeout()
             JsRuntimeDiagnostics.event(
                 "JS_CALL_TIMEOUT",
                 mapOf(

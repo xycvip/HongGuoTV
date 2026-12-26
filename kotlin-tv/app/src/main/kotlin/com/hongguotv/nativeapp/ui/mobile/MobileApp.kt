@@ -491,8 +491,14 @@ private fun MobileAppContent(
     LaunchedEffect(state.lanOpen) {
         val open = state.lanOpen ?: return@LaunchedEffect
         vm.consumeLanOpen()
-        // 同剧同集已在播放页时直接复用会话 seek+play；否则按 nonce 重建会话按新进度起播。
-        if (!vm.applyHandoffToActivePlayer(open.series.id, open.episodeIndex, open.positionMs)) {
+        // 只有当前就在播放页时才允许复用会话 seek+play。停在「连接电视」等页面时，
+        // 首页共享会话可能还没释放：不能把流转结果落到后台不可见会话上，必须正常进播放页。
+        val reused = route is MobileRoute.Player &&
+            vm.applyHandoffToActivePlayer(open.series.id, open.episodeIndex, open.positionMs)
+        // 流转回来要直接看到播放画面：详情覆盖层盖在播放页上时也必须一并关掉。
+        if (reused) playerDetailOverlay = null
+        if (!reused) {
+            playerDetailOverlay = null
             navigate(
                 MobileRoute.Player(
                     open.series, open.episodes, open.episodeIndex, open.positionMs,
@@ -1021,16 +1027,20 @@ private fun MobileAppContent(
                             (targetEp.isNullOrBlank() || it.currentEpisodeId == targetEp)
                     }
                 }
-                MobilePlayerScreen(
-                    route = current,
-                    vm = vm,
-                    onBack = { goBack() },
-                    // 点剧名：打开详情覆盖层（不切路由），播放页 session 存活、静默暂停。
-                    onOpenDetail = { series, _, _ -> playerDetailOverlay = series },
-                    detailOverlayOpen = detailOverlayOpen,
-                    // 第二层评论已内聚到播放页自己挂载，不再走根层跨层回调。
-                    externalSession = handoff,
-                )
+                // key(current, handoff)：流转/重建会话时整棵播放页子树随会话一起重建，
+                // 与电视端 key(session) 对齐，避免选集面板/控件显隐等局部状态残留到新会话。
+                key(current, handoff) {
+                    MobilePlayerScreen(
+                        route = current,
+                        vm = vm,
+                        onBack = { goBack() },
+                        // 点剧名：打开详情覆盖层（不切路由），播放页 session 存活、静默暂停。
+                        onOpenDetail = { series, _, _ -> playerDetailOverlay = series },
+                        detailOverlayOpen = detailOverlayOpen,
+                        // 第二层评论已内聚到播放页自己挂载，不再走根层跨层回调。
+                        externalSession = handoff,
+                    )
+                }
             }
 
             MobileRoute.Settings -> MobileSettingsScreen(

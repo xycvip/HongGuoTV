@@ -3,6 +3,7 @@ package com.hongguotv.core
 
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.math.roundToInt
 
 /**
  * 局域网互动的业务数据结构与编解码（纯 JVM）。
@@ -15,6 +16,14 @@ object LanModels {
     fun danmakuPosition(value: Int) = value.coerceIn(0, 3)
     /** ×N 归一化：1..999。 */
     fun danmakuRepeat(value: Int) = value.coerceIn(1, 999)
+
+    /** 系统音量档位 → 局域网协议使用的 0..100 百分比；max <= 0 表示无法读取。 */
+    fun volumePercent(level: Int, max: Int): Int =
+        if (max > 0) (level.coerceIn(0, max) * 100f / max).roundToInt().coerceIn(0, 100) else -1
+
+    /** 协议百分比 → 系统音量档位（四舍五入），与 [volumePercent] 配合可精确往返。 */
+    fun volumeLevel(percent: Int, max: Int): Int =
+        if (max > 0 && percent in 0..100) (percent * max / 100f).roundToInt().coerceIn(0, max) else -1
 
     /** 一端当前播放状态；供手机副屏与回家续播使用。 */
     data class Playback(
@@ -32,6 +41,10 @@ object LanModels {
         val senderName: String = "",
         /** 对端当前媒体音量百分比 0..100，-1 表示未上报。 */
         val volume: Int = -1,
+        /** 对端媒体音量当前档位（系统音量刻度），-1 表示未上报。 */
+        val volumeLevel: Int = -1,
+        /** 对端媒体音量最大档位，0 表示未上报。 */
+        val volumeMax: Int = 0,
     ) {
         fun toJson(): JSONObject = JSONObject()
             .put("seriesId", seriesId).put("title", title).put("cover", cover)
@@ -42,6 +55,8 @@ object LanModels {
             .put("episodes", JSONArray().also { episodes.forEach(it::put) })
             .put("senderName", senderName)
             .put("volume", volume)
+            .put("volumeLevel", volumeLevel)
+            .put("volumeMax", volumeMax)
 
         companion object {
             fun fromJson(json: JSONObject): Playback = Playback(
@@ -61,6 +76,8 @@ object LanModels {
                 }.orEmpty(),
                 senderName = LanProtocol.safeText(json.optString("senderName"), 40),
                 volume = json.optInt("volume", -1).takeIf { it in 0..100 } ?: -1,
+                volumeLevel = json.optInt("volumeLevel", -1).takeIf { it in 0..1000 } ?: -1,
+                volumeMax = json.optInt("volumeMax", 0).takeIf { it in 1..1000 } ?: 0,
             )
         }
     }

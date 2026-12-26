@@ -671,7 +671,7 @@ internal fun PlayerScreen(
     // 400ms 位置心跳：单次异常绝不能终止循环，否则 session.position 冻结在旧值，
     // 进度条的显示时钟被 ceiling(pos+800ms) 钉死，而 ExoPlayer 仍在正常播；
     // 直到暂停时 togglePlay→save() 读一次实时位置，进度条才「跳到实际位置」后又冻住。
-    LaunchedEffect(Unit) {
+    LaunchedEffect(session) {
         while (true) {
             runCatching { session.refreshPosition() }
             delay(400)
@@ -924,7 +924,7 @@ internal fun PlayerScreen(
         Box(
             Modifier
                 .fillMaxSize()
-                .pointerInput(Unit) {
+                .pointerInput(session) {
                     detectTapGestures(
                         onTap = {
                             // 第一层导览可见时：轻点等同确定键，收起导览层进入纯播放；不弹出控制层。
@@ -958,6 +958,7 @@ internal fun PlayerScreen(
                 // controlRotation 必须进 key：pointerInput 的 block 在 key 不变时不会重建，
                 // 旋转角度变了却还用旧闭包，手势会按上一个角度换算。
                 .pointerInput(
+                    session,
                     introLayer && !controlsVisible && !episodesOpen && session.error == null,
                     startupCategory,
                     activeCandidates.size,
