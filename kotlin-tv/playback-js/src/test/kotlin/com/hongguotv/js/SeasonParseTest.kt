@@ -70,12 +70,14 @@ class SeasonParseTest {
     }
 
     @Test
-    fun `待上线季缺预约凭证时不可预约`() {
+    fun `待上线季缺预约凭证时仍可本机预约`() {
+        // 待上线季没有官方 item_id 也能记为本机预约；reservationId 留空，云端预约不提交。
         val raw = """[{"number":2,"drama":{"sourceId":"7000000000002","title":"星河故事 第二季","upcoming":true}}]"""
         val seasons = HongguoJsContent.parseSeasons(raw)
         assertEquals(1, seasons.size)
         assertTrue(seasons[0].upcoming)
-        assertTrue(!seasons[0].reservable)
+        assertEquals("", seasons[0].reservationId)
+        assertTrue(seasons[0].reservable)
     }
 
     @Test

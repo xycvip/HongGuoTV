@@ -1946,6 +1946,21 @@ object LanSyncCodec {
     fun favoritesJson(rows: List<com.hongguotv.core.Series>): JSONArray =
         JSONArray(rows.map { it.toJson() })
 
+    /**
+     * 本机预约（含取消墓碑与云端镜像标记）：随局域网同步包双向合并，旧版本无此字段时安全返回空。
+     * 记录总数上限为 LocalReservations.MAX_RECORDS（墓碑优先保留，90 天过期清理），
+     * 每条携带完整 Series 以支持对端离线展示，通常预约量下体积可控。
+     */
+    fun reservations(json: JSONObject): List<com.hongguotv.core.LocalReservation> =
+        json.optJSONArray("reservations")?.let { arr ->
+            (0 until arr.length()).mapNotNull { i ->
+                runCatching { com.hongguotv.core.LocalReservation.fromJson(arr.optJSONObject(i)) }.getOrNull()
+            }
+        }.orEmpty()
+
+    fun reservationsJson(rows: List<com.hongguotv.core.LocalReservation>): JSONArray =
+        JSONArray(rows.map { it.toJson() })
+
     fun historyJson(rows: List<com.hongguotv.core.BackupProgress>): JSONArray =
         JSONArray(rows.map { p ->
             JSONObject().put("series", p.series.toJson()).put("episodeId", p.episodeId)

@@ -94,8 +94,8 @@ private fun SignedInContent(
             vm.loadCloudReservations(force = true)
         }
     }
-    // 与 TV 端一致：云同步是数据隔离总开关。开启时数字读本机库（同步结果），
-    // 关闭时读云端缓存计数；关闭时三个账号数据入口置灰、点击只弹门控提示不跳转。
+    // 与 TV 端一致：云同步是历史/收藏的数据隔离总开关。开启时数字读本机库（同步结果），
+    // 关闭时读云端缓存计数；关闭时历史/收藏入口置灰并弹门控提示。预约始终可用（含本机预约）。
     val useLocalData = account.syncEnabled
     val dataGated = !account.syncEnabled
     // 首次开启前弹三选一；首次成功后 VM 内部降级为 MERGE，之后恒为双向同步。
@@ -135,12 +135,14 @@ private fun SignedInContent(
                 modifier = Modifier.weight(1f),
                 enabled = !dataGated,
             ) { if (dataGated) showSyncGateTip = true else onOpenLibrary(LibrarySection.FAVORITES) }
+            // 预约包含本机预约（无需登录/云同步），始终可进入「我的」页预约分区；
+            // 不开云同步时只显示本机预约，不会被账号云端缓存污染，因此不置灰。
             CloudStat(
-                label = "云端预约",
-                value = if (useLocalData) library.reservations.size else account.cloudReservationCount,
+                label = "预约",
+                value = library.reservations.size,
                 modifier = Modifier.weight(1f),
-                enabled = !dataGated,
-            ) { if (dataGated) showSyncGateTip = true else onOpenLibrary(LibrarySection.RESERVATIONS) }
+                enabled = true,
+            ) { onOpenLibrary(LibrarySection.RESERVATIONS) }
         }
         Spacer(Modifier.height(14.dp))
         Column(Modifier.fillMaxWidth().mobileCard(18.dp).padding(vertical = 4.dp)) {
@@ -210,8 +212,9 @@ private fun SignedInContent(
 
     // 首次开启云同步：三选一确认（合并 / 云端覆盖 / 本地覆盖），确认后交给 VM 落模式并 runSync。
     if (showSyncConfirm) {
-        val localCount = library.favorites.size + library.history.size
-        val cloudCount = account.cloudFavorites + account.cloudHistory
+        // 开启同步前处于严格隔离态：library.reservations 只含本机预约；账号侧云端预约计数取只读缓存。
+        val localCount = library.favorites.size + library.history.size + library.reservations.count { it.local }
+        val cloudCount = account.cloudFavorites + account.cloudHistory + account.cloudCacheReservations.size
         AlertDialog(
             onDismissRequest = { showSyncConfirm = false },
             title = { Text("开启云同步") },
@@ -224,17 +227,17 @@ private fun SignedInContent(
                     )
                     SyncModeChoice(
                         title = "合并云端数据",
-                        desc = "两边取并集，冲突按最新时间取新；之后自动双向同步",
+                        desc = "两边取并集，冲突按最新时间取新，本机预约会同步到账号；之后自动双向同步",
                         selected = selectedSyncMode == SyncMode.MERGE,
                     ) { selectedSyncMode = SyncMode.MERGE }
                     SyncModeChoice(
                         title = "云端覆盖到本地",
-                        desc = "首次用账号内容替换本机收藏与历史，本机独有记录会丢弃",
+                        desc = "首次用账号内容替换本机收藏、历史与预约，本机独有记录会丢弃",
                         selected = selectedSyncMode == SyncMode.CLOUD_WINS,
                     ) { selectedSyncMode = SyncMode.CLOUD_WINS }
                     SyncModeChoice(
                         title = "本地覆盖到云端",
-                        desc = "首次把本机收藏与历史上传到账号，账号多出的记录会移除",
+                        desc = "首次把本机收藏、历史与预约上传到账号，账号多出的记录会移除",
                         selected = selectedSyncMode == SyncMode.LOCAL_WINS,
                     ) { selectedSyncMode = SyncMode.LOCAL_WINS }
                 }

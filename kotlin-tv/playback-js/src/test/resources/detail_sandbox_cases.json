@@ -1,0 +1,122 @@
+[
+  {
+    "label": "current_v1.0.63 / official_missing_web_none",
+    "seriesId": "7412345678901234567",
+    "result": {
+      "ok": true,
+      "data": "{\"drama\":{\"id\":\"hongguo:7412345678901234567\",\"source\":\"hongguo\",\"sourceId\":\"7412345678901234567\",\"title\":\"短剧 7412345678901234567\",\"name\":\"短剧 7412345678901234567\",\"desc\":\"\",\"intro\":\"\",\"cover\":\"\",\"coverUrl\":\"\",\"categoryName\":\"短剧\",\"channelName\":\"红果\",\"remark\":\"全1集\",\"totalEpisode\":\"1\",\"episodeCount\":\"1\",\"tags\":[\"短剧\"],\"releaseStatus\":\"finished\",\"score\":\"\",\"views\":\"\",\"heat\":\"\",\"favoriteText\":\"\",\"onlineDate\":\"\",\"tagInfo\":null,\"rank\":0,\"contentType\":0},\"chapters\":[{\"id\":\"hongguo:7412345678901234567:7412345678901234567\",\"source\":\"hongguo\",\"title\":\"第1集\",\"videoUrl\":\"hongguo-cenc://7412345678901234567\",\"currentEpisode\":1,\"playUrl\":\"https://hongguoduanju.com/player/7412345678901234567/7412345678901234567\"}],\"actors\":[]}",
+      "error": null,
+      "code": null
+    }
+  },
+  {
+    "label": "current_v1.0.63 / official_missing_web_title_no_ep",
+    "seriesId": "7412345678901234567",
+    "result": {
+      "ok": true,
+      "data": "{\"drama\":{\"id\":\"hongguo:7412345678901234567\",\"source\":\"hongguo\",\"sourceId\":\"7412345678901234567\",\"title\":\"测试待上线剧\",\"name\":\"测试待上线剧\",\"desc\":\"待上线简介\",\"intro\":\"待上线简介\",\"cover\":\"https://x/cover.jpg\",\"coverUrl\":\"https://x/cover.jpg\",\"categoryName\":\"短剧\",\"channelName\":\"红果\",\"remark\":\"全1集\",\"totalEpisode\":\"1\",\"episodeCount\":\"1\",\"tags\":[\"短剧\"],\"releaseStatus\":\"finished\",\"score\":\"\",\"views\":\"\",\"heat\":\"\",\"favoriteText\":\"\",\"onlineDate\":\"\",\"tagInfo\":null,\"rank\":0,\"contentType\":0},\"chapters\":[{\"id\":\"hongguo:7412345678901234567:7412345678901234567\",\"source\":\"hongguo\",\"title\":\"第1集\",\"videoUrl\":\"hongguo-cenc://7412345678901234567\",\"currentEpisode\":1,\"playUrl\":\"https://hongguoduanju.com/player/7412345678901234567/7412345678901234567\"}],\"actors\":[]}",
+      "error": null,
+      "code": null
+    }
+  },
+  {
+    "label": "current_v1.0.63 / official_rejected_web_title_80ep",
+    "seriesId": "7412345678901234567",
+    "result": {
+      "ok": false,
+      "data": null,
+      "error": "红果详情没有返回分集",
+      "code": "EMPTY_CHAPTERS"
+    }
+  },
+  {
+    "label": "current_v1.0.63 / normal_two_episodes",
+    "seriesId": "7412345678901234567",
+    "result": {
+      "ok": true,
+      "data": "{\"drama\":{\"id\":\"hongguo:7412345678901234567\",\"source\":\"hongguo\",\"sourceId\":\"7412345678901234567\",\"title\":\"在播剧正常\",\"name\":\"在播剧正常\",\"desc\":\"简介\",\"intro\":\"简介\",\"cover\":\"https://x/c.jpg\",\"coverUrl\":\"https://x/c.jpg\",\"categoryName\":\"短剧\",\"channelName\":\"红果\",\"remark\":\"全2集\",\"totalEpisode\":\"2\",\"episodeCount\":\"2\",\"tags\":[\"短剧\"],\"releaseStatus\":\"finished\",\"score\":\"\",\"views\":\"\",\"heat\":\"\",\"favoriteText\":\"\",\"onlineDate\":\"\",\"tagInfo\":null,\"rank\":0,\"contentType\":0},\"chapters\":[{\"id\":\"hongguo:7412345678901234567:7512345678901234561\",\"source\":\"hongguo\",\"title\":\"第1集\",\"videoUrl\":\"hongguo-cenc://7512345678901234561\",\"currentEpisode\":1,\"playUrl\":\"https://hongguoduanju.com/player/7412345678901234567/7512345678901234561\"},{\"id\":\"hongguo:7412345678901234567:7512345678901234562\",\"source\":\"hongguo\",\"title\":\"第2集\",\"videoUrl\":\"hongguo-cenc://7512345678901234562\",\"currentEpisode\":2,\"playUrl\":\"https://hongguoduanju.com/player/7412345678901234567/7512345678901234562\"}],\"actors\":[]}",
+      "error": null,
+      "code": null
+    }
+  },
+  {
+    "label": "tightened_throw_on_empty / official_missing_web_none",
+    "seriesId": "7412345678901234567",
+    "result": {
+      "ok": false,
+      "data": null,
+      "error": "红果详情为空",
+      "code": "EMPTY_DETAIL"
+    }
+  },
+  {
+    "label": "tightened_throw_on_empty / official_missing_web_title_no_ep",
+    "seriesId": "7412345678901234567",
+    "result": {
+      "ok": false,
+      "data": null,
+      "error": "红果详情没有返回分集",
+      "code": "EMPTY_CHAPTERS"
+    }
+  },
+  {
+    "label": "tightened_throw_on_empty / official_rejected_web_title_80ep",
+    "seriesId": "7412345678901234567",
+    "result": {
+      "ok": false,
+      "data": null,
+      "error": "红果详情没有返回分集",
+      "code": "EMPTY_CHAPTERS"
+    }
+  },
+  {
+    "label": "tightened_throw_on_empty / normal_two_episodes",
+    "seriesId": "7412345678901234567",
+    "result": {
+      "ok": true,
+      "data": "{\"drama\":{\"id\":\"hongguo:7412345678901234567\",\"source\":\"hongguo\",\"sourceId\":\"7412345678901234567\",\"title\":\"在播剧正常\",\"name\":\"在播剧正常\",\"desc\":\"简介\",\"intro\":\"简介\",\"cover\":\"https://x/c.jpg\",\"coverUrl\":\"https://x/c.jpg\",\"categoryName\":\"短剧\",\"channelName\":\"红果\",\"remark\":\"全2集\",\"totalEpisode\":\"2\",\"episodeCount\":\"2\",\"tags\":[\"短剧\"],\"releaseStatus\":\"finished\",\"score\":\"\",\"views\":\"\",\"heat\":\"\",\"favoriteText\":\"\",\"onlineDate\":\"\",\"tagInfo\":null,\"rank\":0,\"contentType\":0},\"chapters\":[{\"id\":\"hongguo:7412345678901234567:7512345678901234561\",\"source\":\"hongguo\",\"title\":\"第1集\",\"videoUrl\":\"hongguo-cenc://7512345678901234561\",\"currentEpisode\":1,\"playUrl\":\"https://hongguoduanju.com/player/7412345678901234567/7512345678901234561\"},{\"id\":\"hongguo:7412345678901234567:7512345678901234562\",\"source\":\"hongguo\",\"title\":\"第2集\",\"videoUrl\":\"hongguo-cenc://7512345678901234562\",\"currentEpisode\":2,\"playUrl\":\"https://hongguoduanju.com/player/7412345678901234567/7512345678901234562\"}],\"actors\":[]}",
+      "error": null,
+      "code": null
+    }
+  },
+  {
+    "label": "tightened_return_empty_chapters / official_missing_web_none",
+    "seriesId": "7412345678901234567",
+    "result": {
+      "ok": false,
+      "data": null,
+      "error": "红果详情为空",
+      "code": "EMPTY_DETAIL"
+    }
+  },
+  {
+    "label": "tightened_return_empty_chapters / official_missing_web_title_no_ep",
+    "seriesId": "7412345678901234567",
+    "result": {
+      "ok": true,
+      "data": "{\"drama\":{\"id\":\"hongguo:7412345678901234567\",\"source\":\"hongguo\",\"sourceId\":\"7412345678901234567\",\"title\":\"测试待上线剧\",\"name\":\"测试待上线剧\",\"desc\":\"待上线简介\",\"intro\":\"待上线简介\",\"cover\":\"https://x/cover.jpg\",\"coverUrl\":\"https://x/cover.jpg\",\"categoryName\":\"短剧\",\"channelName\":\"红果\",\"remark\":\"全0集（暂无可用分集）\",\"totalEpisode\":\"\",\"episodeCount\":\"\",\"tags\":[\"短剧\"],\"releaseStatus\":\"finished\",\"score\":\"\",\"views\":\"\",\"heat\":\"\",\"favoriteText\":\"\",\"onlineDate\":\"\",\"tagInfo\":null,\"rank\":0,\"contentType\":0},\"chapters\":[],\"actors\":[]}",
+      "error": null,
+      "code": null
+    }
+  },
+  {
+    "label": "tightened_return_empty_chapters / official_rejected_web_title_80ep",
+    "seriesId": "7412345678901234567",
+    "result": {
+      "ok": true,
+      "data": "{\"drama\":{\"id\":\"hongguo:7412345678901234567\",\"source\":\"hongguo\",\"sourceId\":\"7412345678901234567\",\"title\":\"测试在播剧\",\"name\":\"测试在播剧\",\"desc\":\"\",\"intro\":\"\",\"cover\":\"https://x/cover2.jpg\",\"coverUrl\":\"https://x/cover2.jpg\",\"categoryName\":\"短剧\",\"channelName\":\"红果\",\"remark\":\"全80集\",\"totalEpisode\":\"80\",\"episodeCount\":\"80\",\"tags\":[\"短剧\"],\"releaseStatus\":\"finished\",\"score\":\"\",\"views\":\"\",\"heat\":\"\",\"favoriteText\":\"\",\"onlineDate\":\"\",\"tagInfo\":null,\"rank\":0,\"contentType\":0},\"chapters\":[],\"actors\":[]}",
+      "error": null,
+      "code": null
+    }
+  },
+  {
+    "label": "tightened_return_empty_chapters / normal_two_episodes",
+    "seriesId": "7412345678901234567",
+    "result": {
+      "ok": true,
+      "data": "{\"drama\":{\"id\":\"hongguo:7412345678901234567\",\"source\":\"hongguo\",\"sourceId\":\"7412345678901234567\",\"title\":\"在播剧正常\",\"name\":\"在播剧正常\",\"desc\":\"简介\",\"intro\":\"简介\",\"cover\":\"https://x/c.jpg\",\"coverUrl\":\"https://x/c.jpg\",\"categoryName\":\"短剧\",\"channelName\":\"红果\",\"remark\":\"全2集\",\"totalEpisode\":\"2\",\"episodeCount\":\"2\",\"tags\":[\"短剧\"],\"releaseStatus\":\"finished\",\"score\":\"\",\"views\":\"\",\"heat\":\"\",\"favoriteText\":\"\",\"onlineDate\":\"\",\"tagInfo\":null,\"rank\":0,\"contentType\":0},\"chapters\":[{\"id\":\"hongguo:7412345678901234567:7512345678901234561\",\"source\":\"hongguo\",\"title\":\"第1集\",\"videoUrl\":\"hongguo-cenc://7512345678901234561\",\"currentEpisode\":1,\"playUrl\":\"https://hongguoduanju.com/player/7412345678901234567/7512345678901234561\"},{\"id\":\"hongguo:7412345678901234567:7512345678901234562\",\"source\":\"hongguo\",\"title\":\"第2集\",\"videoUrl\":\"hongguo-cenc://7512345678901234562\",\"currentEpisode\":2,\"playUrl\":\"https://hongguoduanju.com/player/7412345678901234567/7512345678901234562\"}],\"actors\":[]}",
+      "error": null,
+      "code": null
+    }
+  }
+]

@@ -1287,6 +1287,30 @@ private fun MobileAppContent(
             }
         },
     )
+    // 应用内「预约已上线」弹窗：按上线时间/预约时间排队逐一展示。
+    // 播放中暂缓（不打断观看、不丢队列）；更新/登录/账号面板/评论/演员弹层打开时让位，
+    // 避免多个弹层叠加。点海报或「去看看」→ 写已读 + 打开详情；「知道了」→ 仅写已读。
+    val pendingAlert = state.reservationAlerts.firstOrNull()
+    if (
+        pendingAlert != null &&
+        state.booted &&
+        route !is MobileRoute.Player &&
+        !update.visible &&
+        state.loginRequired == 0 &&
+        !state.accountSheetOpen &&
+        commentSheet == null &&
+        state.actor.actor == null
+    ) {
+        MobileReservationAlertDialog(
+            reservation = pendingAlert,
+            pendingCount = state.reservationAlerts.size,
+            onOpen = {
+                vm.acknowledgeReservationAlert(pendingAlert.series.id)
+                openDetail(pendingAlert.series)
+            },
+            onDismiss = { vm.acknowledgeReservationAlert(pendingAlert.series.id) },
+        )
+    }
 }
 
 // ── 启动引导 ────────────────────────────────────────────────────────────────

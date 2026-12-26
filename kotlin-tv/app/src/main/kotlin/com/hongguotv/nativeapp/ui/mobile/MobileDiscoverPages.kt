@@ -47,6 +47,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -444,20 +445,21 @@ fun MobileReserveScreen(
     var tab by remember { mutableStateOf(0) } // 0=新剧预约 1=我的预约
     val upcoming = state.upcoming
     val signedIn = state.account.signedIn
-    val useLocalData = state.account.syncEnabled
-    // 与「我的」页 / TV 端同口径：同步开→读本机库（云端预约由 runSync 拉回），
-    // 同步关→读云端缓存。此前固定读缓存，开启同步后缓存被清空，导致「我的预约」永远空白。
-    val myReservations = if (useLocalData) state.library.reservations else state.account.cloudCacheReservations
-    val reservedIds = remember(state.library.reservations, state.account.cloudCacheReservations) {
-        (state.library.reservations + state.account.cloudCacheReservations).map { it.series.id }.toSet()
+    // 「我的预约」统一读 library.reservations：同步开启时已合并「云端预约 + 本机预约」并去重；
+    // 同步关闭/未登录时只含本机预约（严格隔离，账号云端预约不参与）。
+    val myReservations = state.library.reservations
+    val reservedIds = remember(state.library.reservations) {
+        state.library.reservations.map { it.series.id }.toSet()
     }
 
     LaunchedEffect(Unit) {
         vm.loadUpcomingPanel()
         vm.loadUpcoming()
     }
-    LaunchedEffect(tab, signedIn, useLocalData) {
-        if (tab == 1 && signedIn && myReservations.isEmpty()) vm.loadCloudReservations()
+    LaunchedEffect(tab, signedIn, state.account.syncEnabled) {
+        // 登录且开启云同步后进入「我的预约」时补拉云端预约（本机预约已即时可见，不必等云端）；
+        // 云同步关闭 = 严格隔离，不拉取账号云端预约。VM 侧另有短时节流，切页不重复请求。
+        if (tab == 1 && signedIn && state.account.syncEnabled) vm.loadCloudReservations()
     }
 
     Column(Modifier.fillMaxSize().background(MobileColors.Canvas)) {
@@ -526,15 +528,19 @@ fun MobileReserveScreen(
                     ReserveCard(
                         item = item,
                         reserved = item.show.subscribed || item.show.series.id in reservedIds,
-                        canReserve = item.show.reservationId.isNotBlank(),
+                        // 本机预约不依赖官方凭证：未上线即可预约（登录且有凭证时优先走官方云端）。
+                        canReserve = !item.show.online,
                         onOpen = { onDetail(item.show.series) },
                         onToggleReserve = {
-                            if (!signedIn) {
-                                onOpenAccount()
-                            } else if (item.show.reservationId.isNotBlank() || item.show.subscribed ||
-                                item.show.series.id in reservedIds
-                            ) {
-                                vm.toggleReserveWithId(item.show.series, item.show.reservationId)
+                            // 已预约（含已上线）可取消；未上线未预约可预约；已上线未预约不可操作。
+                            val isReserved = item.show.subscribed || item.show.series.id in reservedIds
+                            if (!item.show.online || isReserved) {
+                                vm.toggleReserveWithId(
+                                    item.show.series,
+                                    item.show.reservationId,
+                                    publishAt = item.show.publishAt,
+                                    publishText = item.subInfo.ifBlank { item.expectedRelease }.ifBlank { item.show.note },
+                                )
                             }
                         },
                     )
@@ -552,7 +558,7 @@ fun MobileReserveScreen(
                 }
             }
         } else {
-            // 我的预约：按云同步口径取本机库或云端缓存
+            // 我的预约：library.reservations（本机预约 + 同步开启时合并的云端预约）
             val reservations = myReservations
             LazyVerticalGrid(
                 columns = GridCells.Fixed(3),
@@ -562,13 +568,25 @@ fun MobileReserveScreen(
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
-                    Text("我的预约", color = MobileColors.Ink, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        if (reservations.isNotEmpty()) {
+                            "我的预约 · 共 ${reservations.size} 部" +
+                                if (reservations.any { it.local }) "（含本机预约 ${reservations.count { it.local }} 部）" else ""
+                        } else "我的预约",
+                        color = MobileColors.Ink, fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                    )
                 }
-                if (!signedIn) {
+                if (reservations.isEmpty() && !signedIn) {
+                    // 未登录也可以本机预约；仅在列表为空时引导登录以同步账号云端预约。
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         Box(Modifier.fillMaxWidth().padding(vertical = 40.dp), contentAlignment = Alignment.Center) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Text("登录后可查看我的预约", color = MobileColors.Muted, fontSize = 13.sp)
+                                Text("还没有预约", color = MobileColors.Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    "在「新剧预约」里点预约即可直接记在本机，无需登录；登录并开启云同步后，还可查看账号里的云端预约。",
+                                    color = MobileColors.Muted, fontSize = 12.5.sp, lineHeight = 19.sp,
+                                    textAlign = TextAlign.Center, modifier = Modifier.padding(horizontal = 24.dp),
+                                )
                                 DiscoverPillButton("去登录", selected = true, modifier = Modifier.width(120.dp), onClick = onOpenAccount)
                             }
                         }
@@ -690,13 +708,13 @@ private fun ReserveCard(
                     maxLines = 1,
                 )
             }
-            // 三态：未预约「预约」/ 已预约显示角标并给「取消预约」/ 无凭证「敬请期待」。
+            // 三态：已预约「取消预约」/ 未上线可预约「预约」/ 已上线未预约「敬请期待」（置灰不可点）。
             val reserveLabel = when {
                 reserved -> "取消预约"
                 !canReserve -> "敬请期待"
                 else -> "预约"
             }
-            // 可预约用实心主色；已预约用描边高亮（表示可取消）；无凭证置灰不可点。
+            // 已预约（含已上线）与未上线均可点；只有已上线且未预约才置灰。
             val actionable = canReserve || reserved
             Box(
                 Modifier

@@ -102,7 +102,6 @@ fun NewDramaScreen(
     onReserve: (CalendarItem) -> Unit,
     onCancelCalendarReserve: (CalendarItem) -> Unit,
     onLoadMoreCalendar: () -> Unit,
-    onRequireLogin: (String) -> Unit,
     // 新剧预约子标签所需回调
     onSelectUpcoming: (String, String) -> Unit,
     onLoadUpcoming: () -> Unit,
@@ -410,17 +409,10 @@ fun NewDramaScreen(
                             itemsIndexed(c.items, key = { _, item -> item.series.id }) { _, item ->
                                 CalendarPoster(
                                     item = item,
-                                    signedIn = c.signedIn,
                                     onOpen = { onOpenCalendarItem(item) },
-                                    // 未上线的剧：未登录先弹登录框（匿名时接口可能不下发凭证，不能据此判定不可约）；
-                                    // 已登录时只有可预约的才弹确认框，已上线 / 没凭证的走 onOpen 进详情。
-                                    onReserveRequest = {
-                                        if (!c.signedIn) {
-                                            onRequireLogin("预约需要先登录账号，登录后即可同步到手机端。")
-                                        } else {
-                                            calendarConfirm = item
-                                        }
-                                    },
+                                    // 未上线的剧统一弹预约确认框：未登录/无官方凭证时确认即记为本机预约，
+                                    // 已登录且有凭证时优先走官方云端，失败自动降级本机。
+                                    onReserveRequest = { calendarConfirm = item },
                                 )
                             }
                         }
@@ -481,7 +473,12 @@ fun NewDramaScreen(
             val subscribed = item.subscribed
             val detail = buildString {
                 if (item.note.isNotBlank()) append("${item.note}。")
-                if (isEmpty()) append(if (subscribed) "这部剧已预约，上线后会通知你。" else "这部剧还没上线，预约后上线会通知你。")
+                if (isEmpty()) {
+                    append(
+                        if (subscribed) "这部剧已预约，上线后会在应用内提醒你。"
+                        else "这部剧还没上线，预约后上线会在应用内提醒你。"
+                    )
+                }
             }
             AppDialog(
                 title = item.series.title,
@@ -506,7 +503,12 @@ fun NewDramaScreen(
                     append(if (release.contains("预计")) "${release}。" else "预计上线：${release}。")
                 }
                 if (item.anticipation.isNotBlank()) append("${item.anticipation}。")
-                if (isEmpty()) append(if (subscribed) "这部剧已预约，上线后会通知你。" else "这部剧还没上线，预约后上线会通知你。")
+                if (isEmpty()) {
+                    append(
+                        if (subscribed) "这部剧已预约，上线后会在应用内提醒你。"
+                        else "这部剧还没上线，预约后上线会在应用内提醒你。"
+                    )
+                }
             }
             AppDialog(
                 title = item.show.series.title,

@@ -179,19 +179,29 @@ data class SeriesSocial(val rating: Double = 0.0, val ratingCount: String = "", 
 data class SeasonEntry(
     val series: Series,
     val number: Int,
-    /** 待上线季：无分集、不可播放，但带官方 item_id，可发起预约。 */
+    /** 待上线季：无分集、不可播放，可直接本机预约（登录且有官方凭证时优先走云端预约）。 */
     val upcoming: Boolean = false,
-    /** 预约凭证（官方 subscribe_item.item_id）；仅待上线季有效，空表示不可预约。 */
+    /** 官方预约凭证（官方 subscribe_item.item_id）；仅登录后走云端预约/取消时使用，空表示只能本机预约。 */
     val reservationId: String = "",
     /** 官方状态文案（如「待上线」「暂不可播放」）。 */
     val status: String = "",
-    /** 该季是否已在「我的预约」里：季签据此显示 立即预约/取消预约。由 VM 按云端预约列表回写。 */
+    /** 该季是否已在「我的预约」里：季签据此显示 立即预约/取消预约。由 VM 按预约状态回写。 */
     val subscribed: Boolean = false,
 ) {
     val label: String get() = seasonLabel(number)
-    val reservable: Boolean get() = upcoming && reservationId.isNotBlank()
+    /** 待上线季均可预约：没有官方凭证时也能记为本机预约。 */
+    val reservable: Boolean get() = upcoming
 }
-data class Detail(val series: Series, val episodes: List<String>, val related: List<Series> = emptyList(), val sameName: List<Series> = emptyList(), val social: SeriesSocial = SeriesSocial(), val actors: List<Actor> = emptyList()) {
+data class Detail(
+    val series: Series,
+    val episodes: List<String>,
+    val related: List<Series> = emptyList(),
+    val sameName: List<Series> = emptyList(),
+    val social: SeriesSocial = SeriesSocial(),
+    val actors: List<Actor> = emptyList(),
+    /** 由脚本「详情为空/无分集」错误码兜底出的空分集详情（非脚本正常下发的详情结构）。 */
+    val fromEmptyError: Boolean = false,
+) {
     /** Same-name entries with a finite season number beyond the current one (untitled season counts as 1). */
     val newerSeasons: List<Series> get() {
         val current=seasonNumber(series.title).let { if(it==Int.MAX_VALUE) 1 else it }
@@ -199,6 +209,46 @@ data class Detail(val series: Series, val episodes: List<String>, val related: L
     }
     /** The immediately following season, so auto-play continues in order instead of jumping to the latest. */
     val nextSeason: Series? get() = newerSeasons.minByOrNull { seasonNumber(it.title) }
+}
+
+/**
+ * 详情页「待上线可预约」的判定口径。
+ *
+ * JS 收紧后待上线剧的详情不再返回 1 集占位，而是直接没有分集（脚本可能正常返回空 chapters，
+ * 也可能抛 EMPTY_CHAPTERS / EMPTY_DETAIL，由桥接层统一转成 episodes 为空的可渲染详情）。
+ * 这里统一判定：
+ *  - 分集为空、且季信息未否定（未出现 / seasons 未返回 / 单季剧 seasons 为空都算未否定）→ 待上线，可预约；
+ *  - 季列表里明确存在当前剧且 upcoming=false（脚本 seasons 只保留有分集可播的非预约季）→ 不给预约入口；
+ *  - 入口剧卡明确带有正片分集或「全N集 / 更新至 / 完结」备注（在播剧特征）→ 不给预约入口，
+ *    避免在播剧详情接口风控返回空数据时被误当成待上线；
+ *  - 有真实分集的剧按正常播放处理（已预约记录的取消入口由 reserved 单独决定）。
+ */
+object DetailReservationPolicy {
+    fun reservable(episodeCount: Int, seasonUpcoming: Boolean?, series: Series? = null): Boolean {
+        if (episodeCount > 0 || seasonUpcoming == false) return false
+        if (seasonUpcoming == true) return true
+        if (series != null && hasKnownPlayableHint(series)) return false
+        return true
+    }
+
+    /**
+     * 兼容旧版脚本的一集占位（唯一一集 vid == 剧 ID）：不是可播分集，按 0 集处理。
+     * 正常桥接层已剥除占位，这里保留给外部直接构造的 Detail 兜底。
+     */
+    fun playableEpisodeCount(episodes: List<String>, seriesId: String): Int =
+        if (episodes.size == 1 && episodes[0] == seriesId) 0 else episodes.size
+
+    /** 剧卡信息是否明确说明它已有正片（区别于「xx万人预约 / 预计上线」等待上线文案）。 */
+    fun hasKnownPlayableHint(series: Series): Boolean {
+        if (series.episodes.isNotEmpty()) return true
+        val remark = series.badge.trim()
+        if (remark.isBlank() || remark.contains("预约") || remark.contains("待上线") || remark.contains("上线")) {
+            return false
+        }
+        return PLAYABLE_REMARK_REGEX.containsMatchIn(remark)
+    }
+
+    private val PLAYABLE_REMARK_REGEX = Regex("""全\s*\d+\s*集|更新至|已完结|完结""")
 }
 data class RankPosition(val rank: Int?, val heat: String)
 data class ComicRanking(val positions: Map<String,RankPosition>, val totalPages: Int, val updatedText: String)

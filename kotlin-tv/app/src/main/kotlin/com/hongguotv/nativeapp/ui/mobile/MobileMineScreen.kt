@@ -91,7 +91,7 @@ internal fun cachedSeriesIdSet(
  * - 每个分区头部都有筛选与「管理」入口；进入管理后条目点击改为勾选，
  *   底部浮出「全选 / 批量操作」栏，一次处理多条，不再逐个点小叉。
  * - 收藏卡左上角直接标出剧种（真人剧 / 漫剧 / AI剧），筛选也按同一口径归类。
- * - 预约卡常驻「取消预约」按钮（非管理态也可直接取消），取消后界面立即更新。
+ * - 预约卡展示来源（本机/账号）与上线状态；单条取消走详情页，批量取消走「管理」栏。
  */
 @Composable
 fun MobileMineScreen(
@@ -116,12 +116,10 @@ fun MobileMineScreen(
     val account = state.account
     val library = state.library
     // 本机「我的」页始终只读本机库：播放进度、收藏、预约都写在本机库。
-    // 云同步开关只决定是否与账号云端双向同步；关闭时不会把云端数据写入或覆盖本机。
+    // 预约包含本机预约（未登录/未开同步也在），同步开启时 library.reservations 还会并入云端预约并去重。
     val mirrorHistory = library.history
     val mirrorFavorites = library.favorites
-    // 预约只有账号侧能力，本机不保存预约：云同步关闭（隔离态）时「我的」页不展示任何
-    // 账号预约（含云端缓存），避免把账号数据残留成本机数据，也避免误点取消改到账号预约。
-    val rawReservations = if (account.syncEnabled) library.reservations else emptyList()
+    val rawReservations = library.reservations
     val mirrorReservations = rawReservations
     // 缓存 tab 的角标按「剧」计数：原分集与合并产物都按 seriesId 去重，一部剧只算一次；
     // 失败 / 取消的下载任务不算有效缓存，不能计入。
@@ -307,7 +305,7 @@ fun MobileMineScreen(
                         val reserveCount = mirrorReservations.distinctBy { it.series.id }.size
                         "看过 $histCount · 收藏 $favCount · 预约 $reserveCount"
                     } else {
-                        "登录后收藏、历史与预约可跨设备同步"
+                        "登录后可同步收藏与历史；预约无需登录即可本机记录"
                     }
                     Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MobileColors.Muted, maxLines = 1)
                 }
@@ -454,9 +452,8 @@ fun MobileMineScreen(
                                 selected = reserveFilter,
                                 onSelect = { vm.setMineReserveFilter(it); selectedIds = emptySet() },
                                 trailing = {
-                                    if (account.syncEnabled) {
-                                        MineManageButton(manageMode) { toggleManage(!manageMode) }
-                                    }
+                                    // 本机预约也支持批量取消，管理模式不再受云同步开关限制。
+                                    MineManageButton(manageMode) { toggleManage(!manageMode) }
                                 },
                             )
                             val onlineTotal = account.reservationOnlineTotal
@@ -479,7 +476,6 @@ fun MobileMineScreen(
                                     selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id
                                 },
                                 onDiscover = onDiscover,
-                                syncEnabled = account.syncEnabled,
                                 modifier = Modifier.fillMaxWidth().weight(1f),
                             )
                             if (manageMode && entries.isNotEmpty()) {
@@ -857,24 +853,20 @@ private fun ReservationGrid(
     selectedIds: Set<String>,
     onToggleSelect: (String) -> Unit,
     onDiscover: () -> Unit,
-    syncEnabled: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     if (items.isEmpty()) {
         MobileEmpty(
             title = "暂无预约",
-            subtitle = if (syncEnabled) {
-                "在剧集详情页预约待上线的新剧，上线进度会在这里显示"
-            } else {
-                "云同步已关闭，预约属于账号数据，本机不保存预约；开启云同步后可查看"
-            },
+            subtitle = "在剧集详情页或发现页里预约待上线的新剧，上线后会在应用内提醒你（未登录也可本机预约）",
             icon = Icons.Rounded.History,
-            actionText = if (syncEnabled) "去剧场看看" else null,
-            onAction = if (syncEnabled) onDiscover else null,
+            actionText = "去剧场看看",
+            onAction = onDiscover,
             modifier = modifier,
         )
         return
     }
+    val localCount = items.count { it.local }
     LazyVerticalGrid(
         columns = GridCells.Fixed(3),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 128.dp),
@@ -884,7 +876,7 @@ private fun ReservationGrid(
     ) {
         item(span = { GridItemSpan(maxLineSpan) }) {
             Text(
-                "共 ${items.size} 部 · 来自账号预约",
+                "共 ${items.size} 部" + if (localCount > 0) " · 含本机预约 $localCount 部" else "",
                 style = MaterialTheme.typography.bodySmall,
                 color = MobileColors.Muted,
                 modifier = Modifier.padding(start = 4.dp, bottom = 2.dp),

@@ -5283,8 +5283,8 @@ class PlayerSession(
                     }
                     if (pos < 0 || pos + 1 >= seasons.size) return@runCatching Lookup()
                     val nextSeason = seasons[pos + 1]
-                    // 下一季待上线且带预约 id：不给播放器，改为发预约提示（前提是确实没有可播下一季）。
-                    if (nextSeason.upcoming && nextSeason.reservable) {
+                    // 下一季待上线（含无官方凭证的本季）：不给播放器，改为发预约提示（前提是确实没有可播下一季）。
+                    if (nextSeason.reservable) {
                         return@runCatching Lookup(
                             reservable = SeasonReserveHint(
                                 series = nextSeason.series,

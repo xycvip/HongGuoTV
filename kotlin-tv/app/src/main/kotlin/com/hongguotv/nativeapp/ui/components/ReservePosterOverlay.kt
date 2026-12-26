@@ -68,8 +68,8 @@ fun BoxScope.ReservePosterOverlay(
     val online = show.online
     val subscribed = show.subscribed
     val reservable = show.isReservable()
-    // 文案必须对应「点下去会发生什么」：已上线进详情、已预约可取消、可预约弹确认框、
-    // 连凭证都没有的只显示待上线（点开看详情）。
+    // 文案必须对应「点下去会发生什么」：已上线进详情、已预约可取消、未上线可预约（本机预约
+    // 不依赖账号与官方凭证，任何未上线剧都能约）。
     val statusText = when {
         online -> "已上线"
         subscribed -> "已预约"
@@ -210,9 +210,11 @@ private fun rememberBreathingAlpha(): Float {
 }
 
 /**
- * 未上线且有官方预约凭证 = 现在点下去会弹预约确认框。
+ * 未上线 = 现在点下去会弹预约确认框。
  *
+ * 预约支持本机预约（无需登录、无需官方预约凭证），所以不再要求 reservationId 非空：
+ * 没有凭证的未上线剧同样能约，登录且有凭证时优先提交官方云端，失败自动降级本机。
  * 状态文案（chip）和点击行为必须共用这一处判断：两边各写一份，早晚会出现
  * 「chip 写着立即预约、点进去却是详情」的不一致。
  */
-internal fun CalendarItem.isReservable(): Boolean = !online && reservationId.isNotBlank()
+internal fun CalendarItem.isReservable(): Boolean = !online

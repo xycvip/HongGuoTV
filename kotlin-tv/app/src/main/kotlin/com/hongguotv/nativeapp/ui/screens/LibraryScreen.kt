@@ -419,7 +419,7 @@ fun LibraryScreen(
                             EmptyState(
                                 title = if (reservations.isEmpty()) "还没有预约" else "这个筛选下没有预约",
                                 subtitle = if (reservations.isEmpty())
-                                    "登录账号后，手机端预约的作品会同步显示在这里。"
+                                    "遇到待上线的剧集可直接预约（未登录也可记在本机），上线后会在应用内提醒你。"
                                 else "切换上方筛选查看其它预约。",
                                 modifier = Modifier.height(d(320)),
                                 action = { TvButton("去剧场逛逛", onGoTheater, tone = ButtonTone.Ghost) },
@@ -440,9 +440,14 @@ fun LibraryScreen(
                                 fillWidth = true,
                                 genre = reservation.series.genreLabel(),
                                 episodeTotal = reservation.series.episodes.size,
-                                subtitle = if (reservation.online) "已上线 · 点击观看"
-                                    else if (reservation.publishText.isNotBlank()) reservation.publishText
-                                    else "未上线 · 已预约",
+                                subtitle = run {
+                                    val base = when {
+                                        reservation.online -> "已上线 · 点击观看"
+                                        reservation.publishText.isNotBlank() -> reservation.publishText
+                                        else -> "未上线 · 已预约"
+                                    }
+                                    if (reservation.local) "$base · 本机预约" else base
+                                },
                                 completed = false,
                                 selection = if (selectMode) id in selectedIds else null,
                             )

@@ -147,54 +147,18 @@ class HongguoJsContent(
         val key = "detail|$id"
         // 点历史/接着看需要立刻进播放页：详情按交互优先级走，绕开首帧闸门与后台预热队列。
         // 只影响 detail 这一路，其余内容调用仍按默认后台优先级，不改变闸门整体调度。
-        val data = cache.get(key)?.let { JSONObject(it) } ?: callInteractive("detail", id)
-        val drama = data.optJSONObject("drama") ?: throw IOException("详情缺少剧集信息")
-        val series = dramaToSeries(drama) ?: throw IOException("详情剧集 ID 无效")
-        val chapters = data.optJSONArray("chapters") ?: JSONArray()
-        val episodes = (0 until chapters.length()).mapNotNull { index ->
-            chapters.optJSONObject(index)?.optString("videoUrl")
-                ?.removePrefix("hongguo-cenc://")
-                ?.takeIf { it.isNotBlank() }
-        }
-        if (episodes.isEmpty()) throw IOException("详情没有返回分集")
-        // 待上线占位（仅 1 集且 vid == 剧 ID）：不写缓存，避免上游瞬时降级被固化 2 分钟，
+        cache.get(key)?.let { return parseDetailJson(JSONObject(it)) }
+        val result = callInteractiveResult("detail", id)
+        val detail = detailFromCall(id, result)
+        // 待上线剧（空分集）与 1 集占位都不写缓存：避免上游瞬时降级被固化 2 分钟，
         // 下一次进入详情自动重新拉取；正常剧照常缓存，行为不变。对齐 seasons 空结果保护。
-        if (!(episodes.size == 1 && episodes[0] == series.id)) {
-            cache.put(key, data.toString(), DETAIL_TTL_MS)
+        val placeholder = detail.episodes.size == 1 && detail.episodes[0] == detail.series.id
+        if (detail.episodes.isNotEmpty() && !placeholder) {
+            runCatching { JSONObject(result.data ?: "{}") }.getOrNull()?.let {
+                cache.put(key, it.toString(), DETAIL_TTL_MS)
+            }
         }
-        // JS 的 detail 已在 drama 里下发 score / heat / views，但旧版 bridge 只读了 tags，
-        // 把 social 写死成空对象，导致详情页评分/热度 chip 永远不显示。这里补上：
-        // 评分可能是 "9.2" 或 "9.2分" 这类文本，先取数字再校验 0..10，异常值当无评分；
-        // 热度是官方 secondary_info 文本（如 "12.3万热度"），过长截断避免撑破标题行。
-        val rawScore = drama.optString("score")
-        val parsedScore = rawScore.toDoubleOrNull()
-            ?: Regex("""\d+(?:\.\d+)?""").find(rawScore)?.value?.toDoubleOrNull()
-            ?: 0.0
-        val rating = if (parsedScore in 0.0..10.0) parsedScore else 0.0
-        val heatText = drama.optString("heat").take(16)
-        // 收藏文案：脚本若在详情里下发（不同字段名）就一并透传，供详情/首页展示；缺失时为空。
-        val favoriteText = listOf(
-            "favoriteText", "favorites", "favoriteCount", "favoriteNum",
-            "collectCount", "collectNum", "collectText",
-        )
-            .map { drama.optString(it).trim() }
-            .firstOrNull { it.isNotBlank() }
-            .orEmpty()
-            .take(16)
-        return Detail(
-            series = series,
-            episodes = episodes,
-            related = emptyList(),
-            sameName = emptyList(),
-            social = SeriesSocial(
-                rating = rating,
-                favoriteText = favoriteText,
-                heatText = heatText,
-            ),
-            // 脚本 2026.11.26 起在 detail 里下发 actors；旧脚本没有该字段，
-            // 解析成空列表即可，UI 会自动隐藏演员栏。
-            actors = data.optJSONArray("actors").mapActors(),
-        )
+        return detail
     }
 
     override fun seasons(sourceId: String): List<SeasonEntry> {
@@ -372,15 +336,10 @@ class HongguoJsContent(
     }
 
     /** 用户主动点击触发的同步调用（如点历史拉详情）：标记交互优先级，与取流同队列。 */
-    private fun callInteractive(function: String, vararg args: Any?): JSONObject {
-        val result = kotlinx.coroutines.runBlocking(JsPriority.INTERACTIVE) {
+    private fun callInteractiveResult(function: String, vararg args: Any?): JsCallResult =
+        kotlinx.coroutines.runBlocking(JsPriority.INTERACTIVE) {
             js.call(function, *args)
         }
-        if (!result.ok) {
-            throw IOException(result.error ?: "脚本调用失败（${result.code}）")
-        }
-        return JSONObject(result.data ?: "{}")
-    }
 
     /** 带 TTL 的脚本调用：只在成功时写入缓存，失败照常抛异常让上层展示错误。 */
     private fun callCached(function: String, ttlMs: Long, vararg args: Any?): JSONObject {
@@ -508,6 +467,88 @@ class HongguoJsContent(
                 badgeInfo = badgeInfo,
                 rank = rank,
                 heat = heat,
+            )
+        }
+
+        /**
+         * 详情调用结果 → Detail。
+         *
+         * 脚本对待上线/空分集详情有两类表现：
+         *  1. 正常返回但 chapters 为空（或旧脚本的 1 集占位 vid == 剧 ID）；
+         *  2. 抛 EMPTY_CHAPTERS（红果详情没有返回分集）或 EMPTY_DETAIL（红果详情为空：脚本在
+         *     拿不到分集且没解析到标题时返回空 list 触发）。收紧去占位后 EMPTY_DETAIL 反而更常见。
+         * 这两类都转成「可渲染但暂无正片」的空分集详情，不再让详情页直接显示加载失败；
+         * 其它错误（超时/网络/非法 ID 等）仍然抛出，预约资格由 DetailReservationPolicy 再校验。
+         */
+        internal fun detailFromCall(id: String, result: JsCallResult): Detail {
+            if (!result.ok) {
+                if (isDetailPendingResult(result)) return pendingOnlineDetail(id)
+                throw IOException(result.error ?: "脚本调用失败（${result.code}）")
+            }
+            return parseDetailJson(JSONObject(result.data ?: "{}"))
+        }
+
+        /** 详情空数据类错误：带错误码优先按码识别，兼容无码的旧桥/文案匹配。 */
+        internal fun isDetailPendingResult(result: JsCallResult): Boolean {
+            if (result.ok) return false
+            if (result.code == "EMPTY_CHAPTERS" || result.code == "EMPTY_DETAIL") return true
+            val msg = result.error.orEmpty()
+            return msg.contains("没有返回分集") || msg.contains("详情为空")
+        }
+
+        /** 构造错误码兜底的待上线空分集详情（标记 fromEmptyError，标题/封面由入口剧卡与 seasons 补齐）。 */
+        internal fun pendingOnlineDetail(id: String): Detail {
+            val numericId = id.trim().removePrefix("hongguo:").substringAfterLast(':')
+            if (!numericId.matches(Regex("[0-9]{1,30}"))) throw IOException("详情剧集 ID 无效")
+            return Detail(series = Series(id = numericId, title = ""), episodes = emptyList(), fromEmptyError = true)
+        }
+
+        /**
+         * 解析详情 JSON：空分集直接保留；旧脚本 1 集占位（唯一 vid == 剧 ID）剥除为空集。
+         * 两种情况都不抛异常，由 UI 按无正片渲染（下方选集区自然为空）。
+         */
+        internal fun parseDetailJson(data: JSONObject): Detail {
+            val drama = data.optJSONObject("drama") ?: throw IOException("详情缺少剧集信息")
+            val series = dramaToSeries(drama) ?: throw IOException("详情剧集 ID 无效")
+            val chapters = data.optJSONArray("chapters") ?: JSONArray()
+            val rawEpisodes = (0 until chapters.length()).mapNotNull { index ->
+                chapters.optJSONObject(index)?.optString("videoUrl")
+                    ?.removePrefix("hongguo-cenc://")
+                    ?.takeIf { it.isNotBlank() }
+            }
+            val episodes = if (rawEpisodes.size == 1 && rawEpisodes[0] == series.id) emptyList() else rawEpisodes
+            // JS 的 detail 已在 drama 里下发 score / heat / views，但旧版 bridge 只读了 tags，
+            // 把 social 写死成空对象，导致详情页评分/热度 chip 永远不显示。这里补上：
+            // 评分可能是 "9.2" 或 "9.2分" 这类文本，先取数字再校验 0..10，异常值当无评分；
+            // 热度是官方 secondary_info 文本（如 "12.3万热度"），过长截断避免撑破标题行。
+            val rawScore = drama.optString("score")
+            val parsedScore = rawScore.toDoubleOrNull()
+                ?: Regex("""\d+(?:\.\d+)?""").find(rawScore)?.value?.toDoubleOrNull()
+                ?: 0.0
+            val rating = if (parsedScore in 0.0..10.0) parsedScore else 0.0
+            val heatText = drama.optString("heat").take(16)
+            // 收藏文案：脚本若在详情里下发（不同字段名）就一并透传，供详情/首页展示；缺失时为空。
+            val favoriteText = listOf(
+                "favoriteText", "favorites", "favoriteCount", "favoriteNum",
+                "collectCount", "collectNum", "collectText",
+            )
+                .map { drama.optString(it).trim() }
+                .firstOrNull { it.isNotBlank() }
+                .orEmpty()
+                .take(16)
+            return Detail(
+                series = series,
+                episodes = episodes,
+                related = emptyList(),
+                sameName = emptyList(),
+                social = SeriesSocial(
+                    rating = rating,
+                    favoriteText = favoriteText,
+                    heatText = heatText,
+                ),
+                // 脚本 2026.11.26 起在 detail 里下发 actors；旧脚本没有该字段，
+                // 解析成空列表即可，UI 会自动隐藏演员栏。
+                actors = data.optJSONArray("actors").mapActors(),
             )
         }
 

@@ -2253,9 +2253,9 @@ internal fun PlayerScreen(
         AppDialog(
             title = "下一季即将上线",
             message = if (subscribed) {
-                "${hint.seasonLabel}《${hint.series.title}》已预约，上线后会通知你；也可在这里取消预约。"
+                "${hint.seasonLabel}《${hint.series.title}》已预约，上线后会在应用内提醒你；也可在这里取消预约。"
             } else {
-                "${hint.seasonLabel}《${hint.series.title}》还没上线，预约后上线会通知你。"
+                "${hint.seasonLabel}《${hint.series.title}》还没上线，预约后上线会在应用内提醒你。"
             },
             confirmText = if (subscribed) "取消预约" else "立即预约",
             dismissText = "返回",
@@ -3638,10 +3638,9 @@ private fun StartupProgressRail(count: Int, current: Int) {
 }
 
 /**
- * 选季签（与详情页 SeasonChip 同一套三态语义）：
+ * 选季签（与详情页 SeasonChip 同一套两态语义）：
  *  - 当前季：红色实底白字；
- *  - 可预约季（reservable）：暖橙底，显示「立即预约 / 取消预约」，点击走预约链路（含未登录分流）；
- *  - 纯待上线季（不可预约）：暖色虚线，不可点；
+ *  - 待上线季（reservable，含无官方凭证的本机预约）：暖橙底，显示「立即预约 / 取消预约」，点击走预约链路；
  *  - 其它可播季：暗底，点击切季。
  * 聚焦统一红色描边 + 微抬，与集格子焦点语言一致。
  */
@@ -3659,14 +3658,13 @@ private fun SeasonChip(
     val reservable = entry.reservable
     val warm = reservable || entry.upcoming
     val warmBg = Color(0xFFFFB300)
-    // 文案三态：可预约季按订阅态切「立即预约/取消预约」，纯待上线标「待上线」，可播季只显示季名。
+    // 文案：待上线季按订阅态切「立即预约/取消预约」，可播季只显示季名。
     val label = when {
         reservable -> entry.label + if (reserved) " · 取消预约" else " · 立即预约"
-        entry.upcoming -> entry.label + " · 待上线"
         else -> entry.label
     }
-    // 点击：可预约→切换预约；可播且非当前→切季；当前季/纯待上线不响应。
-    val canClick = reservable || (!entry.upcoming && !isCurrent)
+    // 点击：待上线季→切换预约；可播且非当前→切季；当前季不响应。
+    val canClick = reservable || !isCurrent
     Box(
         Modifier
             .offset(y = if (focused) -d(2) else d(0))

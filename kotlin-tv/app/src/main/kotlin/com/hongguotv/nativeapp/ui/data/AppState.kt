@@ -5,6 +5,7 @@ import com.hongguotv.core.ActorRankBoard
 import com.hongguotv.core.ActorRankEntry
 import com.hongguotv.core.BackupProgress
 import com.hongguotv.core.CloudReservation
+import com.hongguotv.core.LocalReservation
 import com.hongguotv.core.ContentType
 import com.hongguotv.core.Detail
 import com.hongguotv.core.RankBoard
@@ -160,7 +161,9 @@ data class DetailState(
     val seasons: List<SeasonEntry> = emptyList(),
     /** 当前剧是否已在「我的预约」里：决定主按钮显示「立即预约」还是「取消预约」。 */
     val reserved: Boolean = false,
-    /** 当前剧的预约凭证（官方 item_id）；待上线剧据此发起预约/取消。 */
+    /** 当前剧是否处于待上线可预约态（详情成功但无分集，且季信息未否定）；详情页据此显示预约入口。 */
+    val reservable: Boolean = false,
+    /** 当前剧的预约凭证（官方 item_id）；来自季条目/日历/新剧预约/云端或本机预约记录，空表示只能本机预约。 */
     val reserveId: String = "",
 )
 
@@ -237,7 +240,7 @@ data class LibraryState(
     val favoriteLabels: Map<String, String> = emptyMap(),
     // 已「整部剧看完」的剧 id：最后一集已看完才算，第 5 集看完不算。供收藏页显示「已看完」角标。
     val completedIds: Set<String> = emptySet(),
-    /** 预约列表来自云端账号片单；未登录时为空。 */
+    /** 预约列表：本机预约（始终保留）+ 云同步开启时的账号云端预约，按剧集去重合并。 */
     val reservations: List<CloudReservation> = emptyList(),
     val version: Int = 0,
     val groupFilter: String? = null,
@@ -575,6 +578,8 @@ data class AppState(
     val cast: CastState = CastState(),
     /** 局域网视频流转的一次性开播请求；消费后清空。 */
     val lanOpen: LanOpen? = null,
+    /** 本机预约已上线且尚未确认的提醒队列（按上线时间升序）；UI 取首条弹「预约已上线」。 */
+    val reservationAlerts: List<LocalReservation> = emptyList(),
     val script: ScriptUpdateState = ScriptUpdateState(),
     /** 首次启动的脚本准备态：APK 不带 main.js，全新安装要先下载一次。 */
     val scriptSetup: ScriptSetupState = ScriptSetupState(),

@@ -36,6 +36,7 @@ import com.hongguotv.nativeapp.ui.components.AmbientBackground
 import com.hongguotv.nativeapp.ui.components.ApiStatusDialog
 import com.hongguotv.nativeapp.ui.components.LoadingState
 import com.hongguotv.nativeapp.ui.components.LoginPromptDialog
+import com.hongguotv.nativeapp.ui.components.ReservationAlertDialog
 import com.hongguotv.nativeapp.ui.components.ToastHost
 import com.hongguotv.nativeapp.ui.components.UpdateDialog
 import com.hongguotv.nativeapp.ui.components.TopBar
@@ -703,6 +704,8 @@ fun HongguoApp(vm: AppViewModel) {
                     state = state.detail,
                     // 页内返回箭头与遥控器返回键走同一条路：从演员榜点进来的作品，回演员榜。
                     onBack = { route = target.from ?: Route.Main },
+                    // 错误态「重新加载」必须真正重拉详情，不能退回排行榜（旧版误绑 onBack 导致永远进不了详情）。
+                    onRetry = { vm.retryDetail() },
                     focusSeasonId = pendingSeasonFocus,
                     onSeasonFocusConsumed = { pendingSeasonFocus = null },
                     onPlay = { index, position ->
@@ -847,6 +850,29 @@ fun HongguoApp(vm: AppViewModel) {
             }
         },
     )
+    // 应用内「预约已上线」弹窗：按上线时间/预约时间排队逐一展示。
+    // 播放中暂缓（不打断观看、不丢队列）；更新/登录/接口状态弹窗优先，避免多个 Dialog 叠在一起。
+    // 点海报或「去看看」：写已读 + 进详情；点「知道了」：仅写已读，下一条提醒自动接上。
+    val pendingAlert = state.reservationAlerts.firstOrNull()
+    if (
+        pendingAlert != null &&
+        state.booted &&
+        route !is Route.Player &&
+        update.update == null &&
+        state.loginRequired == 0 &&
+        !showApiStatus
+    ) {
+        ReservationAlertDialog(
+            reservation = pendingAlert,
+            pendingCount = state.reservationAlerts.size,
+            onOpen = {
+                vm.acknowledgeReservationAlert(pendingAlert.series.id)
+                vm.openDetail(pendingAlert.series)
+                route = Route.Detail(pendingAlert.series.id, pendingAlert.series)
+            },
+            onDismiss = { vm.acknowledgeReservationAlert(pendingAlert.series.id) },
+        )
+    }
 }
 
 @Composable
@@ -1135,14 +1161,14 @@ private fun MainTabContent(
             onSelectDate = { date -> vm.loadCalendar(date, force = true) },
             onOpenCalendarItem = { item -> onDetail(item.series) },
             onReserve = { item ->
-                if (item.reservationId.isNotBlank()) {
-                    vm.reserveSeries(item.series, item.reservationId)
-                } else {
-                    vm.toast("这部剧暂不支持预约")
-                }
+                vm.reserveSeries(
+                    item.series,
+                    item.reservationId,
+                    publishAt = item.publishAt,
+                    publishText = item.note,
+                )
             },
             onLoadMoreCalendar = vm::loadMoreCalendar,
-            onRequireLogin = { msg -> vm.requireLogin(msg) },
             onCancelCalendarReserve = { item -> vm.cancelCalendarReservation(item) },
             // 新剧预约子标签
             onSelectUpcoming = { key, id -> vm.selectUpcoming(key, id) },
@@ -1150,11 +1176,12 @@ private fun MainTabContent(
             onLoadMoreUpcoming = vm::loadMoreUpcoming,
             onOpenUpcomingItem = { item -> onDetail(item.show.series) },
             onReserveUpcoming = { item ->
-                if (item.show.reservationId.isNotBlank()) {
-                    vm.reserveSeries(item.show.series, item.show.reservationId)
-                } else {
-                    vm.toast("这部剧暂不支持预约")
-                }
+                vm.reserveSeries(
+                    item.show.series,
+                    item.show.reservationId,
+                    publishAt = item.show.publishAt,
+                    publishText = item.subInfo.ifBlank { item.expectedRelease }.ifBlank { item.show.note },
+                )
             },
             onCancelUpcomingReserve = { item -> vm.cancelUpcomingReservation(item) },
         )

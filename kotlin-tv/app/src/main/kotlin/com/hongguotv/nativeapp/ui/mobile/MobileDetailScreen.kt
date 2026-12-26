@@ -31,6 +31,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowBackIosNew
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.NotificationsActive
@@ -200,8 +201,12 @@ fun MobileDetailScreen(
             // ── 操作按钮 + 简介 ──────────────────────────────────────────
             item {
                 Column(Modifier.padding(horizontal = 16.dp)) {
+                    // 桥接层已把空分集与旧版 1 集占位统一归一为空集，下方选集区自然为空。
                     val episodes = detail?.episodes.orEmpty()
-                    val isTrailer = episodes.size == 1 && episodes[0] == series.id
+                    val unplayable = detail != null && episodes.isEmpty()
+                    val reservable = detailState.reservable
+                    // 已预约但暂无正片（如刚上线分集未放出）也保留取消入口。
+                    val reserveAction = unplayable && (reservable || detailState.reserved)
                     val playLabel = when {
                         detailState.resumeCompleted && detailState.resumeIndex >= episodes.lastIndex -> "从头观看"
                         detailState.resumePosition > 0 -> "继续第 ${detailState.resumeIndex + 1} 集"
@@ -210,15 +215,27 @@ fun MobileDetailScreen(
                     }
                     // 主播放按钮独占整行：文字再长（继续第 N 集）也不会被右侧按钮挤到显示不全。
                     MobilePrimaryButton(
-                        text = if (isTrailer) "暂无正片" else playLabel,
+                        text = when {
+                            reserveAction -> if (detailState.reserved) "取消预约" else "立即预约"
+                            unplayable -> "暂无正片"
+                            else -> playLabel
+                        },
+                        icon = when {
+                            reserveAction -> if (detailState.reserved) Icons.Rounded.Check else Icons.Rounded.NotificationsActive
+                            else -> Icons.Rounded.PlayArrow
+                        },
                         onClick = {
-                            if (!isTrailer && episodes.isNotEmpty()) {
-                                val index = detailState.resumeIndex.coerceIn(0, episodes.lastIndex)
-                                val pos = if (detailState.resumeCompleted && index >= episodes.lastIndex) 0L else detailState.resumePosition
-                                onPlay(series, episodes, index, pos)
+                            when {
+                                reserveAction -> vm.toggleDetailReserve()
+                                unplayable -> Unit
+                                episodes.isNotEmpty() -> {
+                                    val index = detailState.resumeIndex.coerceIn(0, episodes.lastIndex)
+                                    val pos = if (detailState.resumeCompleted && index >= episodes.lastIndex) 0L else detailState.resumePosition
+                                    onPlay(series, episodes, index, pos)
+                                }
                             }
                         },
-                        enabled = !isTrailer && episodes.isNotEmpty(),
+                        enabled = reserveAction || (!unplayable && episodes.isNotEmpty()),
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Spacer(Modifier.height(12.dp))
@@ -234,10 +251,11 @@ fun MobileDetailScreen(
                             active = detailState.favorite,
                             onClick = { vm.toggleFavorite(series) },
                         )
-                        if (detailState.reserveId.isNotBlank() || detailState.reserved) {
+                        // 待上线（无正片）或已预约记录都显示预约入口；在播且未预约的剧不显示。
+                        if (reservable || detailState.reserved) {
                             ActionToggle(
                                 icon = Icons.Rounded.NotificationsActive,
-                                // 三态文案：未预约「预约」→ 已预约后显示状态「已预约」且按钮可「取消预约」。
+                                // 两态文案：未预约显示「预约」，已预约显示「取消预约」（点击切换预约态）。
                                 label = if (detailState.reserved) "取消预约" else "预约",
                                 active = detailState.reserved,
                                 onClick = { vm.toggleDetailReserve() },
@@ -407,8 +425,8 @@ fun MobileDetailScreen(
                                     onClick = {
                                         when {
                                             current -> Unit
+                                            // 待上线季无论有无官方凭证都能本机预约。
                                             entry.reservable -> vm.toggleSeasonReserve(entry)
-                                            entry.upcoming -> vm.toast("《${entry.label}》尚未上线")
                                             else -> onOpenSeries(entry.series)
                                         }
                                     },
@@ -545,7 +563,6 @@ private fun SeasonPill(
     val text = when {
         current -> "${entry.label} · 当前"
         entry.reservable -> if (entry.subscribed) "${entry.label} · 取消预约" else "${entry.label} · 立即预约"
-        entry.upcoming -> "${entry.label} · 待上线"
         else -> entry.label
     }
     val background = when {

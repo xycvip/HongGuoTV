@@ -358,7 +358,9 @@ fun MobileCalendarScreen(
             CalendarMainTab.CALENDAR -> vm.loadCalendar(calendar.selectedDate, force = true)
             CalendarMainTab.UPCOMING -> when {
                 upcomingSubTab == 0 -> vm.loadUpcoming(reset = true)
-                state.account.signedIn -> vm.loadCloudReservations(force = true)
+                state.account.signedIn && state.account.syncEnabled -> vm.loadCloudReservations(force = true)
+                // 云同步关闭 = 严格隔离，不拉取账号云端预约；只重新检查本机预约上线状态。
+                else -> vm.checkOnlineReservations()
             }
         }
     }
@@ -728,8 +730,8 @@ internal fun CalendarTabContent(
             else -> {
                 val lead = filteredItems.first()
                 val rest = filteredItems.drop(1)
-                val reservedIds = remember(state.library.reservations, state.account.cloudCacheReservations) {
-                    (state.library.reservations + state.account.cloudCacheReservations).map { it.series.id }.toSet()
+                val reservedIds = remember(state.library.reservations) {
+                    state.library.reservations.map { it.series.id }.toSet()
                 }
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(3),
@@ -746,8 +748,16 @@ internal fun CalendarTabContent(
                             reserved = lead.subscribed || lead.series.id in reservedIds,
                             onOpen = { onDetail(lead.series) },
                             onPlay = { onPlay(lead.series) },
-                            onReserve = if (lead.reservationId.isNotBlank() || lead.subscribed || lead.series.id in reservedIds) {
-                                { vm.toggleReserveWithId(lead.series, lead.reservationId) }
+                            // 未上线即可预约（本机预约不要求官方凭证）；已上线没有预约入口。
+                            onReserve = if (!lead.online) {
+                                {
+                                    vm.toggleReserveWithId(
+                                        lead.series,
+                                        lead.reservationId,
+                                        publishAt = lead.publishAt,
+                                        publishText = lead.note,
+                                    )
+                                }
                             } else null,
                         )
                     }
@@ -761,8 +771,15 @@ internal fun CalendarTabContent(
                             item = item,
                             isNew = isToday && index < 3,
                             reserved = item.subscribed || item.series.id in reservedIds,
-                            onReserve = if (item.reservationId.isNotBlank() || item.subscribed || item.series.id in reservedIds) {
-                                { vm.toggleReserveWithId(item.series, item.reservationId) }
+                            onReserve = if (!item.online) {
+                                {
+                                    vm.toggleReserveWithId(
+                                        item.series,
+                                        item.reservationId,
+                                        publishAt = item.publishAt,
+                                        publishText = item.note,
+                                    )
+                                }
                             } else null,
                             onClick = { onDetail(item.series) },
                         )
@@ -1058,15 +1075,15 @@ private fun UpcomingTabContent(
 ) {
     val upcoming = state.upcoming
     val signedIn = state.account.signedIn
-    val useLocalData = state.account.syncEnabled
-    // 与「我的」页同口径：同步开读本机库，同步关读云端缓存；固定读缓存会在开同步后空白。
-    val myReservations = if (useLocalData) state.library.reservations else state.account.cloudCacheReservations
-    val reservedIds = remember(state.library.reservations, state.account.cloudCacheReservations) {
-        (state.library.reservations + state.account.cloudCacheReservations).map { it.series.id }.toSet()
+    // 始终读 library.reservations：含本机预约（未登录/未开同步也可见）与同步开启时合并的云端预约。
+    val myReservations = state.library.reservations
+    val reservedIds = remember(state.library.reservations) {
+        state.library.reservations.map { it.series.id }.toSet()
     }
 
-    LaunchedEffect(selectedSubTab, signedIn, useLocalData) {
-        if (selectedSubTab == 1 && signedIn && myReservations.isEmpty()) vm.loadCloudReservations()
+    LaunchedEffect(selectedSubTab, signedIn, state.account.syncEnabled) {
+        // 登录且开启云同步才拉云端预约；关闭同步 = 严格隔离。VM 侧有短时节流。
+        if (selectedSubTab == 1 && signedIn && state.account.syncEnabled) vm.loadCloudReservations()
     }
 
     Column(modifier.fillMaxWidth()) {
@@ -1079,7 +1096,7 @@ private fun UpcomingTabContent(
         ) {
             UpcomingSubTabChip("官方预约榜", selected = selectedSubTab == 0, onClick = { onSelectSubTab(0) })
             UpcomingSubTabChip(
-                if (signedIn && myReservations.isNotEmpty()) "我的预约 (${myReservations.size})" else "我的预约",
+                if (myReservations.isNotEmpty()) "我的预约 (${myReservations.size})" else "我的预约",
                 selected = selectedSubTab == 1,
                 onClick = { onSelectSubTab(1) },
             )
@@ -1174,8 +1191,15 @@ private fun UpcomingOfficialList(
                     reserved = show.subscribed || show.series.id in reservedIds,
                     onOpen = { onDetail(show.series) },
                     onToggleReserve = {
-                        if (show.reservationId.isNotBlank() || show.subscribed || show.series.id in reservedIds) {
-                            vm.toggleReserveWithId(show.series, show.reservationId)
+                        // 已预约（含已上线）可取消；未上线未预约可预约；已上线未预约不可操作。
+                        val isReserved = show.subscribed || show.series.id in reservedIds
+                        if (!show.online || isReserved) {
+                            vm.toggleReserveWithId(
+                                show.series,
+                                show.reservationId,
+                                publishAt = show.publishAt,
+                                publishText = item.subInfo.ifBlank { item.expectedRelease }.ifBlank { show.note },
+                            )
                         }
                     },
                 )
@@ -1312,7 +1336,7 @@ private fun UpcomingTimelineRow(
                                 Text("已预约", color = MobileColors.AccentText, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
                             }
                             ReserveChip("取消预约", active = true, onClick = onToggleReserve)
-                        } else if (show.reservationId.isNotBlank()) {
+                        } else if (!show.online) {
                             ReserveChip("预约", active = false, onClick = onToggleReserve)
                         }
                     }
@@ -1353,35 +1377,36 @@ private fun UpcomingMineList(
     modifier: Modifier = Modifier,
 ) {
     val signedIn = state.account.signedIn
-    if (!signedIn) {
-        Column(
-            modifier
-                .fillMaxWidth()
-                .padding(horizontal = 24.dp, vertical = 48.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Icon(Icons.Rounded.CalendarMonth, null, tint = MobileColors.Subtle, modifier = Modifier.size(36.dp))
-            Text("登录后查看预约上线排期", color = MobileColors.Ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-            Text(
-                "连接红果账号后，将自动同步你在官方预约的待上线新剧及预计上线日期。",
-                color = MobileColors.Muted,
-                fontSize = 13.sp,
-                lineHeight = 20.sp,
-                textAlign = TextAlign.Center,
-            )
-            MobilePrimaryButton("登录红果账号", onClick = onOpenAccount, icon = null)
-        }
-        return
-    }
-    val reservations = state.account.cloudCacheReservations
+    // 本机预约无需登录/云同步即可展示；同步开启时 library.reservations 已合并云端预约并去重。
+    val reservations = state.library.reservations
     if (reservations.isEmpty()) {
-        Box(modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-            MobileEmpty(
-                "暂无预约中的新剧",
-                "在剧集详情页的相关待上线作品中预约后，这里会按上线时间自动排期展示。",
-                icon = Icons.Rounded.CalendarMonth,
-            )
+        if (!signedIn) {
+            Column(
+                modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp, vertical = 48.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Icon(Icons.Rounded.CalendarMonth, null, tint = MobileColors.Subtle, modifier = Modifier.size(36.dp))
+                Text("还没有预约", color = MobileColors.Ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    "在「官方预约榜」里预约待上线新剧会直接记在本机，无需登录；登录并开启云同步后，还可查看账号里的云端预约。",
+                    color = MobileColors.Muted,
+                    fontSize = 13.sp,
+                    lineHeight = 20.sp,
+                    textAlign = TextAlign.Center,
+                )
+                MobilePrimaryButton("登录红果账号", onClick = onOpenAccount, icon = null)
+            }
+        } else {
+            Box(modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                MobileEmpty(
+                    "暂无预约中的新剧",
+                    "在剧集详情页的相关待上线作品中预约后，这里会按上线时间自动排期展示。",
+                    icon = Icons.Rounded.CalendarMonth,
+                )
+            }
         }
         return
     }
@@ -1501,8 +1526,24 @@ private fun MineReservationRow(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                if (episodes > 0) {
-                    Text("全 $episodes 集", color = MobileColors.Muted, fontSize = 11.sp)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (episodes > 0) {
+                        Text("全 $episodes 集", color = MobileColors.Muted, fontSize = 11.sp)
+                    }
+                    if (entry.local) {
+                        Box(
+                            Modifier
+                                .clip(CircleShape)
+                                .background(MobileColors.Cream)
+                                .border(1.dp, MobileColors.Line, CircleShape)
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                        ) {
+                            Text("本机预约", color = MobileColors.Muted, fontSize = 10.5.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
                 }
                 if (entry.online) {
                     ReserveChip("去观看", active = false, onClick = onOpen)

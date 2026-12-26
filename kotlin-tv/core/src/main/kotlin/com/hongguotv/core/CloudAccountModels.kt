@@ -80,6 +80,8 @@ data class CloudReservation(
     val publishText: String = "",
     /** 预约记录 id（官方 row.item_id），取消预约时作为 item_id 提交；为空时回退 series.id。 */
     val reservationId: String = "",
+    /** true=本机预约（无需登录，保存在设备本地）；false=账号云端预约。 */
+    val local: Boolean = false,
 )
 
 /** 官方收藏夹（distribution/bookshelf_folder/list/v1）。 */

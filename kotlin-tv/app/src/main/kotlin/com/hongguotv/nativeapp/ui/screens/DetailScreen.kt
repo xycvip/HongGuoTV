@@ -106,6 +106,8 @@ import kotlinx.coroutines.launch
 fun DetailScreen(
     state: DetailState,
     onBack: () -> Unit,
+    /** 详情首屏加载失败时的「重新加载」：必须重拉详情，不能复用返回上一页逻辑。 */
+    onRetry: () -> Unit = onBack,
     onPlay: (Int, Long) -> Unit,
     onNextEpisode: (Int) -> Unit,
     onFavorite: () -> Unit,
@@ -167,7 +169,7 @@ fun DetailScreen(
         val detail = state.detail
         when {
             state.loading && detail == null -> LoadingState(label = "正在打开剧集")
-            state.error != null && detail == null -> ErrorState(state.error, onBack)
+            state.error != null && detail == null -> ErrorState(state.error, onRetry)
             detail != null -> DetailContent(
                 state = state,
                 detail = detail,
@@ -285,12 +287,14 @@ private fun DetailContent(
     val shown = if (episodesExpanded == 1) episodes.size else minOf(episodes.size, 24)
     val currentSeason = state.seasons.firstOrNull { it.series.id == series.id }
 
-    // 预告片 / 未上线剧：官方详情只给出 1 个 vid，且该 vid 与剧 ID 相同（因为还没有真正的分集）。
-    // 这类内容的 vid 走取流链会拿到空播放响应，点进去只会黑屏报错。识别出来后从详情页拦截，
-    // 不让用户踩坑。正常剧的集 vid 与剧 ID 不同，且不止一集，不会被误判。
-    val isTrailer = episodes.size == 1 && episodes[0] == series.id
-    // 预告片时把播放入口整体拦成空操作：主按钮与选集格子的点击都不再进入播放器。
-    val guardedOnPlay: (Int, Long) -> Unit = if (isTrailer) { _, _ -> } else onPlay
+    // 待上线剧：详情没有正片（桥接层已把空分集与旧版 1 集占位统一归一为空集），下方选集区自然为空；
+    // 主按钮在可预约（或已预约需取消）时显示预约/取消预约入口。
+    val unplayable = episodes.isEmpty()
+    val reservable = state.reservable
+    // 已预约但暂无正片时也保留取消入口（例如刚上线但分集尚未放出）。
+    val reserveAction = unplayable && (reservable || reserved)
+    // 无正片时把播放入口整体拦成空操作：主按钮与选集格子的点击都不再进入播放器。
+    val guardedOnPlay: (Int, Long) -> Unit = if (unplayable) { _, _ -> } else onPlay
 
     LazyColumn(
         Modifier.fillMaxSize().focusGroup().focusRestorer(),
@@ -305,7 +309,8 @@ private fun DetailContent(
                 playFocus = playFocus,
                 onBack = onBack,
                 onPlay = guardedOnPlay,
-                isTrailer = isTrailer,
+                reserveAction = reserveAction,
+                unplayable = unplayable,
                 reserved = reserved,
                 onReserveToggle = onReserveToggle,
                 onFavorite = onFavorite,
@@ -331,7 +336,7 @@ private fun DetailContent(
             }
         }
         // 季切换条（同系列的其他季）独立于选集区渲染：预约榜进来的待上线剧虽然选集区被隐藏，
-        // 但系列其他季仍要能看到、能切换/预约。只要多季就显示，不再受 isTrailer 影响。
+        // 但系列其他季仍要能看到、能切换/预约。只要多季就显示，不再受无正片影响。
         if (state.seasons.size > 1) {
             item {
                 Column(Modifier.padding(horizontal = ui.gutter)) {
@@ -341,15 +346,14 @@ private fun DetailContent(
                         foci = seasonFoci,
                         onSelect = onSeries,
                         onReserve = onReserve,
-                        currentDownFocus = episodeToggleFocus.takeIf { episodes.size > 24 && !isTrailer },
+                        currentDownFocus = episodeToggleFocus.takeIf { episodes.size > 24 },
                     )
                     Spacer(Modifier.height(d(18)))
                 }
             }
         }
-        // 待上线剧（1 集占位、取流拿不到地址）不渲染选集区：那"1集"点了只会黑屏，
-        // 隐藏后页面更干净，预约入口统一交给主按钮与季签。
-        if (episodes.isNotEmpty() && !isTrailer) {
+        // 无正片时不渲染选集区，预约入口交给主按钮与季签。
+        if (episodes.isNotEmpty()) {
             item {
                 EpisodeSection(
                     episodes = episodes,
@@ -383,8 +387,10 @@ private fun DetailHero(
     playFocus: FocusRequester,
     onBack: () -> Unit,
     onPlay: (Int, Long) -> Unit,
-    /** 预告片 / 未上线剧（1 集占位、取流拿不到地址）：主按钮改成预约入口。 */
-    isTrailer: Boolean,
+    /** 无正片且（待上线可预约或已预约）：主按钮显示预约/取消预约入口。 */
+    reserveAction: Boolean,
+    /** 详情成功但没有分集；非预约态时不显示可点的播放动作。 */
+    unplayable: Boolean,
     /** 当前剧是否已预约：决定主按钮显示「立即预约」还是「取消预约」。 */
     reserved: Boolean,
     /** 主按钮一次点击切换预约态。 */
@@ -556,24 +562,30 @@ private fun DetailHero(
                     }
                     val playPosition = if (state.resumeCompleted) 0L else state.resumePosition
                     TvButton(
-                        // 待上线剧（那 1 集占位、取流拿不到地址）：主按钮改预约入口，一次点击切换。
+                        // 待上线剧（无分集、取流拿不到地址）：主按钮改预约入口，一次点击切换。
                         // 正常可播剧保持原来的播放/续播行为。
                         text = when {
-                            isTrailer -> if (reserved) "取消预约" else "立即预约"
+                            reserveAction -> if (reserved) "取消预约" else "立即预约"
+                            unplayable -> "暂无正片"
                             seriesFinished -> "从头观看"
                             state.resumeCompleted -> "继续第 ${playIndex + 1} 集"
                             state.resumeProgress != null -> "继续第 ${state.resumeIndex + 1} 集"
                             else -> "播放第 1 集"
                         },
                         onClick = {
-                            if (isTrailer) onReserveToggle()
-                            else onPlay(playIndex, playPosition)
+                            when {
+                                reserveAction -> onReserveToggle()
+                                unplayable -> Unit
+                                else -> onPlay(playIndex, playPosition)
+                            }
                         },
                         icon = when {
-                            isTrailer -> if (reserved) Icons.Rounded.Check else Icons.Rounded.Add
+                            reserveAction -> if (reserved) Icons.Rounded.Check else Icons.Rounded.Add
+                            unplayable -> null
                             else -> Icons.Rounded.PlayArrow
                         },
                         // 待上线剧预约按钮同样高亮：它是本页唯一的主动作，不再灰成"暂不可播"。
+                        enabled = reserveAction || !unplayable,
                         tone = ButtonTone.Primary,
                         focusRequester = playFocus,
                         upFocus = backFocus.takeIf { showBack },
@@ -836,10 +848,10 @@ private fun SeasonStrip(
         seasons.forEach { entry ->
             val isCurrent = entry.series.id == currentId
             // 每个待上线季都按自己的预约态显示 立即预约/取消预约，点一下即切换。
+            // 待上线季无官方凭证也能本机预约，所以 reservable 覆盖全部 upcoming 季。
             val subscribed = entry.subscribed
             val text = when {
                 entry.reservable -> if (subscribed) "${entry.label} · 取消预约" else "${entry.label} · 立即预约"
-                entry.upcoming -> "${entry.label} · 待上线"
                 else -> entry.label
             }
             SeasonChip(

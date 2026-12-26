@@ -436,30 +436,18 @@ private fun SolidTriangle(
  * 海报下方不再有副标题和「＋ 预约」胶囊——那张小胶囊会多占一个焦点停靠点，整卡就是按钮。
  *
  * 点击语义与右上角状态 chip 对齐：
- *  - 可预约（有官方凭证且未上线）→ 弹确认框，主按钮按订阅态切换「立即预约 / 取消预约」；
- *  - 已上线 / 已登录但没有凭证的待上线 → 直接进详情；
- *  - 未登录 → 先弹登录框（见下方 onReserveRequest 的说明）。
- *    原来的实现是「未上线一律弹预约框」，没有凭证的剧确认后必然失败，属于点了没反应。
+ *  - 未上线（可预约）→ 弹确认框，主按钮按订阅态切换「立即预约 / 取消预约」；
+ *    本机预约不要求登录或官方凭证，未登录用户也能直接预约；
+ *  - 已上线 → 直接进详情。
  */
 @Composable
 internal fun CalendarPoster(
     item: CalendarItem,
-    signedIn: Boolean,
     onOpen: () -> Unit,
     onReserveRequest: () -> Unit,
 ) {
-    // 点击去向必须和「这块牌子点下去会发生什么」一致：
-    //  - 已上线 → 详情；
-    //  - 未登录 → 先去登录（日历接口匿名时可能不下发预约凭证，不能凭「没凭证」判定不可约，
-    //    否则未登录用户会看到满屏「待上线」且预约入口整个消失）；
-    //  - 已登录且可预约 → 预约确认框；
-    //  - 已登录但没有凭证 → 详情（弹预约框也没有 id 可用，确认必然失败＝点了没反应）。
-    val onClick = when {
-        item.online -> onOpen
-        !signedIn -> onReserveRequest
-        item.isReservable() -> onReserveRequest
-        else -> onOpen
-    }
+    // 点击去向必须和「这块牌子点下去会发生什么」一致：未上线 → 预约确认框；已上线 → 详情。
+    val onClick = if (item.isReservable()) onReserveRequest else onOpen
     PosterCard(
         series = item.series,
         onClick = onClick,

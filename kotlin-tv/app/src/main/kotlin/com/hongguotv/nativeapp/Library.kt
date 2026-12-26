@@ -53,6 +53,7 @@ class Library(context: Context) {
 
     private companion object {
         const val KEY_EPISODE_PROGRESS = "episodeProgress-v1"
+        const val KEY_RESERVATIONS = "reservations-v1"
         @Volatile private var processPersistence: PersistenceQueues? = null
 
         private fun persistenceFor(context: Context): PersistenceQueues {
@@ -88,6 +89,7 @@ class Library(context: Context) {
         val stamps: Map<ContentType, Long>,
         val feed: List<Series>,
         val feedAt: Long,
+        val reservations: List<LocalReservation>,
     )
     private var loading = false
     private var closed = false
@@ -142,6 +144,8 @@ class Library(context: Context) {
                 )
                 val loaded = LibraryDisk.decode(values)
                 val now = System.currentTimeMillis()
+                // 本机预约：active 记录 + 取消墓碑一起保留，供 LWW 合并与局域网同步防复活。
+                val reservations = LocalReservations.decode(values[KEY_RESERVATIONS] as? String, now)
                 val cached = mutableMapOf<ContentType, CatalogPage>()
                 val stamps = mutableMapOf<ContentType, Long>()
                 val migration = homePrefs.edit()
@@ -168,7 +172,7 @@ class Library(context: Context) {
                 val feedAt = feedRaw?.let { raw ->
                     if (feed.isNotEmpty()) runCatching { org.json.JSONObject(raw).getLong("savedAt") }.getOrDefault(0L) else 0L
                 } ?: 0L
-                LoadedState(loaded, cached, stamps, feed, feedAt)
+                LoadedState(loaded, cached, stamps, feed, feedAt, reservations)
             }
             // 观看账本懒加载 + 清理过期（90 天前），同样在 loader 线程完成，不阻塞首屏。
             runCatching { watchTime.prune() }
@@ -181,6 +185,7 @@ class Library(context: Context) {
                     index = state.index
                     homes.putAll(state.homes); homeSavedAt.putAll(state.stamps)
                     startupFeed = state.feed; startupFeedSavedAt = state.feedAt
+                    localReservationRows = state.reservations
                     ready.forEach { it() }
                 }.onFailure { failure -> errors.forEach { it(failure) } }
             }
@@ -396,6 +401,258 @@ class Library(context: Context) {
     var controlFollowRotation: Boolean
         get() = prefs.getBoolean("controlFollowRotation", prefs.getBoolean("danmakuFollowRotation", true))
         set(value) { prefs.edit().putBoolean("controlFollowRotation", value).apply() }
+
+    // ---- 本机预约（不依赖登录账号）----------------------------------------------------
+    // 独立 prefs key 保存完整记录（含取消墓碑与上线已读时间），不进 BackupData / 云同步协议；
+    // 只由主线程读写（与 LibraryIndex 同口径），局域网同步在 applySyncPayload 内切回主线程后合并。
+    private var localReservationRows: List<LocalReservation> = emptyList()
+
+    private fun persistReservations(rows: List<LocalReservation>) {
+        val snapshot = rows
+        writes.submit(mapOf(KEY_RESERVATIONS to { LocalReservations.encode(snapshot) }))
+    }
+
+    /** 本机有效预约（不含墓碑）。 */
+    fun localReservations(): List<LocalReservation> = localReservationRows.filter { it.active }
+
+    /** 本机预约全集（含取消墓碑），供局域网同步合并使用。 */
+    fun localReservationRecords(): List<LocalReservation> = localReservationRows
+
+    fun localReservation(seriesId: String): LocalReservation? =
+        localReservationRows.firstOrNull { it.series.id == seriesId && it.active }
+
+    fun isLocallyReserved(seriesId: String): Boolean = localReservation(seriesId) != null
+
+    /**
+     * 写入/刷新一条本机预约（幂等）。
+     *  - 已存在有效记录：保留原 reservedAt、已读状态与上线时间/文案（本次未给时），
+     *    仅更新有变化的元数据并严格推进 updatedAt；上线时间被明确改动时重置已读，到新时间再提醒；
+     *  - 不存在或此前已取消（墓碑）：按新预约创建，updatedAt 推进以赢过对端旧墓碑；
+     *  - [cloudMirror] 表示这条记录来自账号云端预约：已有有效记录时只置为 true，不会被本次调用改回 false。
+     */
+    fun upsertLocalReservation(
+        series: Series,
+        publishAt: Long = 0L,
+        publishText: String = "",
+        season: String = "",
+        reservationId: String = "",
+        now: Long = System.currentTimeMillis(),
+        cloudMirror: Boolean = false,
+    ): LocalReservation {
+        if (series.id.isBlank()) return LocalReservation(series, now)
+        val prev = localReservationRows.firstOrNull { it.series.id == series.id }
+        val activePrev = prev?.takeIf { it.active }
+        val normalizedPublishAt = publishAt.coerceAtLeast(0L)
+        val normalizedText = publishText.trim().take(120)
+        // 严格单调推进 updatedAt：同一毫秒内「取消→重新预约」也必须赢过自己的墓碑。
+        val stamp = LocalReservations.nextUpdatedAt(prev?.updatedAt ?: 0L, now)
+        val merged = if (activePrev != null) {
+            val publishChanged = normalizedPublishAt > 0L && normalizedPublishAt != activePrev.publishAt
+            val nextPublishAt = if (normalizedPublishAt > 0L) normalizedPublishAt else activePrev.publishAt
+            val nextText = normalizedText.ifBlank { activePrev.publishText }
+            val nextMirror = activePrev.cloudMirror || cloudMirror
+            val same = activePrev.series == series &&
+                activePrev.publishAt == nextPublishAt &&
+                activePrev.publishText == nextText &&
+                activePrev.cloudMirror == nextMirror &&
+                (season.isBlank() || season == activePrev.season) &&
+                (reservationId.isBlank() || reservationId == activePrev.reservationId)
+            if (same) return activePrev
+            activePrev.copy(
+                series = series,
+                updatedAt = stamp,
+                publishAt = nextPublishAt,
+                publishText = nextText,
+                season = season.ifBlank { activePrev.season },
+                reservationId = reservationId.ifBlank { activePrev.reservationId },
+                // 上线时间被改动：重置已读，让新时间到达时还能再提醒一次。
+                notifiedAt = if (publishChanged) 0L else activePrev.notifiedAt,
+                cloudMirror = nextMirror,
+            )
+        } else {
+            // 新预约（含「取消后重新预约」）：上线时间/文案与凭证若本次没给，继承该剧上一条记录
+            // （包括墓碑）里的已知信息，避免从详情页重约时丢掉上线时间导致不再触发上线提醒。
+            LocalReservation(
+                series = series,
+                // 重新预约（prev 为墓碑）时保证 reservedAt 严格晚于取消时刻：
+                // LWW 合并靠「reservedAt > removedAt」识别真正的重约，同毫秒也不能输给旧墓碑。
+                reservedAt = if (prev != null && !prev.active) now.coerceAtLeast(prev.removedAt + 1L) else now,
+                updatedAt = stamp,
+                publishAt = normalizedPublishAt.takeIf { it > 0L } ?: (prev?.publishAt ?: 0L),
+                publishText = normalizedText.ifBlank { prev?.publishText.orEmpty() },
+                season = season.ifBlank { prev?.season.orEmpty() },
+                reservationId = reservationId.ifBlank { prev?.reservationId.orEmpty() },
+                removedAt = 0L,
+                notifiedAt = 0L,
+                cloudMirror = cloudMirror,
+                // 重新预约后是新活跃预约，清除旧墓碑上的「云端已取消」标记。
+                cloudCanceled = false,
+            )
+        }
+        localReservationRows = mergeReservationRows(localReservationRows, merged, now)
+        persistReservations(localReservationRows)
+        return merged
+    }
+
+    /**
+     * 把已有取消墓碑标记为「云端已确认取消」：用于本地已写墓碑、随后才通过同步向云端推送取消成功的场景
+     * （如首次同步 LOCAL_WINS 删除云端多出的预约）。已有活跃预约或已是该状态时返回 false。
+     */
+    fun markLocalReservationCloudCanceled(
+        seriesId: String,
+        now: Long = System.currentTimeMillis(),
+        reservationId: String = "",
+    ): Boolean {
+        val prev = localReservationRows.firstOrNull { it.series.id == seriesId } ?: return false
+        val nextRid = reservationId.trim().ifBlank { prev.reservationId }
+        if (prev.active || (prev.cloudCanceled && nextRid == prev.reservationId)) return false
+        val next = prev.copy(
+            reservationId = nextRid,
+            cloudCanceled = true,
+            updatedAt = LocalReservations.nextUpdatedAt(prev.updatedAt, now),
+        )
+        localReservationRows = mergeReservationRows(localReservationRows, next, now)
+        persistReservations(localReservationRows)
+        return true
+    }
+
+    /**
+     * 把已有本机有效预约标记为「账号云端预约的本机镜像」（对齐确认云端也有时调用）。
+     * [reservationId] 传云端列表当前的真实 `row.item_id`：预约时提交的凭证 id 与云端记录 id 可能不同
+     * （例如剧上线后 `row.item_id` 变为独立预约记录 id），镜像必须存云端当前 id，后续墓碑比对/取消才准确。
+     */
+    fun markLocalReservationCloudMirror(
+        seriesId: String,
+        now: Long = System.currentTimeMillis(),
+        reservationId: String = "",
+    ): Boolean {
+        val prev = localReservation(seriesId) ?: return false
+        val nextRid = reservationId.trim().ifBlank { prev.reservationId }
+        if (prev.cloudMirror && nextRid == prev.reservationId) return false
+        val next = prev.copy(
+            reservationId = nextRid,
+            cloudMirror = true,
+            updatedAt = LocalReservations.nextUpdatedAt(prev.updatedAt, now),
+        )
+        localReservationRows = mergeReservationRows(localReservationRows, next, now)
+        persistReservations(localReservationRows)
+        return true
+    }
+
+    /**
+     * 取消本机预约：写墓碑而非物理删除，供局域网同步防复活；返回是否确有有效记录被取消。
+     *
+     * @param cloudCanceled true 表示这次取消已在账号云端确认成功：之后云端若再出现同剧预约，
+     *   只可能是重新预约的新记录，双向合并会下载而不是被本机墓碑再次取消；本地取消意图未对齐云端时传 false。
+     */
+    fun removeLocalReservation(
+        seriesId: String,
+        now: Long = System.currentTimeMillis(),
+        cloudCanceled: Boolean = false,
+        cloudReservationId: String = "",
+    ): Boolean {
+        val prev = localReservation(seriesId) ?: return false
+        val tombstone = LocalReservations.canceledTombstone(prev, now, cloudCanceled, cloudReservationId)
+        localReservationRows = mergeReservationRows(localReservationRows, tombstone, now)
+        persistReservations(localReservationRows)
+        return true
+    }
+
+    private fun mergeReservationRows(
+        rows: List<LocalReservation>,
+        next: LocalReservation,
+        now: Long,
+    ): List<LocalReservation> =
+        LocalReservations.merge(rows.filterNot { it.series.id == next.series.id } + next, emptyList(), now)
+
+    /**
+     * 用拉取到的日历/上新/云端信息补齐本机预约的上线时间与文案。
+     * 无变化返回 false，避免自动轮询反复写盘；上线时间冲突与已读状态取舍见
+     * [LocalReservations.reconcileMeta]（已读后不再因多来源差异重复提醒）。
+     */
+    fun updateLocalReservationMeta(
+        seriesId: String,
+        publishAt: Long,
+        publishText: String = "",
+        now: Long = System.currentTimeMillis(),
+    ): Boolean {
+        val prev = localReservation(seriesId) ?: return false
+        val meta = LocalReservations.reconcileMeta(prev, publishAt, publishText, now) ?: return false
+        val next = prev.copy(
+            publishAt = meta.publishAt,
+            publishText = meta.publishText,
+            notifiedAt = meta.notifiedAt,
+            updatedAt = LocalReservations.nextUpdatedAt(prev.updatedAt, now),
+        )
+        localReservationRows = mergeReservationRows(localReservationRows, next, now)
+        persistReservations(localReservationRows)
+        return true
+    }
+
+    /** 标记某条本机预约的上线提醒已确认（用户点开或关闭弹窗），不再重复弹出。 */
+    fun acknowledgeLocalReservation(seriesId: String, now: Long = System.currentTimeMillis()): Boolean {
+        val prev = localReservation(seriesId) ?: return false
+        if (prev.notifiedAt > 0L) return false
+        val next = prev.copy(notifiedAt = now, updatedAt = LocalReservations.nextUpdatedAt(prev.updatedAt, now))
+        localReservationRows = mergeReservationRows(localReservationRows, next, now)
+        persistReservations(localReservationRows)
+        return true
+    }
+
+    /** 局域网同步合并后整体写回（LWW），返回是否确有变化。 */
+    fun replaceLocalReservationsMerged(rows: List<LocalReservation>, now: Long = System.currentTimeMillis()): Boolean {
+        val next = LocalReservations.merge(rows, emptyList(), now)
+        if (next == localReservationRows) return false
+        localReservationRows = next
+        persistReservations(next)
+        return true
+    }
+
+    /**
+     * 物理删除某剧的本机预约记录（含墓碑）：用于「云端覆盖到本地」丢弃本机独有预约。
+     * 不写墓碑，避免后续双向同步把云端没有的预约误当成「本机取消过」而反过来取消云端新预约。
+     */
+    fun dropLocalReservation(seriesId: String, now: Long = System.currentTimeMillis()): Boolean {
+        if (localReservationRows.none { it.series.id == seriesId }) return false
+        localReservationRows = localReservationRows.filterNot { it.series.id == seriesId }
+        persistReservations(localReservationRows)
+        return true
+    }
+
+    /**
+     * 为「云端多出、本机无活跃记录」的预约写墓碑（LOCAL_WINS 的删除意图）：
+     * 云端取消失败后，后续双向同步看到墓碑仍会继续取消云端，而不是把它下载回本机。
+     * 本机已有活跃预约时不写墓碑（返回 false）。
+     */
+    fun writeLocalReservationTombstone(
+        series: Series,
+        reservationId: String = "",
+        now: Long = System.currentTimeMillis(),
+    ): Boolean {
+        if (series.id.isBlank()) return false
+        val prev = localReservationRows.firstOrNull { it.series.id == series.id }
+        if (prev != null && prev.active) return false
+        val removedAt = now.coerceAtLeast((prev?.removedAt ?: 0L) + 1L)
+        val tombstone = LocalReservation(
+            series = series,
+            reservedAt = prev?.reservedAt ?: removedAt,
+            updatedAt = LocalReservations.nextUpdatedAt(prev?.updatedAt ?: 0L, removedAt),
+            publishAt = prev?.publishAt ?: 0L,
+            publishText = prev?.publishText.orEmpty(),
+            season = prev?.season.orEmpty(),
+            reservationId = reservationId.ifBlank { prev?.reservationId.orEmpty() },
+            removedAt = removedAt,
+            notifiedAt = 0L,
+            // 这条墓碑针对的是账号云端那一条预约记录：传入的是云端真实 row.item_id 时带上镜像标记，
+            // 以后云端出现不同记录 id 的重约才识别为新预约；若 rid 为空则不启用 id 比对（保持 false）。
+            cloudMirror = reservationId.isNotBlank(),
+            // 取消云端尚未成功，仍需合并时继续推送取消。
+            cloudCanceled = false,
+        )
+        localReservationRows = mergeReservationRows(localReservationRows, tombstone, now)
+        persistReservations(localReservationRows)
+        return true
+    }
 
     // ---- 每集观看进度（选集进度环）----------------------------------------------------
     // 历史库按剧只存一条当前集，无法表达「每集看过多少」。这里用独立 prefs key 存一份

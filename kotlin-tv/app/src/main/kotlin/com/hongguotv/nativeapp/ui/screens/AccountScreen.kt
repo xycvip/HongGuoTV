@@ -1026,16 +1026,18 @@ private fun AccountCenter(
     var showSyncConfirm by remember { mutableStateOf(false) }
     var selectedSyncMode by remember { mutableStateOf(SyncMode.MERGE) }
     // 未开云同步时点账号数据入口，弹这个提示而不是跳转——云同步是数据隔离总开关，
-    // 关闭时本机追剧与账号数据完全隔开，账号侧的收藏/历史/预约入口暂不可用。
+    // 关闭时本机追剧与账号数据完全隔开，账号侧的历史/收藏入口置灰不可点；
+    // 「我的预约」只展示本机预约，账号云端预约需开启云同步后才会出现与管理。
     var showSyncGateTip by remember { mutableStateOf(false) }
     // 缓存 ⟺ 同步开关：同步开启 → 读本机库（同步后的真实数据）；同步关闭 → 读云端缓存。
     val useLocalData = state.syncEnabled
-    // 云同步关闭 = 数据隔离：左栏三个账号数据入口统一置灰、点击只弹提示。
+    // 云同步关闭 = 严格隔离：历史/收藏账号数据入口统一置灰、点击只弹提示（预约入口只读本机预约）。
     val dataGated = !state.syncEnabled
     // 右栏海报数据源随开关切换。同步开时本机库即同步结果，开同步那一刻缓存已清空。
     val mirrorHistory = if (useLocalData) library.history else state.cloudCacheHistory
     val mirrorFavorites = if (useLocalData) library.favorites else state.cloudCacheFavorites
-    val mirrorReservations = if (useLocalData) library.reservations else state.cloudCacheReservations
+    // 预约始终读本机库：含本机预约（未登录/未开同步也在）+ 同步开启时合并的云端预约。
+    val mirrorReservations = library.reservations
     // remember 必须无条件调用，缓存的已看完集合单独算；同步开时直接用本机库现成的 completedIds。
     // 云端没有 completed 字段，按全站同一套判据推出来，且要求「最后一集已看完」。
     val cloudCompletedIds = remember(state.cloudCacheHistory) {
@@ -1092,14 +1094,15 @@ private fun AccountCenter(
                 gated = dataGated,
                 onClick = { if (dataGated) showSyncGateTip = true else onOpenLibrary(LibraryTab.FAVORITES) },
             )
+            // 预约不依赖云同步：本机预约始终可看；账号云端预约仅在云同步开启时并入展示（关闭即严格隔离）。
             AccountStatEntry(
                 icon = Icons.Rounded.BookmarkBorder,
                 title = "我的预约",
-                caption = if (dataGated) "开启云同步后可查看" else "手机端预约的作品，自动同步到这里",
-                count = if (useLocalData) library.reservations.size else state.cloudReservationCount,
+                caption = if (state.syncEnabled) "本机与账号预约都在这里" else "本机预约（账号云端预约需开启云同步）",
+                count = library.reservations.size,
                 unit = "部",
-                gated = dataGated,
-                onClick = { if (dataGated) showSyncGateTip = true else onOpenLibrary(LibraryTab.RESERVATIONS) },
+                gated = false,
+                onClick = { onOpenLibrary(LibraryTab.RESERVATIONS) },
             )
             SyncSwitchEntry(
                 enabled = state.syncEnabled,
@@ -1218,7 +1221,8 @@ private fun AccountCenter(
                             leftFocus = reservationsFirst.takeIf { reservation.series.id == mirrorReservations.firstOrNull()?.series?.id },
                             genre = reservation.series.genreLabel(),
                             episodeTotal = reservation.series.episodes.size,
-                            subtitle = reservation.publishText.ifBlank { "即将上线" },
+                            subtitle = reservation.publishText.ifBlank { "即将上线" } +
+                                if (reservation.local) " · 本机预约" else "",
                         )
                     }
                 }
@@ -1227,8 +1231,9 @@ private fun AccountCenter(
     }
 
     if (showSyncConfirm) {
-        val localCount = library.favorites.size + library.history.size
-        val cloudCount = state.cloudFavorites + state.cloudHistory
+        // 开启同步前处于严格隔离态：library.reservations 只含本机预约；账号侧云端预约计数取只读缓存。
+        val localCount = library.favorites.size + library.history.size + library.reservations.count { it.local }
+        val cloudCount = state.cloudFavorites + state.cloudHistory + state.cloudCacheReservations.size
         AlertDialog(
             onDismissRequest = { showSyncConfirm = false },
             modifier = Modifier.idleAware(),
@@ -1246,19 +1251,19 @@ private fun AccountCenter(
                     Text("选择首次同步方式：", color = Paper.Tertiary, style = MaterialTheme.typography.labelMedium)
                     SyncModeChoice(
                         title = "合并云端数据",
-                        desc = "两边取并集，冲突按最新时间取新；之后两边变化自动双向同步",
+                        desc = "两边取并集，冲突按最新时间取新，本机预约会同步到账号；之后自动双向同步",
                         selected = selectedSyncMode == SyncMode.MERGE,
                         onClick = { selectedSyncMode = SyncMode.MERGE },
                     )
                     SyncModeChoice(
                         title = "云端覆盖到本地",
-                        desc = "首次用账号内容替换本机收藏与历史，本机独有的记录会被丢弃；之后自动双向同步",
+                        desc = "首次用账号内容替换本机收藏、历史与预约，本机独有的记录会被丢弃；之后自动双向同步",
                         selected = selectedSyncMode == SyncMode.CLOUD_WINS,
                         onClick = { selectedSyncMode = SyncMode.CLOUD_WINS },
                     )
                     SyncModeChoice(
                         title = "本地覆盖到云端",
-                        desc = "首次把本机收藏与历史上传到账号，账号多出的记录会被移除；之后自动双向同步",
+                        desc = "首次把本机收藏、历史与预约上传到账号，账号多出的记录会被移除；之后自动双向同步",
                         selected = selectedSyncMode == SyncMode.LOCAL_WINS,
                         onClick = { selectedSyncMode = SyncMode.LOCAL_WINS },
                     )
@@ -1293,7 +1298,7 @@ private fun AccountCenter(
             title = { Text("需要先开启云同步", color = Paper.Pure, fontWeight = FontWeight.Bold) },
             text = {
                 Text(
-                    "云同步关闭时，本机追剧与账号数据完全隔开，历史 / 收藏 / 预约暂不可用。\n请在左侧打开「云同步」开关后，即可查看和管理账号数据。",
+                    "云同步关闭时，本机与账号数据完全隔离：历史 / 收藏暂不可用，预约只显示本机记录（账号云端预约需开启云同步后查看与管理）。\n请在左侧打开「云同步」开关后，即可查看和管理账号数据。",
                     color = Paper.Secondary,
                     style = MaterialTheme.typography.bodyMedium,
                 )

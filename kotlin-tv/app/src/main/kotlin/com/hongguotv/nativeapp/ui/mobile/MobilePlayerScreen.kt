@@ -3249,10 +3249,9 @@ private fun ColumnScope.EpisodePickerSheet(
                         val shape = RoundedCornerShape(50)
                         val label = when {
                             reservable -> entry.label + if (reserved) " · 取消预约" else " · 立即预约"
-                            entry.upcoming -> entry.label + " · 待上线"
                             else -> entry.label
                         }
-                        val canClick = reservable || (!entry.upcoming && !current)
+                        val canClick = reservable || !current
                         val bg = when {
                             current -> PlayerSheetAccent
                             reservable -> PlayerSheetAccent.copy(alpha = if (reserved) 0.24f else 0.14f)
