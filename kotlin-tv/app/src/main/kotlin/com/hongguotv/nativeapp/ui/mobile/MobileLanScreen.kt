@@ -1766,7 +1766,10 @@ private fun LanConnectedPanel(
                 .clip(RoundedCornerShape(14.dp))
                 .background(MobileColors.CanvasDeep)
                 .border(1.dp, MobileColors.Line, RoundedCornerShape(14.dp))
-                .padding(vertical = 6.dp),
+                // 4 个入口各自带 14dp 圆角边框：外层容器留出水平呼吸距 + chip 间固定间距，
+                // 否则相邻边框粘连重叠（小屏上 4 格均分更明显）。
+                .padding(horizontal = 9.dp, vertical = 7.dp),
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
         ) {
             LanActionChip(Icons.Rounded.Cast, "视频流转", Modifier.weight(1f), onClick = onHandoff)
             LanActionChip(Icons.Rounded.CloudSync, "数据同步", Modifier.weight(1f), onClick = onSync)
@@ -1924,7 +1927,7 @@ private fun LanActionChip(
                 RoundedCornerShape(14.dp),
             )
             .clickable(onClick = onClick)
-            .padding(vertical = 11.dp, horizontal = 4.dp),
+            .padding(vertical = 10.dp, horizontal = 2.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Box(
@@ -1941,11 +1944,11 @@ private fun LanActionChip(
                 modifier = Modifier.size(17.dp),
             )
         }
-        Spacer(Modifier.height(7.dp))
+        Spacer(Modifier.height(6.dp))
         Text(
             label,
             color = if (active) MobileColors.AccentText else MobileColors.Ink,
-            fontSize = 11.5.sp,
+            fontSize = 11.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
         )
