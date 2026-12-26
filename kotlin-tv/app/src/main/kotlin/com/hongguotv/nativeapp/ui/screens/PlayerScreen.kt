@@ -3570,12 +3570,8 @@ private fun StartupProgressRail(count: Int, current: Int) {
     // 光带中心：从左侧外部进入、扫到右侧外部；多留 4 格余量，两端划入划出更完整。
     val beamCenter = sweepPhase * (slotCount + 4f) - 2f
     Row(verticalAlignment = Alignment.CenterVertically) {
-        // 固定最小宽度：序号（"1 / 2"、"12 / 18"）与「加载中」宽度不同，
-        // 不锁宽会让右边 9 格在切栏目瞬间左右跳动。
-        Row(
-            Modifier.widthIn(min = d(56)),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+        // 序号宽度贴合内容：此前 min=56dp 会让「1 / 12」后面空出近 30dp，把右侧导览槽推得过远且间距随位数漂移。
+        Row(verticalAlignment = Alignment.CenterVertically) {
             if (count <= 0) {
                 // 切到新栏目、首部还没回来：给出明确的加载反馈，而不是整条消失。
                 Text(
@@ -3598,7 +3594,7 @@ private fun StartupProgressRail(count: Int, current: Int) {
                 )
             }
         }
-        Spacer(Modifier.width(d(8)))
+        Spacer(Modifier.width(d(10)))
         Row(verticalAlignment = Alignment.CenterVertically) {
             // 空池时窗口无意义，整条参与扫光。
             val start = if (count <= 0) {
