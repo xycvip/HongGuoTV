@@ -19,6 +19,7 @@ import com.hongguotv.core.JsContentGateway
 import com.hongguotv.core.NewSeriesGender
 import com.hongguotv.core.RankBoard
 import com.hongguotv.core.RankKind
+import com.hongguotv.core.SearchQuery
 import com.hongguotv.core.SeasonEntry
 import com.hongguotv.core.Series
 import com.hongguotv.core.seasonNumber
@@ -105,7 +106,9 @@ class HongguoJsContent(
     }
 
     override fun search(keyword: String, page: Int, type: ContentType?): CatalogPage {
-        val data = callCached("search", SEARCH_TTL_MS, page, keyword)
+        val clean = SearchQuery.sanitize(keyword)
+        if (clean.isEmpty()) return CatalogPage(emptyList(), false)
+        val data = callCached("search", SEARCH_TTL_MS, page, clean)
         val expected = expectedContentType(type)
         val items = data.optJSONArray("items").mapDramas(
             accept = { drama -> expected == null || drama.optLong("contentType") == expected },
@@ -116,9 +119,11 @@ class HongguoJsContent(
     }
 
     override fun suggest(query: String): List<String> {
-        val key = "suggestions|$query"
+        val clean = SearchQuery.sanitize(query)
+        if (clean.isEmpty()) return emptyList()
+        val key = "suggestions|$clean"
         cache.get(key)?.let { return decodeSuggestions(it) }
-        val result = runBlockingCall("suggestions", query)
+        val result = runBlockingCall("suggestions", clean)
         if (!result.ok) return emptyList()
         val raw = result.data?.trim().orEmpty()
         if (raw.isEmpty() || raw == "null") return emptyList()

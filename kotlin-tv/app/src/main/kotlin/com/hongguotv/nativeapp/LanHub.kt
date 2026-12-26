@@ -218,6 +218,12 @@ class LanHub private constructor(private val app: Context) {
         private const val MAX_SYNC_PARTS = 128
         private const val MAX_SYNC_ASSEMBLY_BYTES = 8 * 1024 * 1024
         private const val SYNC_ASSEMBLY_TTL_MS = 30_000L
+        /** 同时组装的分片同步任务上限（全局），防止大量未完成任务累积 JSON 分片。 */
+        private const val MAX_INCOMING_SYNCS = 8
+        /** 单台设备同时在途的同步任务上限，避免一台异常设备占满全部组装位。 */
+        private const val MAX_INCOMING_SYNCS_PER_PEER = 2
+        /** 全部未完成同步任务的总字节上限。 */
+        private const val MAX_INCOMING_SYNC_TOTAL_BYTES = 16 * 1024 * 1024
         /** 「自动流转最近观看」上次流转的签名与时间戳（`签名|时间戳`），跨后台断联与进程重启去重。 */
         private const val KEY_AUTO_FLOW_RECENT_LAST = "auto_flow_recent_last"
         /** 连上后等电视第一条心跳的最长时间；超时按「电视未播放」处理。 */
@@ -313,6 +319,15 @@ class LanHub private constructor(private val app: Context) {
         if (ok) networkCallback = cb
     }
 
+    /** 停止通道时注销系统网络回调，避免进程单例长期持有监听、重复注册或后台被网络事件唤醒。 */
+    private fun releaseNetworkCallback() {
+        main.removeCallbacks(networkRefreshTask)
+        val cb = networkCallback ?: return
+        networkCallback = null
+        val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        runCatching { cm?.unregisterNetworkCallback(cb) }
+    }
+
     /** 网络变化可能连续回调多次（可用 / 能力 / 地址），合并成一次刷新，避免反复重启通道。 */
     private fun scheduleNetworkRefresh() {
         main.removeCallbacks(networkRefreshTask)
@@ -345,11 +360,11 @@ class LanHub private constructor(private val app: Context) {
 
     /** App 回前台 / 进入互联页：启动发现与连接；网络已切换时按新地址重建。 */
     fun start() {
-        ensureNetworkCallback()
         var address = detectLanAddress()
         if (started) {
             val next = address?.hostAddress.orEmpty()
             if (next == boundAddress) {
+                ensureNetworkCallback()
                 if (stateFlow.value.selfAddress != next) update { it.copy(selfAddress = next) }
                 return
             }
@@ -357,6 +372,8 @@ class LanHub private constructor(private val app: Context) {
             stop()
             address = detectLanAddress()
         }
+        // stop() 会注销回调；重建通道时在可能的重启之后重新注册。
+        ensureNetworkCallback()
         if (address == null) {
             update { it.copy(available = false, selfAddress = "", message = "未检测到 Wi-Fi / 网线局域网，请连接同一网络") }
             return
@@ -524,6 +541,7 @@ class LanHub private constructor(private val app: Context) {
         main.removeCallbacks(reconnectTick)
         main.removeCallbacks(syncTick)
         main.removeCallbacks(networkRefreshTask)
+        releaseNetworkCallback()
         clearTransientPeerState()
         runCatching { discovery?.close() }
         runCatching { node?.close() }
@@ -1334,18 +1352,46 @@ class LanHub private constructor(private val app: Context) {
         val now = System.currentTimeMillis()
         incomingSyncs.entries.removeAll { now - it.value.updatedAt > SYNC_ASSEMBLY_TTL_MS }
         val key = "$peerId|$syncId"
-        val entry = incomingSyncs[key]?.takeIf { it.total == total }
-            ?: IncomingSync(total, arrayOfNulls(total), 0, now).also { incomingSyncs[key] = it }
-        if (entry.parts[seq] == null) entry.bytes += size
-        if (entry.bytes > MAX_SYNC_ASSEMBLY_BYTES) {
+        val existing = incomingSyncs[key]
+        // 同一 syncId 被声明成不同分片总数：旧组装作废，避免在途分片混入新任务。
+        if (existing != null && existing.total != total) incomingSyncs.remove(key)
+        var entry = existing?.takeIf { it.total == total }
+        if (entry == null) {
+            // 同一台设备在途任务数限制：超限先淘汰该设备最旧任务。
+            val peerPrefix = "$peerId|"
+            val peerKeys = incomingSyncs.keys.filter { it.startsWith(peerPrefix) }
+            if (peerKeys.size >= MAX_INCOMING_SYNCS_PER_PEER) {
+                peerKeys.minByOrNull { incomingSyncs[it]?.updatedAt ?: Long.MAX_VALUE }
+                    ?.let { incomingSyncs.remove(it) }
+            }
+            // 全局任务数限制：超限淘汰最旧任务（过期任务已在上方清掉）。
+            if (incomingSyncs.size >= MAX_INCOMING_SYNCS) {
+                incomingSyncs.entries.minByOrNull { it.value.updatedAt }?.key
+                    ?.let { incomingSyncs.remove(it) }
+            }
+            // 全局内存限制：按最旧优先淘汰，仍装不下本分片则丢弃，不接受新任务。
+            var totalBytes = incomingSyncs.values.sumOf { it.bytes.toLong() }
+            if (totalBytes + size > MAX_INCOMING_SYNC_TOTAL_BYTES) {
+                val oldestFirst = incomingSyncs.entries.sortedBy { it.value.updatedAt }
+                for ((oldKey, oldEntry) in oldestFirst) {
+                    if (totalBytes + size <= MAX_INCOMING_SYNC_TOTAL_BYTES) break
+                    if (incomingSyncs.remove(oldKey) != null) totalBytes -= oldEntry.bytes.toLong()
+                }
+                if (totalBytes + size > MAX_INCOMING_SYNC_TOTAL_BYTES) return
+            }
+            entry = IncomingSync(total, arrayOfNulls(total), 0, now).also { incomingSyncs[key] = it }
+        }
+        val active = entry
+        if (active.parts[seq] == null) active.bytes += size
+        if (active.bytes > MAX_SYNC_ASSEMBLY_BYTES) {
             incomingSyncs.remove(key)
             return
         }
-        entry.parts[seq] = wrapped
-        entry.updatedAt = now
-        if (entry.parts.all { it != null }) {
+        active.parts[seq] = wrapped
+        active.updatedAt = now
+        if (active.parts.all { it != null }) {
             incomingSyncs.remove(key)
-            applyRemoteSync(com.hongguotv.core.LanSyncChunker.merge(entry.parts.filterNotNull()))
+            applyRemoteSync(com.hongguotv.core.LanSyncChunker.merge(active.parts.filterNotNull()))
         }
     }
 

@@ -2991,6 +2991,19 @@ class PlayerSession(
         return slowAt > 0L && SystemClock.elapsedRealtime() - slowAt < AUX_SLOW_WINDOW_MS
     }
 
+    /**
+     * 丢弃上一路流的测速样本与恢复计时（换线路/换清晰度时调用）：
+     * 旧 CDN/旧签名的吞吐不能拿来给新线路立刻升档；当前档位保留，等新线路重新累计证据。
+     */
+    private fun resetWeakNetworkSample() {
+        weakNetSmoothedBps = 0L
+        weakNetRawBps = 0L
+        weakNetSampleWallMs = 0L
+        weakNetConsumedSampleAtMs = 0L
+        weakNetLastProbeAtMs = 0L
+        weakNetDetector.resetRecovery()
+    }
+
     /** 弱网运行态复位：清重缓冲窗口与在途探测，不清已有档位/网络估计。 */
     private fun resetWeakNetworkRuntime() {
         weakNetProbeJob?.cancel()
@@ -3042,10 +3055,13 @@ class PlayerSession(
         val video = remote ?: return
         val at = video.lastDownloadAtMs
         if (at <= weakNetConsumedSampleAtMs) return
-        weakNetConsumedSampleAtMs = at
         val bytes = video.lastDownloadBytes
         val bps = video.lastDownloadBps
-        if (bps <= 0L || bytes < 32 * 1024) return
+        val wallNow = System.currentTimeMillis()
+        // 异常样本直接丢弃：字节数过小、带宽越界、时间戳回拨或来自未来。
+        if (bytes < 32 * 1024 || bps <= 0L || bps > WEAK_NET_MAX_BANDWIDTH_BPS) return
+        if (at <= 0L || at - wallNow > 2_000L) return
+        weakNetConsumedSampleAtMs = at
         val alpha = if (bytes >= 256 * 1024) 0.45 else 0.25
         weakNetRawBps = bps
         weakNetSmoothedBps = if (weakNetSmoothedBps <= 0L) bps
@@ -3083,7 +3099,7 @@ class PlayerSession(
             return
         }
         val sampleFresh = weakNetSmoothedBps > 0L && weakNetSampleWallMs > 0L &&
-            wallNow - weakNetSampleWallMs <= WEAK_NET_SAMPLE_FRESH_MS
+            wallNow - weakNetSampleWallMs in 0..WEAK_NET_SAMPLE_FRESH_MS
         val slowFresh = slowFirstChunkAt > 0L && now - slowFirstChunkAt < AUX_SLOW_WINDOW_MS
         val steadyPlay = !buffering && exo.playbackState == Player.STATE_READY &&
             runCatching { exo.isPlaying }.getOrDefault(false)
@@ -5484,6 +5500,8 @@ class PlayerSession(
 
     /** 让当前这一集的取流地址缓存立即失效，下一次 stream() 会重新签名并避开这条死地址。 */
     private fun invalidateStreamAddress() {
+        // 换线路/重新签名后旧线路的测速证据作废，避免拿旧 CDN 吞吐立刻升档。
+        resetWeakNetworkSample()
         // 旧签名地址可能被邻集预解析缓存复用，一并不会再命中死地址。
         clearAuxPreparedCache()
         runCatching {
@@ -5509,6 +5527,7 @@ class PlayerSession(
         weakNetDetector.reset()
         weakNetLastProbeAtMs = 0L
         resetWeakNetworkRuntime()
+        resetWeakNetworkSample()
         pendingPrepareLabel = null
         clearAuxPreparedCache()
         prepare(index, position)
@@ -5865,6 +5884,8 @@ class PlayerSession(
         const val AUX_SLOW_WINDOW_MS = 30_000L
         /** 弱网自动降档：样本有效期、换档冷却、重缓冲统计窗口与阈值。 */
         const val WEAK_NET_SAMPLE_FRESH_MS = 15_000L
+        /** 超过此值的测速样本按异常丢弃（同 [com.hongguotv.core.WeakNetworkDetector] 上限）。 */
+        const val WEAK_NET_MAX_BANDWIDTH_BPS = 10_000_000_000L
         /** 已降档且无自然下载样本时，主动测速的间隔与探测块大小（尾部 Range 小请求）。 */
         const val WEAK_NET_PROBE_INTERVAL_MS = 8_000L
         const val WEAK_NET_PROBE_BYTES = 256 * 1024

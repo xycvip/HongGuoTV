@@ -166,4 +166,14 @@ class WeakNetworkTest {
         // 带宽回到 5.6Mbps（等价于高于 4M 阈值的门控证据），新鲜样本直接解除到不限档
         assertEquals(0, d.onTick(4_000L, 5_600_000L, false, freshSample = true))
     }
+
+    @Test fun `异常超大带宽样本按无效处理不触发误升档`() {
+        val d = WeakNetworkDetector(confirmMs = 1_000L)
+        assertEquals(0, d.onTick(0L, 2_000_000L, false))
+        assertEquals(540, d.onTick(1_000L, 2_000_000L, false))
+        // 时钟回拨/本地回环会产生 Tbps 级异常样本：不能当成「带宽充足」立即解除降档
+        assertEquals(540, d.onTick(4_000L, 20_000_000_000L, false, freshSample = true))
+        // 恢复正常样本后仍可正常升级（带 1.3 倍余量后仍高于 4Mbps 阈值，直接解除限制）
+        assertEquals(0, d.onTick(10_000L, 9_000_000L, false, freshSample = true))
+    }
 }

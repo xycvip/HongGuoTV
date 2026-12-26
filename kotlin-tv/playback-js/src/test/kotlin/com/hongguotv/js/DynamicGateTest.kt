@@ -7,6 +7,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -138,6 +139,44 @@ class DynamicGateTest {
         }
         probe.await()
         assertTrue("取消的 waiter 不得泄漏许可导致后续永久挂起", acquired)
+    }
+
+    @Test
+    fun repeatedCancellationNeverLeaksPermit() = runBlocking {
+        // 回归：drain 已授予许可(inUse++) 但调用方在恢复前被 withTimeout 取消时，许可必须归还；
+        // 反复触发不能逐步耗尽闸门，否则后续真实请求会永久挂起。
+        val gate = JsRuntimeThreads.DynamicGate(1)
+        repeat(300) {
+            val holder = async(Dispatchers.Default) {
+                gate.acquire()
+                try {
+                    delay(2)
+                } finally {
+                    gate.release()
+                }
+            }
+            delay(1)
+            var got = false
+            try {
+                withTimeoutOrNull(1) {
+                    gate.acquire()
+                    got = true
+                }
+            } finally {
+                if (got) gate.release()
+            }
+            holder.await()
+        }
+        var acquired = false
+        try {
+            withTimeout(1000) {
+                gate.acquire()
+                acquired = true
+            }
+        } finally {
+            if (acquired) gate.release()
+        }
+        assertTrue("反复取消后闸门不应泄漏许可导致后续永久挂起", acquired)
     }
 
     // ---------------------------------------------------------------- 交互预留（VIP 通道）

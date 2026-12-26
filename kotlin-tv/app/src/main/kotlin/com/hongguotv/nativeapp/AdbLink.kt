@@ -11,6 +11,7 @@ import com.flyfishxu.kadb.cert.KadbCertPolicy
 import com.flyfishxu.kadb.cert.OkioFilePrivateKeyStore
 import com.hongguotv.core.AdbProbe
 import com.hongguotv.core.LanProtocol
+import com.hongguotv.core.LanSubnet
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -80,6 +81,12 @@ object AdbLink {
     private val INSTALLER_START_ERRORS = listOf(
         "Error:", "Exception", "Permission Denial", "SecurityException",
         "unable to resolve", "does not exist", "doesn't exist", "Activity class", "not found",
+    )
+    /** 底层异常文本里代表传输中断的关键字（Kadb/Okio/Socket 各层写法不同）。 */
+    private val TRANSPORT_ERROR_HINTS = listOf(
+        "broken pipe", "connection reset", "econnreset", "connection aborted", "econnaborted",
+        "socket closed", "socket is closed", "stream closed", "closed channel", "channel closed",
+        "eof", "unexpected end", "not connected", "timed out", "timeout", "adb session",
     )
     private const val REMOTE_DIR = "/sdcard/Download/红果TV"
     /** ADB sync DATA 文件权限 0644，与 Kadb 内部 pmInstall 一致。 */
@@ -221,9 +228,12 @@ object AdbLink {
         return parts.all { p -> p.toIntOrNull() in 0..255 && (p.length == 1 || !p.startsWith('0')) }
     }
 
-    /** 取本机全部局域网 IPv4：Wi-Fi 优先，以太网/热点用网卡兜底。 */
-    private fun localIpv4s(context: Context): List<String> {
-        val out = LinkedHashSet<String>()
+    /**
+     * 取本机全部局域网 IPv4 及网卡掩码：Wi-Fi 优先，以太网/热点用网卡兜底。
+     * 掩码用于按真实子网枚举（/23、/20、/16 等），不再固定假设 /24。
+     */
+    private fun localIpv4s(context: Context): List<LanSubnet.Local> {
+        val out = LinkedHashMap<String, LanSubnet.Local>()
         val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
         @Suppress("DEPRECATION")
         val wifiIp = wm?.connectionInfo?.ipAddress ?: 0
@@ -232,10 +242,17 @@ object AdbLink {
                 Locale.US, "%d.%d.%d.%d",
                 wifiIp and 0xFF, (wifiIp shr 8) and 0xFF, (wifiIp shr 16) and 0xFF, (wifiIp shr 24) and 0xFF,
             )
-            if (ip != "0.0.0.0" && ip != "127.0.0.1") out += ip
+            if (ip != "0.0.0.0" && ip != "127.0.0.1") {
+                out[ip] = LanSubnet.Local(ip, LanSubnet.prefixLengthOf(ip))
+            }
         }
-        LanProtocol.localLanAddresses().forEach { addr -> addr.hostAddress?.let { out += it } }
-        return out.filter { isIpv4Literal(it) && it != "0.0.0.0" && !it.startsWith("127.") }
+        LanProtocol.localLanAddresses().forEach { addr ->
+            val host = addr.hostAddress ?: return@forEach
+            if (isIpv4Literal(host) && host != "0.0.0.0" && !host.startsWith("127.")) {
+                out.putIfAbsent(host, LanSubnet.Local(host, LanSubnet.prefixLengthOf(addr)))
+            }
+        }
+        return out.values.toList().filter { isIpv4Literal(it.ipv4) && it.ipv4 != "0.0.0.0" && !it.ipv4.startsWith("127.") }
     }
 
     /**
@@ -258,24 +275,21 @@ object AdbLink {
         _status.value.host.takeIf { it.isNotBlank() }?.let { preferred += it }
         runCatching { LanHub.get(context).lastKnownTvAddress() }
             .getOrNull().takeIf { !it.isNullOrBlank() }?.let { preferred += it }
-        val candidates = LinkedHashSet<String>(preferred)
-        locals.forEach { local ->
-            val prefix = local.substringBeforeLast('.')
-            if (prefix == local) return@forEach
-            for (i in 1..254) candidates += "$prefix.$i"
-        }
-        val localSet = locals.toSet()
-        val targets = candidates.filter { it !in localSet && isIpv4Literal(it) }.toList()
+        // 按真实掩码生成候选：家庭 /24 行为不变；/23、/20、/16 覆盖相邻段；
+        // /25、/30 等小子网不再扫到子网外；超大子网只扫本机附近 LanSubnet.MAX_SCAN_TARGETS 个。
+        val localSet = locals.mapTo(HashSet()) { it.ipv4 }
+        val targets = LanSubnet.scanTargets(locals, preferred, LanSubnet.MAX_SCAN_TARGETS)
+            .filter { it !in localSet && isIpv4Literal(it) }
 
-        // 阶段 A：400ms 纯 TCP 筛选，不等待对端回包；连通的 socket 直接复用给阶段 B。
-        val gateA = Semaphore(64)
+        // 阶段 A：短超时纯 TCP 筛选，不等待对端回包；连通的 socket 直接复用给阶段 B。
+        val gateA = Semaphore(96)
         val alive = coroutineScope {
             targets.map { ip ->
                 async {
                     gateA.withPermit {
                         runCatching {
                             val socket = Socket()
-                            socket.connect(InetSocketAddress(ip, 5555), 400)
+                            socket.connect(InetSocketAddress(ip, 5555), 350)
                             socket.soTimeout = 900
                             ip to socket
                         }.getOrNull()
@@ -313,7 +327,13 @@ object AdbLink {
                 .thenBy { it.substringAfterLast('.').toIntOrNull() ?: 0 },
         )
         val cost = (System.currentTimeMillis() - startedAt) / 1000.0
-        lastScanSummary = "已扫描 ${targets.size} 个地址，${alive.size} 个开放 5555，" +
+        val subnetTotal = locals.sumOf { LanSubnet.hostCount(it) }
+        val scopeNote = if (subnetTotal > targets.size + localSet.size + preferred.size.coerceAtMost(2) &&
+            subnetTotal > LanSubnet.MAX_SCAN_TARGETS
+        ) {
+            "（子网约 $subnetTotal 个地址，优先扫描邻近 ${targets.size} 个）"
+        } else ""
+        lastScanSummary = "已扫描 ${targets.size} 个地址$scopeNote，${alive.size} 个开放 5555，" +
             "${confirmed.size} 个确认 ADB，${uncertain.size} 个待授权，耗时 ${"%.1f".format(Locale.US, cost)}s"
         result
     }
@@ -393,17 +413,94 @@ object AdbLink {
         }
     }
 
-    /** 发送 Android 按键码（方向、确定、返回、主页、音量等）。 */
+    /** 传输层中断（电视重启/Wi-Fi 抖动/无线调试失效）统一归为可尝试自动重连的失败。 */
+    private fun isTransportFailure(e: Throwable): Boolean {
+        if (e is java.io.IOException) return true
+        val raw = e.message.orEmpty().lowercase(Locale.US)
+        return TRANSPORT_ERROR_HINTS.any { it in raw }
+    }
+
+    /**
+     * 把断线状态落回 UI：清掉会话、保留 host/port 便于一键重连，结束传输/安装进度态。
+     * 必须在 mutex 内调用。
+     */
+    private fun markDisconnected(message: String) {
+        runCatching { kadb?.close() }
+        kadb = null
+        publish {
+            it.copy(
+                connected = false, busy = false, phase = "", transferPercent = -1,
+                transferredBytes = 0L, totalBytes = 0L, speedText = "", message = message,
+            )
+        }
+    }
+
+    /**
+     * 断线后一次自动重连（无交互、复用已保存地址与同一把持久化密钥）。
+     * 成功则恢复 connected 状态与可用会话；失败保持断开并交由调用方给出提示。
+     * 必须在 mutex 内调用。
+     */
+    private fun reconnectLocked(): Boolean {
+        val ctx = appContext ?: return false
+        val current = _status.value
+        val fallback = lastTarget(ctx)
+        val host = current.host.ifBlank { fallback.first }
+        val port = current.port.takeIf { it in 1..65535 } ?: fallback.second
+        if (host.isBlank()) return false
+        return runCatching {
+            runCatching { kadb?.close() }
+            kadb = null
+            val session = Kadb.create(host, port, 10_000, 0, KadbOptions(DelayedAckMode.ENABLED))
+            val probe = try {
+                session.shell("echo hongguo_adb")
+            } catch (e: Exception) {
+                runCatching { session.close() }
+                throw e
+            }
+            if (probe.exitCode != 0 && probe.output.isBlank()) {
+                runCatching { session.close() }
+                return@runCatching false
+            }
+            kadb = session
+            publish {
+                it.copy(
+                    connected = true, host = host, port = port, busy = false,
+                    phase = "", transferPercent = -1, transferredBytes = 0L, totalBytes = 0L,
+                    speedText = "", message = "ADB 连接已自动恢复",
+                )
+            }
+            true
+        }.getOrDefault(false)
+    }
+
+    /** 发送 Android 按键码（方向、确定、返回、主页、音量等）。断线自动重连并重试一次。 */
     suspend fun sendKey(keyCode: Int): Result<Unit> = withContext(Dispatchers.IO) {
         mutex.withLock {
-            runCatching {
+            fun dispatch(): Result<Unit> = runCatching {
                 val res = requireKadb().shell("input keyevent $keyCode")
                 if (res.exitCode != 0) throw IllegalStateException("遥控指令失败 exit=${res.exitCode}")
-            }.onFailure { e ->
-                if (e is IllegalStateException && e.message?.contains("尚未连接") != true) {
-                    publish { it.copy(message = "遥控失败：${friendlyAdbError(e, "指令未送达，请检查 ADB 连接")}") }
-                }
             }
+            val first = dispatch()
+            if (first.isSuccess) return@withLock first
+            val e = first.exceptionOrNull()!!
+            if (e.message?.contains("尚未连接") == true) return@withLock first
+            if (isTransportFailure(e) && reconnectLocked()) {
+                val retry = dispatch()
+                if (retry.isSuccess) return@withLock retry
+                val retryError = retry.exceptionOrNull() ?: e
+                if (isTransportFailure(retryError)) {
+                    markDisconnected("ADB 连接再次中断，请重新连接电视")
+                } else {
+                    publish { it.copy(message = "遥控失败：${friendlyAdbError(retryError, "指令未送达，请检查 ADB 连接")}") }
+                }
+                return@withLock retry
+            }
+            if (isTransportFailure(e)) {
+                markDisconnected("ADB 连接已断开，请重新连接电视")
+            } else {
+                publish { it.copy(message = "遥控失败：${friendlyAdbError(e, "指令未送达，请检查 ADB 连接")}") }
+            }
+            first
         }
     }
 
@@ -554,11 +651,24 @@ object AdbLink {
                     }
                 }
             }.onFailure { e ->
-                publish {
-                    it.copy(
-                        busy = false, phase = "", transferPercent = -1,
-                        message = "传输或安装失败：${friendlyAdbError(e, "请检查电视存储空间与 ADB 连接")}",
-                    )
+                if (isTransportFailure(e)) {
+                    if (reconnectLocked()) {
+                        publish {
+                            it.copy(
+                                busy = false, phase = "", transferPercent = -1, speedText = "",
+                                message = "ADB 连接中断后已自动恢复，安装未完成，请重新点击推送安装",
+                            )
+                        }
+                    } else {
+                        markDisconnected("ADB 连接已断开，安装未完成，请重新连接电视后重试")
+                    }
+                } else {
+                    publish {
+                        it.copy(
+                            busy = false, phase = "", transferPercent = -1, speedText = "",
+                            message = "传输或安装失败：${friendlyAdbError(e, "请检查电视存储空间与 ADB 连接")}",
+                        )
+                    }
                 }
             }
         }
@@ -580,11 +690,24 @@ object AdbLink {
                 return@withLock Result.failure(IllegalStateException("尚未推送安装包"))
             }
             val opened = runCatching { startInstallerOnTv(session, path) }.getOrElse { e ->
-                publish {
-                    it.copy(
-                        installerOpened = false,
-                        message = friendlyAdbError(e, "未能唤起电视安装界面，请在电视「文件管理」中打开安装包"),
-                    )
+                if (isTransportFailure(e)) {
+                    if (reconnectLocked()) {
+                        publish {
+                            it.copy(
+                                installerOpened = false,
+                                message = "ADB 连接中断后已自动恢复，请重新点击「打开电视安装器」",
+                            )
+                        }
+                    } else {
+                        markDisconnected("ADB 连接已断开，请重新连接电视")
+                    }
+                } else {
+                    publish {
+                        it.copy(
+                            installerOpened = false,
+                            message = friendlyAdbError(e, "未能唤起电视安装界面，请在电视「文件管理」中打开安装包"),
+                        )
+                    }
                 }
                 return@withLock Result.failure(e)
             }
@@ -642,7 +765,12 @@ object AdbLink {
             "am start -a android.intent.action.INSTALL_PACKAGE -d '$fileUri'",
         )
         for (cmd in commands) {
-            val res = runCatching { session.shell(cmd) }.getOrNull() ?: continue
+            val res = try {
+                session.shell(cmd)
+            } catch (e: Exception) {
+                // 传输层断开时不能当成「换下一种写法」静默吞掉：向上抛给调用方走重连/断线提示。
+                if (isTransportFailure(e)) throw e else continue
+            }
             val out = listOfNotNull(res.output, res.errorOutput).joinToString("\n").trim()
             val failed = res.exitCode != 0 || INSTALLER_START_ERRORS.any { out.contains(it, ignoreCase = true) }
             if (!failed && (out.contains("Starting:", ignoreCase = true) ||
@@ -708,7 +836,15 @@ object AdbLink {
                 val hint = if (crash.isNotBlank()) "，电视端启动时出现异常" else ""
                 throw IllegalStateException("启动失败：电视未能进入前台$hint")
             }.onFailure { e ->
-                publish { it.copy(message = friendlyAdbError(e, "启动失败，请确认电视已安装红果TV")) }
+                if (isTransportFailure(e)) {
+                    if (reconnectLocked()) {
+                        publish { it.copy(message = "ADB 连接中断后已自动恢复，请重新点击启动") }
+                    } else {
+                        markDisconnected("ADB 连接已断开，请重新连接电视")
+                    }
+                } else {
+                    publish { it.copy(message = friendlyAdbError(e, "启动失败，请确认电视已安装红果TV")) }
+                }
             }
         }
     }
@@ -725,11 +861,11 @@ object AdbLink {
         return text.contains(p, ignoreCase = true)
     }
 
-    /** 用户在电视上完成本地安装后刷新安装状态。 */
+    /** 用户在电视上完成本地安装后刷新安装状态；断线重连后自动重试一次。 */
     suspend fun refresh(): Result<Unit> = withContext(Dispatchers.IO) {
         mutex.withLock {
-            val session = runCatching { requireKadb() }.getOrElse { return@withLock Result.failure(it) }
-            runCatching {
+            fun probe(): Result<Unit> = runCatching {
+                val session = requireKadb()
                 val installed = session.shell("pm path ${pkg()}").let { it.exitCode == 0 && it.output.isNotBlank() }
                 publish {
                     it.copy(
@@ -738,6 +874,26 @@ object AdbLink {
                     )
                 }
             }
+            val first = probe()
+            if (first.isSuccess) return@withLock first
+            val e = first.exceptionOrNull()!!
+            if (isTransportFailure(e) && reconnectLocked()) {
+                val retry = probe()
+                if (retry.isSuccess) return@withLock retry
+                val retryError = retry.exceptionOrNull() ?: e
+                if (isTransportFailure(retryError)) {
+                    markDisconnected("ADB 连接再次中断，请重新连接电视")
+                } else {
+                    publish { it.copy(message = friendlyAdbError(retryError, "刷新安装状态失败，请稍后重试")) }
+                }
+                return@withLock retry
+            }
+            if (isTransportFailure(e)) {
+                markDisconnected("ADB 连接已断开，请重新连接电视")
+            } else {
+                publish { it.copy(message = friendlyAdbError(e, "刷新安装状态失败，请稍后重试")) }
+            }
+            first
         }
     }
 

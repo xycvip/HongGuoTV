@@ -57,14 +57,24 @@ open class ContentRepository(
         return js.rankingPage(board, kind, page)
     }
 
-    fun search(keyword: String, page: Int = 1, type: ContentType = ContentType.SHORT): CatalogPage =
-        js.search(keyword, page, type)
+    fun search(keyword: String, page: Int = 1, type: ContentType = ContentType.SHORT): CatalogPage {
+        val clean = SearchQuery.sanitize(keyword)
+        if (clean.isEmpty()) return CatalogPage(emptyList(), false)
+        return js.search(clean, page, type)
+    }
 
     /** 官方统一搜索：短剧与漫剧混合，按官方相关度排序。 */
-    fun searchCombined(keyword: String, page: Int = 1): CatalogPage =
-        js.search(keyword, page, null)
+    fun searchCombined(keyword: String, page: Int = 1): CatalogPage {
+        val clean = SearchQuery.sanitize(keyword)
+        if (clean.isEmpty()) return CatalogPage(emptyList(), false)
+        return js.search(clean, page, null)
+    }
 
-    fun suggest(query: String): List<String> = js.suggest(query)
+    fun suggest(query: String): List<String> {
+        val clean = SearchQuery.sanitize(query)
+        if (clean.isEmpty()) return emptyList()
+        return js.suggest(clean)
+    }
 
     /** 接口健康探测：剧场条目数即探测结果。 */
     fun probeTheater(): Int = theater().catalog.items.size

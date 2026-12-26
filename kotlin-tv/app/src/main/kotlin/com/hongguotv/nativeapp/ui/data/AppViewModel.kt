@@ -40,6 +40,7 @@ import com.hongguotv.core.RankBoard
 import com.hongguotv.core.RankKind
 import com.hongguotv.core.RequestScope
 import com.hongguotv.core.RecentSearch
+import com.hongguotv.core.SearchQuery
 import com.hongguotv.core.Series
 import com.hongguotv.core.SyncEngine
 import com.hongguotv.core.SleepTimer
@@ -645,6 +646,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** main.js guessFeedPersonalized 返回的 state，原样回传续页；空表示首屏或缺导出降级。 */
     private var personalizedStateJson: String = ""
     private var personalizedHasMore: Boolean = true
+    /**
+     * 个性化流连续返回「空页但声称 hasMore」的次数：达到阈值视为会话/脚本异常，
+     * 清掉个性化 state 并当次降级到普通 guessFeed/feed，避免推荐放映整段空白。
+     */
+    private var personalizedEmptyStreak: Int = 0
     /**
      * 下拉刷新 / 脚本热更新后置位：下一次 recommendSlice 首屏必须 `reset=true` 清掉 JS 侧
      * `gfp:state:v2:` 持久化会话。只清内存 state 不够——restore 会从旧 checkpoint 续页，
@@ -4349,6 +4355,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val realPage: Int,
     )
 
+    /** 空页判定结果：[terminal]=明确到底；[fallback]=连续空页需降级普通推荐。 */
+    private data class PersonalizedEmptyDecision(val streak: Int, val terminal: Boolean) {
+        val fallback: Boolean get() = !terminal && streak >= PERSONALIZED_EMPTY_FALLBACK_STREAK
+    }
+
     /**
      * 推荐流**唯一**取数入口：开机/信标/后台补齐/无限滑全部走这里，共用同一段 JS 个性化会话。
      *
@@ -4389,6 +4400,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 personalizedOwner = owner
                 personalizedStateJson = ""
                 personalizedHasMore = true
+                personalizedEmptyStreak = 0
                 reset = true
             }
             // 下拉刷新 / 脚本热更新置位：消费一次，强制清 JS 持久化会话。
@@ -4396,6 +4408,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 reset = true
                 recommendForceReset = false
             }
+            if (reset) personalizedEmptyStreak = 0
             state = personalizedStateJson
         }
 
@@ -4421,22 +4434,62 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         val personalized = runCatching { repository.guessFeedPersonalized(toSend) }.getOrNull()
 
-        if (personalized != null && (personalized.items.isNotEmpty() || personalized.stateJson.isNotBlank())) {
+        if (personalized != null) {
+            val hasState = personalized.stateJson.isNotBlank()
             val realPage = runCatching {
                 JSONObject(personalized.stateJson).optInt("page", 0)
             }.getOrDefault(0).let { if (it > 0) it else personalized.page }
-            synchronized(personalizedLock) {
-                // 只在 owner 未再变化时才写入，避免并发登录把旧结果写回新会话。
-                if (personalizedOwner == owner) {
-                    // 流到底就清空 state：下次进入重开一段会话，与 feedCursor.save(1) 同语义。
-                    personalizedStateJson = if (personalized.hasMore) personalized.stateJson else ""
-                    personalizedHasMore = personalized.hasMore
+            if (personalized.items.isNotEmpty()) {
+                // 缺续页 state 时不能继续承诺 hasMore：否则下次拿空 state 走 restore 又拉回同一页，
+                // 表现为重复同一批剧/无限重放；按「本次到底」让调用方重开新会话。
+                val canContinue = personalized.hasMore && hasState
+                synchronized(personalizedLock) {
+                    // 只在 owner 未再变化时才写入，避免并发登录把旧结果写回新会话。
+                    if (personalizedOwner == owner) {
+                        personalizedEmptyStreak = 0
+                        // 流到底就清空 state：下次进入重开一段会话，与 feedCursor.save(1) 同语义。
+                        personalizedStateJson = if (canContinue) personalized.stateJson else ""
+                        personalizedHasMore = canContinue
+                    }
+                }
+                return RecommendSlice(personalized.items, canContinue, realPage)
+            }
+            // 空页处理：hasMore=false 或没有 state 才是真到底；「空页 + hasMore=true + state 非空」
+            // 偶尔出现可让调用方继续翻下一页，但连续 PERSONALIZED_EMPTY_FALLBACK_STREAK 次空页
+            // 说明个性化会话异常，清 state 并当次落到普通 guessFeed/feed 兜底。
+            val decision = synchronized(personalizedLock) {
+                if (personalizedOwner != owner) {
+                    PersonalizedEmptyDecision(0, false)
+                } else if (!personalized.hasMore || !hasState) {
+                    personalizedEmptyStreak = 0
+                    personalizedStateJson = ""
+                    personalizedHasMore = false
+                    PersonalizedEmptyDecision(0, true)
+                } else {
+                    personalizedEmptyStreak += 1
+                    if (personalizedEmptyStreak < PERSONALIZED_EMPTY_FALLBACK_STREAK) {
+                        personalizedStateJson = personalized.stateJson
+                        personalizedHasMore = true
+                        PersonalizedEmptyDecision(personalizedEmptyStreak, true)
+                    } else {
+                        personalizedEmptyStreak = 0
+                        personalizedStateJson = ""
+                        personalizedHasMore = true
+                        PersonalizedEmptyDecision(PERSONALIZED_EMPTY_FALLBACK_STREAK, false)
+                    }
                 }
             }
-            return RecommendSlice(personalized.items, personalized.hasMore, realPage)
+            if (decision.terminal) {
+                // 明确到底（或会话无效）：保持「真的没有更多」，不回落旧接口重复拉流。
+                return RecommendSlice(emptyList(), false, realPage)
+            }
+            if (!decision.fallback) {
+                return RecommendSlice(emptyList(), true, realPage)
+            }
+            // 连续空页 → 继续走下面的普通 guessFeed/feed 兜底。
         }
 
-        // 个性化彻底不可用 → 回落普通 guessFeed（旧行为），保证无限流不中断。
+        // 个性化彻底不可用/连续空页 → 回落普通 guessFeed（旧行为），保证无限流不中断。
         val result = runCatching { repository.guessFeed(p, seen) }.getOrNull()
         val items = result?.items ?: runCatching { repository.feed(p, "guess") }.getOrNull()?.items ?: emptyList()
         val fallbackPage = result?.page?.takeIf { it > 0 } ?: p
@@ -6242,10 +6295,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun updateQuery(value: String) {
+        // 过滤粘贴/输入法带入的控制字符与不可见格式符，保留正在输入的结尾空格。
+        val safe = SearchQuery.sanitizeTyping(value)
         // 改词即退出「已提交」态：重新显示联想词 / 历史，而不是继续挂着上一轮结果。
-        _state.update { it.copy(search = it.search.copy(query = value, error = null, submitted = false)) }
+        _state.update { it.copy(search = it.search.copy(query = safe, error = null, submitted = false)) }
         suggestJob?.cancel()
-        if (value.isBlank()) {
+        val query = SearchQuery.sanitize(safe)
+        if (query.isEmpty()) {
             _state.update { it.copy(search = it.search.copy(suggestions = emptyList())) }
             return
         }
@@ -6253,15 +6309,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // 150ms 足够滤掉连打，又不会让联想显得迟钝；真正的去重由脚本门面的 TTL 缓存兜住，
             // 同一个前缀在 5 分钟内不会再发第二次请求。
             delay(150)
-            val words = withContext(Dispatchers.IO) { runCatching { repository.suggest(value.trim()) }.getOrDefault(emptyList()) }
-            if (_state.value.search.query == value) {
+            val words = withContext(Dispatchers.IO) { runCatching { repository.suggest(query) }.getOrDefault(emptyList()) }
+            if (SearchQuery.sanitize(_state.value.search.query) == query) {
                 _state.update { it.copy(search = it.search.copy(suggestions = words.take(8))) }
             }
         }
     }
 
     fun submitSearch(query: String = _state.value.search.query, type: ContentType? = _state.value.search.type) {
-        val clean = query.trim()
+        // 提交前统一清洗：去首尾空白、折叠连续空白、去控制/零宽符、限长；
+        // 清洗后为空（纯空白/不可见字符）直接忽略，不写历史也不发起必然失败的脚本请求。
+        val clean = SearchQuery.sanitize(query)
         if (clean.isEmpty()) return
         library.rememberSearch(clean, type ?: ContentType.SHORT)
         _state.update {
@@ -7954,6 +8012,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         synchronized(personalizedLock) {
             personalizedStateJson = ""
             personalizedHasMore = true
+            personalizedEmptyStreak = 0
             // 让下一次首屏带 reset=true，清掉 JS 侧 gfp:state 持久化会话；否则 restore
             // 会从旧断点续页，下拉刷新/热更新后看到的还是旧那批。
             recommendForceReset = true
@@ -8994,6 +9053,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
 /** 分页失败重试上限：网络连续失败三次才判定「到底」，避免一次抖动锁死列表。 */
 private const val MAX_LOAD_MORE_RETRIES = 3
+
+/** 个性化推荐连续空页阈值：连空两页即降级普通猜你喜欢/信息流，避免整段推荐空白。 */
+private const val PERSONALIZED_EMPTY_FALLBACK_STREAK = 2
 
 /** 暗场首页切剧后启动相邻地址预热的延迟：够当前页先拿到 JS 闸门，又不拖慢连切。 */
 private const val IMMERSIVE_WARM_DELAY_MS = 80L

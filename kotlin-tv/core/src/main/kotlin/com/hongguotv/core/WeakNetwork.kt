@@ -87,6 +87,8 @@ class WeakNetworkDetector(
         const val PUNISH_MS = 20_000L
         /** 两次 tick 间隔超过它视为心跳断档（页面切后台等），不把断档时长当作稳定播放。 */
         const val TICK_GAP_MS = 10_000L
+        /** 超过 10Gbps 的样本视为时钟/回环异常，同未知样本处理，避免误判带宽充足。 */
+        const val MAX_BANDWIDTH_BPS = 10_000_000_000L
     }
 
     var currentCap: Int = WeakNetworkPolicy.CAP_NONE
@@ -188,7 +190,7 @@ class WeakNetworkDetector(
             clearGood()
         }
         lastTickMs = nowMs
-        if (bandwidthBps <= 0L) {
+        if (bandwidthBps <= 0L || bandwidthBps > MAX_BANDWIDTH_BPS) {
             clearPending()
             clearGood()
             return currentCap

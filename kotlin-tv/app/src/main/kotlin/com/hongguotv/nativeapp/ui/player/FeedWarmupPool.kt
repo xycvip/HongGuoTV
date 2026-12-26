@@ -3,6 +3,7 @@ package com.hongguotv.nativeapp.ui.player
 
 import android.app.ActivityManager
 import android.content.Context
+import android.os.SystemClock
 import android.view.TextureView
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -141,6 +142,35 @@ internal const val WARM_CACHE_WAIT_INTERVAL_MS = 120L
 private fun warmKey(seriesId: String, episodeId: String, maxQuality: Int): String =
     "$seriesId:$episodeId|$maxQuality"
 
+/** 解码器类错误（硬件/软件解码并发不足、解码失败）才应降低预热并发档位。 */
+private fun isDecoderErrorCode(code: Int): Boolean = when (code) {
+    PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+    PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
+    PlaybackException.ERROR_CODE_DECODING_FAILED,
+    PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+    PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+    PlaybackException.ERROR_CODE_DECODING_RESOURCES_RECLAIMED -> true
+    else -> false
+}
+
+/** 网络 / 源站 / 容器解析失败：只做短冷却重试，不视为本机解码能力不足。 */
+private fun isNetworkOrSourceErrorCode(code: Int): Boolean = when (code) {
+    PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+    PlaybackException.ERROR_CODE_IO_INVALID_HTTP_CONTENT_TYPE,
+    PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+    PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND,
+    PlaybackException.ERROR_CODE_IO_NO_PERMISSION,
+    PlaybackException.ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED,
+    PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE,
+    PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+    PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
+    PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+    PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED -> true
+    else -> false
+}
+
 @UnstableApi
 internal class FeedWarmupPool(
     private val context: Context,
@@ -197,8 +227,13 @@ internal class FeedWarmupPool(
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                // 预热失败只静默回收本槽并逐级降档，绝不影响主共享会话；也不重试用坏链反复请求。
-                degradeCapacity()
+                // 只有解码器类错误才说明本机并发解码能力不足；网络/IO/解析失败只回收本槽并进入
+                // 网络冷却，不能把一次网络抖动误当成解码能力不足，把预热池永久压小。
+                if (isDecoderErrorCode(error.errorCode)) {
+                    degradeCapacity()
+                } else if (isNetworkOrSourceErrorCode(error.errorCode)) {
+                    networkCooldownUntilMs = SystemClock.elapsedRealtime() + NETWORK_RETRY_COOLDOWN_MS
+                }
                 release(this@Slot)
             }
         }
@@ -216,16 +251,33 @@ internal class FeedWarmupPool(
     private fun initialCapacity(): Int =
         if (lowRamDevice) (PHONE_MAX_WARM_SLOTS + 1) / 2 else PHONE_MAX_WARM_SLOTS
 
-    /** 运行时逐级回退档位：4 → 3 → 2 → 1 → 0（低内存设备初始即 2）；某路预热失败降一档，成功解出首帧回升一档。 */
+    /** 运行时逐级回退档位：4 → 3 → 2 → 1 → 0（低内存设备初始即 2）；解码器类失败降一档，稳定成功后逐步回升。 */
     @Volatile
     private var runtimeCapacity: Int = initialCapacity()
 
+    /** 降档后的冷却截止时间：边缘设备连续升降会反复抢解码器，冷却期内不再回升。 */
+    @Volatile
+    private var capacityCooldownUntilMs: Long = 0L
+    /** 上一次回升时间：连续成功也按间隔逐档回升，避免一帧成功就把档位全拉回去。 */
+    @Volatile
+    private var lastRecoverAtMs: Long = 0L
+    /** 网络/资源类失败的短冷却：不降低解码容量，但避免同一网络错误被反复触发预热请求。 */
+    @Volatile
+    private var networkCooldownUntilMs: Long = 0L
+
     private fun degradeCapacity() {
         runtimeCapacity = (runtimeCapacity - 1).coerceAtLeast(0)
+        capacityCooldownUntilMs = SystemClock.elapsedRealtime() + CAPACITY_COOLDOWN_MS
+        lastRecoverAtMs = 0L
     }
 
     private fun recoverCapacity() {
+        val now = SystemClock.elapsedRealtime()
+        if (now < capacityCooldownUntilMs) return
+        if (lastRecoverAtMs > 0L && now - lastRecoverAtMs < CAPACITY_RECOVER_INTERVAL_MS) return
+        if (runtimeCapacity >= PHONE_MAX_WARM_SLOTS) return
         runtimeCapacity = (runtimeCapacity + 1).coerceAtMost(PHONE_MAX_WARM_SLOTS)
+        lastRecoverAtMs = now
     }
 
     companion object {
@@ -280,6 +332,7 @@ internal class FeedWarmupPool(
         }
         // 按目标优先级逐个补齐缺失的槽：TV 先 +1 后 +2，手机只 +1。
         for (page in plan.targets) {
+            if (SystemClock.elapsedRealtime() < networkCooldownUntilMs) break
             val target = pages[page]
             val episodeId = target.episodes.firstOrNull()?.takeIf { it.isNotBlank() } ?: continue
             val key = warmKey(target.id, episodeId, maxQuality)
@@ -349,6 +402,9 @@ internal class FeedWarmupPool(
         closed = true
         releaseAll()
         runtimeCapacity = initialCapacity()
+        capacityCooldownUntilMs = 0L
+        lastRecoverAtMs = 0L
+        networkCooldownUntilMs = 0L
         scope.cancel()
     }
 
@@ -406,7 +462,11 @@ internal class FeedWarmupPool(
                 }.getOrNull()
             }
             if (prepared == null || closed || slot.key != key) {
-                if (prepared == null) degradeCapacity()
+                // 首块/解析失败属于网络或源站问题，不代表本机解码并发不足：只进短冷却，
+                // 绝不能当成解码失败把预热档位压低。
+                if (prepared == null) {
+                    networkCooldownUntilMs = SystemClock.elapsedRealtime() + NETWORK_RETRY_COOLDOWN_MS
+                }
                 prepared?.let { (video, client) ->
                     runCatching { video.close() }
                     closeClient(client)
@@ -510,6 +570,12 @@ internal class FeedWarmupPool(
 
 /** 暖槽首块短读上限：128KB 即可读到 moov + 首个视频样本，弱网不必为 512KB 整块等满。 */
 private const val WARM_FIRST_CHUNK_BYTES = 128 * 1024
+/** 解码失败降档后的冷却：冷却期内不回升，避免边缘设备反复升降抢占解码器。 */
+private const val CAPACITY_COOLDOWN_MS = 30_000L
+/** 同一档位两次回升的最小间隔：连续成功也逐档、按间隔恢复。 */
+private const val CAPACITY_RECOVER_INTERVAL_MS = 15_000L
+/** 网络/源站失败后的短冷却：避免同一网络错误反复触发预热请求。 */
+private const val NETWORK_RETRY_COOLDOWN_MS = 8_000L
 
 /** TV 克制版（远端同款）首帧预热小缓冲：只要第 0 帧，绝不和主播放器抢带宽与内存。 */
 /** 第一层预热播放器：0 缓冲首帧档，晋升后与主会话共享同一 LoadControl 状态机。 */

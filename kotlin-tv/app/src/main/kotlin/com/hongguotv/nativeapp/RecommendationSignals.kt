@@ -2,6 +2,7 @@
 package com.hongguotv.nativeapp
 
 import android.content.Context
+import com.hongguotv.core.SearchQuery
 import com.hongguotv.js.SharedPrefsJsKeyValueStore
 import org.json.JSONArray
 import org.json.JSONObject
@@ -122,11 +123,15 @@ object RecommendationSignals {
         }
         // 最近搜索词（最多 20，按「最近搜索在前」顺序）：比观看更明确的显式兴趣信号，
         // 脚本用它做标题/题材/简介文本命中加权，也用来补题材权重。
+        // 与搜索入口共用 SearchQuery 清洗：过滤控制符/零宽符、折叠空白、按码点截断，
+        // 避免历史中残留的异常词把脚本侧文本匹配带偏或撑大信号 JSON。
         val queryArr = JSONArray()
+        val seenQueries = HashSet<String>()
         runCatching {
-            library.searches().take(20).forEach { q ->
-                val text = q.query.trim()
-                if (text.isNotEmpty() && text.length <= 40) {
+            library.searches().forEach { q ->
+                if (queryArr.length() >= 20) return@forEach
+                val text = SearchQuery.sanitize(q.query, maxLength = 40)
+                if (text.isNotEmpty() && seenQueries.add(text)) {
                     queryArr.put(JSONObject().apply {
                         put("q", text)
                         put("ct", q.type.name)

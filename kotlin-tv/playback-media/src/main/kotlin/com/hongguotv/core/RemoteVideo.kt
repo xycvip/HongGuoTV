@@ -27,10 +27,11 @@ class RemoteVideo(
      * 首帧前的小块粒度：首块之后到 [earlyLimitBytes] 之前按这个小块分段请求，
      * 避免解码器只差几十 KB 就能出第 0 帧时，却被迫等完整个 512KB 后续块
      * （弱网 512KB 单块要 5~20s，日志里首块完成后首帧还要再等 6.9s 正是这个原因）。
+     * 小块区上限独立限制，避免 64KB 粒度铺满 1MB 变成十几次 Range 请求反噬首帧。
      */
     private val earlyChunkBytes: Int = 64 * 1024,
-    /** 小块区上限，必须是 [chunkBytes] 的整数倍，且与首块/小块边界对齐（默认 1MB）。 */
-    private val earlyLimitBytes: Long = 1024L * 1024L,
+    /** 小块区上限：默认 512KB（64KB 粒度最多约 7 次小块续取），之后回到整块；须与块边界对齐。 */
+    private val earlyLimitBytes: Long = 512L * 1024L,
     aheadBytes: Long = 8*1024*1024L,
     /** 离线播放：本地已解密的明文 MP4。非空时所有 range 读取走本地文件，不联网。 */
     private val localFile: File? = null,
@@ -91,7 +92,11 @@ class RemoteVideo(
         if (bytes < 32 * 1024 || elapsedNs <= 0L) return
         // 第一条请求包含建连/TLS 握手，跳过避免把强网首块误判成弱网。
         if (!downloadSampleArmed.getAndSet(true)) return
-        lastDownloadBps = (bytes.toLong() * 8_000_000_000L) / elapsedNs
+        // 异常时间戳（时钟精度/本地回环/缓存命中）会算出失真高带宽，丢弃不加样本。
+        if (elapsedNs < MIN_SAMPLE_ELAPSED_NS) return
+        val bps = (bytes.toLong() * 8_000_000_000L) / elapsedNs
+        if (bps <= 0L || bps > MAX_SAMPLE_BANDWIDTH_BPS) return
+        lastDownloadBps = bps
         lastDownloadBytes = bytes
         lastDownloadAtMs = System.currentTimeMillis()
     }
@@ -479,8 +484,9 @@ class RemoteVideo(
             val t0 = System.nanoTime()
             val res = range(start, size - 1, maxAttempts = 1, trackAsAhead = false)
             val elapsed = System.nanoTime() - t0
-            if (res.bytes.size < 32 * 1024 || elapsed <= 0L) return 0L
+            if (res.bytes.size < 32 * 1024 || elapsed < MIN_SAMPLE_ELAPSED_NS) return 0L
             val bps = (res.bytes.size.toLong() * 8_000_000_000L) / elapsed
+            if (bps <= 0L || bps > MAX_SAMPLE_BANDWIDTH_BPS) return 0L
             lastDownloadBps = bps
             lastDownloadBytes = res.bytes.size
             lastDownloadAtMs = System.currentTimeMillis()
@@ -533,3 +539,8 @@ class RemoteVideo(
         localRaf = null
     }
 }
+
+/** 低于 2ms 的样本视为计时精度异常（本地缓存/时钟抖动），不计入弱网带宽估计。 */
+private const val MIN_SAMPLE_ELAPSED_NS = 2_000_000L
+/** 10Gbps 以上的实测值明显异常（坏时钟/回环），丢弃避免弱网策略误判为带宽充足。 */
+private const val MAX_SAMPLE_BANDWIDTH_BPS = 10_000_000_000L
