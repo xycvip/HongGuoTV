@@ -34,9 +34,15 @@ class FasterBrowsingTest {
             // Disable read-ahead here so this test deterministically checks reader-side chunk caching.
             // Keep the production 2 MiB chunk size: warm() fetches the first chunk, and a seek into
             // the second chunk must fetch only that missing chunk.
+            // 生产默认首块已短读为 512KB（弱网首帧优化）；本测试只验证大块分块缓存语义，
+            // 显式传 2MiB 全档参数保持原断言不变。
             val remote=RemoteVideo(
                 client,
                 StreamInfo("http://127.0.0.1:${server.address.port}/video",null,"720P"),
+                chunkBytes=2*1024*1024,
+                firstChunkBytes=2*1024*1024,
+                earlyChunkBytes=2*1024*1024,
+                earlyLimitBytes=2*1024*1024,
                 aheadBytes=0
             ).warm()
             assertEquals(listOf("bytes=0-2097151"),ranges.toList())

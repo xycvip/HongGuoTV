@@ -204,9 +204,17 @@ internal class FeedWarmupPool(
     private val slots = List(PHONE_MAX_WARM_SLOTS + 1) { Slot() }
     private var closed = false
 
-    /** 运行时逐级回退档位：4 → 3 → 2 → 1 → 0；某路预热失败降一档，成功解出首帧回升一档。 */
+    /** 低内存设备（isLowRamDevice）：初始档减半而非一刀切关闭，运行时成败降级仍逐级生效。 */
+    private val lowRamDevice: Boolean = runCatching {
+        (context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)?.isLowRamDevice == true
+    }.getOrDefault(false)
+
+    private fun initialCapacity(): Int =
+        if (lowRamDevice) (PHONE_MAX_WARM_SLOTS + 1) / 2 else PHONE_MAX_WARM_SLOTS
+
+    /** 运行时逐级回退档位：4 → 3 → 2 → 1 → 0（低内存设备初始即 2）；某路预热失败降一档，成功解出首帧回升一档。 */
     @Volatile
-    private var runtimeCapacity = PHONE_MAX_WARM_SLOTS
+    private var runtimeCapacity: Int = initialCapacity()
 
     private fun degradeCapacity() {
         runtimeCapacity = (runtimeCapacity - 1).coerceAtLeast(0)
@@ -292,7 +300,7 @@ internal class FeedWarmupPool(
     fun shutdown() {
         closed = true
         releaseAll()
-        runtimeCapacity = MAX_WARM_SLOTS
+        runtimeCapacity = initialCapacity()
         scope.cancel()
     }
 

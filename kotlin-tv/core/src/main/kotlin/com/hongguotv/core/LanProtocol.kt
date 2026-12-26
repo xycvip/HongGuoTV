@@ -162,7 +162,14 @@ object LanProtocol {
                 NetworkInterface.getByInetAddress(local)?.interfaceAddresses
                     ?.firstOrNull { it.address == local }?.networkPrefixLength?.toInt()
             }.getOrNull()
-            if (sameSubnet(local, target, prefix)) return true
+            if (prefix != null) {
+                if (sameSubnet(local, target, prefix)) return true
+            } else {
+                // 系统不给掩码（部分 VPN/热点/特殊网络）：先按最常见的 /24 判，不中再按 /16 放宽。
+                // 判定只用于「提前拦截明显跨网的配对请求」，宽松化宁可放行让 TCP 连接自己失败，
+                // 也不要在大子网（/16 段酒店/企业网）把同网电视误拦成「不在同一局域网」。
+                if (sameSubnet(local, target, 24) || sameSubnet(local, target, 16)) return true
+            }
         }
         return false
     }

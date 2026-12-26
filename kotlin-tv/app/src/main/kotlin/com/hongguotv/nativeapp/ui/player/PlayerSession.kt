@@ -1246,6 +1246,9 @@ class PlayerSession(
         override fun onPlayerError(playerError: PlaybackException) {
             if (released || owner !== player) return
             loadControl.endFastStart()
+            // 首帧失败（错误而非正常出画）也要立即放行首帧闸门：否则详情/弹幕/账号等
+            // 后台 JS 会被挂到 12s 超时兜底才恢复，错误自愈/重试期间列表与资料全部空转。
+            if (!firstFrameEverRendered) JsFirstFrameGate.open()
             PlaybackDiagnostics.event("PLAYER_ERROR", "code=${playerError.errorCode} ${playerError.errorCodeName}", mapOf(
                 "episodeIndex" to index, "positionMs" to owner.currentPosition,
                 "message" to (playerError.message ?: "").take(500),
@@ -2483,6 +2486,20 @@ class PlayerSession(
         return tv
     }
 
+    /**
+     * 低内存设备判定（结果同进程缓存）：低内存设备上多路并行预渲染的解码器/内存压力
+     * 远高于常规设备，暖槽与第二层并行路数初始即减半，运行时成败降级仍逐级生效。
+     */
+    private fun lowRamDevice(): Boolean {
+        cachedLowRam?.let { return it }
+        val low = runCatching {
+            (context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)
+                ?.isLowRamDevice == true
+        }.getOrDefault(false)
+        cachedLowRam = low
+        return low
+    }
+
     /** TV 端按硬件声明解码实例数推算的槽位上限（首次探测后缓存，避免切集瞬间 format 未到导致抖动）。 */
     private var tvAuxSlotLimitCache = -1
 
@@ -2494,7 +2511,10 @@ class PlayerSession(
      * 主路真实分辨率/编码还没拿到（冷起播瞬间）时先返回 0，等首帧出画后再启动邻槽。
      */
     private fun auxSlotLimit(): Int {
-        if (!isTvDevice()) return AUX_SLOT_COUNT
+        if (!isTvDevice()) {
+            // 低内存设备：第二层并行路数减半（而非一刀切关闭），缓解多实例解码器与内存压力。
+            return if (lowRamDevice()) (AUX_SLOT_COUNT + 1) / 2 else AUX_SLOT_COUNT
+        }
         // 已探测过「设备不支持并发」或邻槽解码失败降级过的，本次会话不再开启（避免反复抢主路解码器）。
         if (tvAuxSlotLimitCache == 0) return 0
         val format = player?.videoFormat
@@ -5235,6 +5255,10 @@ class PlayerSession(
         /** 设备形态探测结果缓存：只探测一次，构造期 [isTvDevice] 也能安全读取。 */
         @Volatile
         private var cachedTvDevice: Boolean? = null
+
+        /** 低内存设备判定缓存：同 [cachedTvDevice]，构造期安全。 */
+        @Volatile
+        private var cachedLowRam: Boolean? = null
 
         /** 片源不报时长时，弹幕窗口按这个跨度铺开（短剧远达不到 45 分钟）。 */
         const val UNKNOWN_DURATION_MS = 45 * 60_000L
