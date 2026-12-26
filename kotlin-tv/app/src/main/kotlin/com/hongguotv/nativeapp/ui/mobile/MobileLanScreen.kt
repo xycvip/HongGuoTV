@@ -431,8 +431,7 @@ fun MobileLanScreen(
                 }
             } else {
                 // ---------------------------------------------------------- 已连接：能做什么
-                if (lanState.homeResume != null) {
-                    val pb = lanState.homeResume!!
+                lanState.homeResume?.takeIf { it.seriesId.isNotBlank() }?.let { pb ->
                     LanSectionCard {
                         Text("电视正在播放", color = MobileColors.Gold, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.4.sp)
                         Spacer(Modifier.height(6.dp))

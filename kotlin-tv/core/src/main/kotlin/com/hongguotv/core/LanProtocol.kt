@@ -66,6 +66,8 @@ object LanProtocol {
         HELLO_ACK("hello_ack"), HELLO_REJECT("hello_reject"),
         PING("ping"), PONG("pong"),
         PLAY_STATE("play_state"),
+        /** 本机当前未在播放的空闲心跳：对端据此清除远端播放卡片；旧端忽略未知类型无副作用。 */
+        PLAY_IDLE("play_idle"),
         /** 手机连上后主动向电视索取一次当前播放态，消除连接瞬间的「未播放」空窗。 */
         STATE_REQUEST("state_request"),
         COMMAND("command"),

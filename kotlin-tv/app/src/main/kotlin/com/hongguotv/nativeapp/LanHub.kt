@@ -138,6 +138,8 @@ class LanHub private constructor(private val app: Context) {
     private var lastSyncRequestAt = 0L
     /** 手机侧最近一次收到电视 PLAY_STATE 的时刻，用于心跳偶发丢失时主动拉取。 */
     private var lastRemotePlayStateAt = 0L
+    /** 手机侧最近一次发出 STATE_REQUEST 的时刻，避免 1.5s 心跳反复重问。 */
+    private var lastStateRequestAt = 0L
     /** 仅约束后台自动同步：频繁断连重连不反复全量同步；手动点同步不受此限制。 */
     @Volatile private var lastAutoSyncAt = 0L
     /** 同步发送失败后的静默重试任务，避免首包撞上握手窗口就长期挂「发送失败」。 */
@@ -191,7 +193,7 @@ class LanHub private constructor(private val app: Context) {
             instance ?: LanHub(app.applicationContext).also { instance = it }
         }
         /** 诊断用版本号：确认真机装的是本轮局域网状态机修复后的包。 */
-        private const val APP_LAN_VERSION = "lan-2026-12-26-v13"
+        private const val APP_LAN_VERSION = "lan-2026-12-27-v14"
         /** 系统网络回调防抖：换 Wi-Fi 常连续触发可用/能力/地址回调，合并为一次地址校准。 */
         private const val NETWORK_REFRESH_DEBOUNCE_MS = 350L
         /** 已确认在同一子网仍连不上时的统一文案：底层 socket 异常只写日志，不进 UI。 */
@@ -894,10 +896,11 @@ class LanHub private constructor(private val app: Context) {
             if (st.transferStatus.isNotBlank()) next = next.copy(transferStatus = "")
             if (st.syncStatus == SYNC_SEND_FAILED) next = next.copy(syncStatus = "")
             if (st.pairMessage.isNotBlank()) next = next.copy(pairMessage = "")
-            next
+            next.copy(remotePlayback = null, homeResume = null)
         }
         cancelAutoFlowRecentFallback()
         lastRemotePlayStateAt = 0L
+        lastStateRequestAt = 0L
     }
 
     /** 对端连接丢失（网络断联 / 主动断开）时清理连接态并给手机端明确提示。 */
@@ -1108,8 +1111,24 @@ class LanHub private constructor(private val app: Context) {
                 LanProtocol.Type.PLAY_STATE -> {
                     val pb = LanModels.Playback.fromJson(data)
                     lastRemotePlayStateAt = System.currentTimeMillis()
-                    update { it.copy(remotePlayback = pb, homeResume = if (role == LanProtocol.Role.PHONE) pb else it.homeResume) }
-                    if (role == LanProtocol.Role.PHONE) autoFlowRecentIfEnabled(pb)
+                    lastStateRequestAt = 0L
+                    val idle = pb.seriesId.isBlank()
+                    update {
+                        it.copy(
+                            remotePlayback = if (idle) null else pb,
+                            homeResume = if (role == LanProtocol.Role.PHONE) (if (idle) null else pb) else it.homeResume,
+                        )
+                    }
+                    if (role == LanProtocol.Role.PHONE) autoFlowRecentIfEnabled(if (idle) null else pb)
+                }
+                LanProtocol.Type.PLAY_IDLE -> {
+                    // 对端显式上报「当前未在播放」：两处远端播放卡片都清空，回到「电视端尚未开始播放」。
+                    lastRemotePlayStateAt = System.currentTimeMillis()
+                    lastStateRequestAt = 0L
+                    update {
+                        it.copy(remotePlayback = null, homeResume = if (role == LanProtocol.Role.PHONE) null else it.homeResume)
+                    }
+                    if (role == LanProtocol.Role.PHONE) autoFlowRecentIfEnabled(null)
                 }
                 LanProtocol.Type.STATE_REQUEST -> {
                     // 手机刚连上主动索取：电视立刻回一条当前播放态，不必等 1.5s 心跳。
@@ -1804,10 +1823,18 @@ class LanHub private constructor(private val app: Context) {
 
     private fun maybeAutoReconnect(devices: List<LanProtocol.Device>) = tryAutoReconnectNow(devices)
 
-    /** 向对端上报本机当前播放态；无活跃播放会话时不发，保持旧端「未播放」语义。 */
+    /**
+     * 向对端上报本机当前播放态。无活跃播放会话（如退出播放页）显式发送 PLAY_IDLE：
+     * 旧写法直接 return 不发包，导致对端把「收不到包」当成「维持上一次正在播放」，退出后卡片永久残留。
+     * 独立消息类型而非空 seriesId 的 PLAY_STATE，是为了避免旧版对端误把空包渲染成空标题卡片。
+     */
     private fun reportPlayState(peer: LanProtocol.Device) {
-        val pb = hooks?.currentPlayback()?.takeIf { it.seriesId.isNotBlank() } ?: return
-        node?.send(peer.id, LanProtocol.Type.PLAY_STATE, pb.toJson())
+        val pb = hooks?.currentPlayback()?.takeIf { it.seriesId.isNotBlank() }
+        if (pb != null) {
+            node?.send(peer.id, LanProtocol.Type.PLAY_STATE, pb.toJson())
+        } else {
+            node?.send(peer.id, LanProtocol.Type.PLAY_IDLE, JSONObject().put("senderName", stateFlow.value.deviceName))
+        }
     }
 
     /**
@@ -1829,14 +1856,23 @@ class LanHub private constructor(private val app: Context) {
                     refreshPin()
                 }
                 currentPeer?.let(::reportPlayState)
-                // 手机侧播放态心跳超过 3 拍没到（电视在播但偶发丢包/调度停顿），
-                // 主动索取一次，避免连接面板进度条冻结在旧锚点。
+                // 手机侧播放态心跳超过 3 拍没到（电视在播但偶发丢包/调度停顿，或对端是旧版退出后不再发包），
+                // 节流主动索取；长时间仍无任何 PLAY_STATE 回应则清掉残留「正在播放」快照。
                 val peer = currentPeer
-                if (role == LanProtocol.Role.PHONE && peer != null &&
-                    lastRemotePlayStateAt > 0L && System.currentTimeMillis() - lastRemotePlayStateAt >= 4_500L
-                ) {
-                    logLan("playState heartbeat stale ${System.currentTimeMillis() - lastRemotePlayStateAt}ms, request state")
-                    node?.send(peer.id, LanProtocol.Type.STATE_REQUEST)
+                if (role == LanProtocol.Role.PHONE && peer != null) {
+                    val now = System.currentTimeMillis()
+                    val decision = LanModels.PlaybackWatchdog.evaluate(now, lastRemotePlayStateAt, lastStateRequestAt)
+                    if (decision.clearPlayback &&
+                        (stateFlow.value.remotePlayback != null || stateFlow.value.homeResume != null)
+                    ) {
+                        logLan("playState heartbeat stale >= ${LanModels.PlaybackWatchdog.EXPIRE_AFTER_MS}ms, clear stale playback")
+                        update { it.copy(remotePlayback = null, homeResume = null) }
+                    }
+                    if (decision.requestState) {
+                        lastStateRequestAt = now
+                        logLan("playState heartbeat stale ${now - lastRemotePlayStateAt}ms, request state")
+                        node?.send(peer.id, LanProtocol.Type.STATE_REQUEST)
+                    }
                 }
             } catch (t: Throwable) {
                 logLan("reportTick error: ${t.javaClass.simpleName}: ${t.message}")

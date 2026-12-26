@@ -17,6 +17,36 @@ class LanModelsTest {
         assertEquals(pb, parsed)
     }
 
+    @Test fun idlePlaybackAndWatchdog() {
+        assertEquals(LanProtocol.Type.PLAY_IDLE, LanProtocol.Type.from("play_idle"))
+        val envelope = LanProtocol.envelope(LanProtocol.Type.PLAY_IDLE, JSONObject().put("senderName", "客厅电视"))
+        val (decodedType, decodedData) = LanProtocol.decodeEnvelope(envelope.toString().toByteArray(Charsets.UTF_8))!!
+        assertEquals(LanProtocol.Type.PLAY_IDLE, decodedType)
+        assertEquals("客厅电视", decodedData.optString("senderName"))
+        // 未知消息类型对旧端安全忽略（decodeEnvelope 返回 null 而不是抛错或断流）。
+        val unknown = envelope.put("t", "future_unknown_type").toString().toByteArray(Charsets.UTF_8)
+        assertNull(LanProtocol.decodeEnvelope(unknown))
+        // 空 Playback 默认即未播放态。
+        val idle = LanModels.Playback(senderName = "客厅电视")
+        val parsedIdle = LanModels.Playback.fromJson(JSONObject(idle.toJson().toString()))
+        assertEquals("", parsedIdle.seriesId)
+        assertFalse(parsedIdle.playing)
+        assertEquals("客厅电视", parsedIdle.senderName)
+
+        // 从未收到过播放状态（含建连首包未到）：不误触发索取或清空。
+        assertEquals(LanModels.PlaybackWatchdog.Decision(false, false), LanModels.PlaybackWatchdog.evaluate(10_000L, 0L, 0L))
+        // 4.5s 内仍有心跳：不动作。
+        assertEquals(LanModels.PlaybackWatchdog.Decision(false, false), LanModels.PlaybackWatchdog.evaluate(14_499L, 10_000L, 0L))
+        // 静默满 4.5s 且从未索取过：立即发 STATE_REQUEST，但暂不删卡片。
+        assertEquals(LanModels.PlaybackWatchdog.Decision(true, false), LanModels.PlaybackWatchdog.evaluate(14_500L, 10_000L, 0L))
+        // 1.5s 后又到 tick：请求被节流，不刷屏。
+        assertEquals(LanModels.PlaybackWatchdog.Decision(false, false), LanModels.PlaybackWatchdog.evaluate(16_000L, 10_000L, 14_500L))
+        // 静默超 15s 仍无回应：清空残留卡片，同时按节流继续索取。
+        assertEquals(LanModels.PlaybackWatchdog.Decision(true, true), LanModels.PlaybackWatchdog.evaluate(25_000L, 10_000L, 20_000L))
+        // 时钟回拨/时间戳异常时不误判过期。
+        assertEquals(LanModels.PlaybackWatchdog.Decision(false, false), LanModels.PlaybackWatchdog.evaluate(5_000L, 10_000L, 0L))
+    }
+
     @Test fun playbackActualVolumeRoundTrip() {
         val pb = LanModels.Playback(volume = 47, volumeLevel = 7, volumeMax = 15)
         val parsed = LanModels.Playback.fromJson(JSONObject(pb.toJson().toString()))

@@ -33,10 +33,10 @@ class ReservePosterTest {
     }
 
     @Test
-    fun missingVoucherIsNotReservable() {
-        // 官方没下发 item_id：弹确认框也没有 id 可用，确认必然失败，所以只能进详情。
-        assertFalse(item(reservationId = "").isReservable())
-        assertFalse(item(reservationId = "   ").isReservable())
+    fun missingVoucherStillReservableLocally() {
+        // 支持本机预约后，没有官方 item_id 也能走本机预约（登录且有凭证时才优先云端），未上线即可约。
+        assertTrue(item(reservationId = "").isReservable())
+        assertTrue(item(reservationId = "   ").isReservable())
     }
 
     @Test

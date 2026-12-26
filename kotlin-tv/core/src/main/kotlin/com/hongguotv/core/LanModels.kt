@@ -82,6 +82,29 @@ object LanModels {
         }
     }
 
+    /**
+     * 远端播放态心跳看门狗（纯逻辑，供手机端周期 tick 使用）。
+     *
+     * 电视端即使退出播放也会周期上报空闲态（PLAY_IDLE）；若对端是旧版或不回空闲包，
+     * 超过 [STALE_AFTER_MS] 未收到 PLAY_STATE 时按 [REQUEST_THROTTLE_MS] 节流发送 STATE_REQUEST，
+     * 超过 [EXPIRE_AFTER_MS] 仍无回应则清掉残留的「正在播放」卡片，避免永久卡在最后一帧。
+     */
+    object PlaybackWatchdog {
+        const val STALE_AFTER_MS = 4_500L
+        const val REQUEST_THROTTLE_MS = 4_500L
+        const val EXPIRE_AFTER_MS = 15_000L
+
+        data class Decision(val requestState: Boolean, val clearPlayback: Boolean)
+
+        fun evaluate(nowMs: Long, lastRemoteStateAtMs: Long, lastStateRequestAtMs: Long): Decision {
+            if (lastRemoteStateAtMs <= 0L) return Decision(requestState = false, clearPlayback = false)
+            val silentForMs = nowMs - lastRemoteStateAtMs
+            if (silentForMs < STALE_AFTER_MS) return Decision(requestState = false, clearPlayback = false)
+            val request = nowMs - lastStateRequestAtMs >= REQUEST_THROTTLE_MS
+            return Decision(requestState = request, clearPlayback = silentForMs >= EXPIRE_AFTER_MS)
+        }
+    }
+
     /** 视频流转：与 [Playback] 同构，额外带一次请求 id，便于回执匹配。 */
     fun handoffJson(playback: Playback, requestId: Long, includeEpisodes: Boolean = true): JSONObject =
         if (includeEpisodes) playback.toJson().put("requestId", requestId)
