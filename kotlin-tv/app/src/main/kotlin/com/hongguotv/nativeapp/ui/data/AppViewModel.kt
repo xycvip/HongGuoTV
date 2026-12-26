@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.hongguotv.nativeapp.RecommendationSignals
 import com.hongguotv.core.Actor
 import com.hongguotv.core.ActorRankBoard
 import com.hongguotv.core.BackupProgress
@@ -4317,10 +4318,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      *
      * 返回值带 [RecommendSlice.realPage]：调用方据此推进游标，与 JS 会话永远同一页。
      */
+    /**
+     * 把端内观看行为（观看秒数/完播/收藏 + 题材）压缩写进脚本侧 KV，供 main.js 的
+     * 猜你喜欢 / 剧场 / 综合按用户画像重排。节流与异常吞在 [RecommendationSignals] 内，
+     * 这里只保证每个取数入口前都刷一次，脚本缺这段逻辑时完全无感。
+     */
+    private fun publishRecommendSignals() {
+        runCatching { RecommendationSignals.publish(getApplication(), library) }
+    }
+
     private fun recommendSlice(
         pageHint: Int,
         forceReset: Boolean = false,
     ): RecommendSlice {
+        publishRecommendSignals()
         val p = pageHint.coerceAtLeast(1)
         val seen = swipedStore.recentIds()
         val owner = currentRecommendOwner()
@@ -5199,6 +5210,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         // 剧场接口不下发热度，用户可能不经过首页直接进剧场——这里也确保账本预热跑起来。
         val current = _state.value.theater
+        publishRecommendSignals()
         val nextType = type ?: current.type
         val selection = if (reset) emptyMap() else current.selection
         val generation = ++theaterGeneration
@@ -5290,6 +5302,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun loadFilterPanel() {
         val s = _state.value.filterPanel
         if (s.loaded || s.loading) return
+        publishRecommendSignals()
         val generation = ++filterPanelGeneration
         filterPanelJob?.cancel()
         filterPanelMoreJob?.cancel()
@@ -5324,6 +5337,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val clean = selection.filterValues { it.isNotBlank() }
         val applied = clean.count { it.value.isNotBlank() }
         toast(if (applied > 0) "筛选已应用 · $applied 个条件" else "已清空筛选")
+        publishRecommendSignals()
         val generation = ++filterPanelGeneration
         filterPanelJob?.cancel()
         filterPanelMoreJob?.cancel()
@@ -5358,6 +5372,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun loadMoreFilterPanel() {
         val s = _state.value.filterPanel
         if (s.loading || s.loadingMore || !s.hasMore) return
+        publishRecommendSignals()
         val generation = filterPanelGeneration
         val next = s.page + 1
         _state.update { it.copy(filterPanel = it.filterPanel.copy(loadingMore = true)) }
@@ -5415,6 +5430,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun loadTheaterWith(selection: Map<String, String>) {
+        publishRecommendSignals()
         val type = _state.value.theater.type
         val effectiveType: ContentType? = if (_state.value.theater.comprehensive) null else type
         val applied = selection.count { it.value.isNotBlank() }
@@ -5457,6 +5473,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun loadMoreTheater() {
         val s = _state.value.theater
         if (s.loading || s.loadingMore || !s.hasMore) return
+        publishRecommendSignals()
         val generation = theaterGeneration
         val next = s.page + 1
         val effectiveType: ContentType? = if (s.comprehensive) null else s.type
