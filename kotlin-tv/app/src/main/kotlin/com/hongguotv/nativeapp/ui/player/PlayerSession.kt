@@ -11,7 +11,12 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.SurfaceView
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
 import androidx.compose.runtime.getValue
+import com.hongguotv.nativeapp.ui.mobile.findActivity
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -46,6 +51,7 @@ import com.hongguotv.core.VideoFrameMode
 import com.hongguotv.core.VideoRotation
 import com.hongguotv.core.VideoRotation.Companion.next
 import com.hongguotv.js.HongguoJsStreamSource
+import com.hongguotv.js.JsFirstFrameGate
 import com.hongguotv.nativeapp.CrashReporter
 import com.hongguotv.nativeapp.DanmakuCache
 import com.hongguotv.nativeapp.DanmakuRenderer
@@ -58,10 +64,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
@@ -226,6 +234,8 @@ class PlayerSession(
      */
     var firstFrameReady by mutableStateOf(false)
         private set
+    /** 本会话是否曾出过首帧：首帧闸门只在冷起播第一集生效，连切不再重新挡后台预热。 */
+    private var firstFrameEverRendered = false
     var firstFrameGeneration by mutableIntStateOf(0)
         private set
     /**
@@ -237,6 +247,14 @@ class PlayerSession(
     private var feedSurfaceAttached = false
     /** 当前真正持有 feed 画面的 PlayerView；旧页 onRelease 晚到时不误清新一轮绑定。 */
     private var feedSurfaceView: PlayerView? = null
+    /**
+     * READY/在播 开始计时的时刻（elapsedRealtime）：首帧兜底必须先观察到播放器确实进入
+     * 可出画状态，再等一个渲染周期（[FEED_FIRST_FRAME_FALLBACK_MS]）才允许绕过
+     * onRenderedFirstFrame。否则 READY 往往早于首帧真正提交到 surface，提前撤掉封面
+     * 会露出 TextureView 上残留的上一轮画面（第一层切剧的「海报后闪上一集尾帧」）。
+     * 每次 prepare 归零。
+     */
+    private var firstFrameSettleAt = 0L
     var position by mutableLongStateOf(0L)
         private set
     var duration by mutableLongStateOf(0L)
@@ -299,8 +317,165 @@ class PlayerSession(
 
     private fun noticeManualSwitch() { manualSwitchNotice++ }
 
-    /** 主播放器首帧优先缓冲档：切集先用小缓冲抢首帧，出画后切回主档。 */
-    private val loadControl = FastStartLoadControl()
+    /** 主播放器首帧优先缓冲档：切集先用小缓冲抢首帧，出画后切回主档。主备互换时跟随当前主实例切换。 */
+    private var loadControl = FastStartLoadControl()
+
+    /**
+     * 第二层短剧页相邻集预渲染状态（由 MobileEpisodePager 开关驱动，TV/首页不启用）：
+     * - [pagePlayers]：Pager 每页绑定的播放器（当前集=主播放器，相邻/预取集=预渲染槽），
+     *   是 Compose 可观察的 SnapshotStateMap，槽位变化自动驱动对应页面重绑；
+     * - [auxSlots]：单路按方向的预渲染备路 g，切集命中后主备互换，再按新方向备下一集；
+     * - [sharePool]：离开的旧主暂停留存，回切直接 pull + resume（对齐官方 ShortPlayerSharePool）。
+     */
+    val pagePlayers = mutableStateMapOf<Int, ExoPlayer?>()
+    /** 第二层各页实际的 PlayerView（由 [bindPageView] 登记），用于槽位轮转/换集时先解绑旧 surface。 */
+    private val pageViews = HashMap<Int, PlayerView>()
+    /**
+     * 每个播放器实例是否已真正渲染过首帧（主路与预渲染槽共用）。
+     * 第二层页面据此在首帧前显示暗色应用图标占位，首帧渲染后立即撤掉；保留上一帧的页面保持 true。
+     */
+    private val renderedFirstFrame = mutableStateMapOf<ExoPlayer, Boolean>()
+    fun hasRenderedFirstFrame(player: ExoPlayer?): Boolean =
+        player != null && renderedFirstFrame[player] == true
+
+    /**
+     * 每个 Pager 页面是否已经显示过画面（一旦显示过，PlayerView 的 keep_content_on_player_reset
+     * 会在解绑/换播放器时保留最后一帧，页面不再是空的）。占位图标只在这里和当前绑定播放器
+     * 都没出过帧时才显示，避免图标叠在保留帧/首帧上同时可见。
+     */
+    private val pageShownFrame = mutableStateMapOf<Int, Boolean>()
+    fun pageHasFrame(page: Int): Boolean =
+        pageShownFrame[page] == true || hasRenderedFirstFrame(pagePlayers[page])
+
+    private fun markPageFrame(player: ExoPlayer?) {
+        if (player == null || renderedFirstFrame[player] != true) return
+        pageViews.forEach { (page, view) ->
+            if (view.player === player) pageShownFrame[page] = true
+        }
+    }
+
+    private fun isSwitchLoadingLabel(label: String): Boolean =
+        label.startsWith("正在切换第") || label.startsWith("正在解析第")
+
+    /**
+     * 「正在切换第 N 集」只属于切集过程本身：首帧出画 / READY / 用户拉进度之后必须清掉，
+     * 否则之后普通缓冲（例如 seek）会继续显示这条过期的切集文案。
+     */
+    private fun clearSwitchLoadingLabel() {
+        if (isSwitchLoadingLabel(loadingLabel)) loadingLabel = ""
+    }
+
+    private fun firstFrameObserverFor(owner: ExoPlayer): Player.Listener = object : Player.Listener {
+        override fun onPlayerError(error: PlaybackException) {
+            if (released || owner === player) return
+            val slot = auxSlots.firstOrNull { it.exo === owner } ?: return
+            // 邻槽解码器初始化/解码失败：TV 端硬解并发吃紧时可能是槽位抢走主路解码器，
+            // 立刻关闭本次会话的预渲染池并回收槽位，退回单播放器预载，绝不再反复重建去抢。
+            val decoderFailure = error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+                error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
+                error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
+                error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES
+            if (!isTvDevice() || !decoderFailure) return
+            PlaybackDiagnostics.event("AUX_DISABLED", "aux decoder error on tv, disable aux pool", mapOf(
+                "episodeIndex" to index,
+                "targetIndex" to slot.episodeIndex,
+                "errorCode" to error.errorCode,
+            ))
+            tvAuxSlotLimitCache = 0
+            clearAllAuxSlots()
+            clearAuxPreparedCache()
+            clearSharePool()
+            refreshPagePlayers()
+            if (ready && error == null) queueNextEpisode(index)
+        }
+
+        override fun onRenderedFirstFrame() {
+            if (released) return
+            renderedFirstFrame[owner] = true
+            markPageFrame(owner)
+            if (owner === player) {
+                if (owner.currentMediaItem?.mediaId == episodes.getOrNull(index)) {
+                    firstFrameSettleAt = 0L
+                    firstFrameReady = true
+                }
+                clearSwitchLoadingLabel()
+            } else {
+                // 预渲染槽只保首帧：首帧一渲染立刻暂停，不继续拉流/解码/占带宽。
+                PlaybackDiagnostics.event("AUX_FIRST_FRAME", "aux preloaded first frame rendered", mapOf(
+                    "episodeIndex" to index,
+                    "mediaId" to owner.currentMediaItem?.mediaId.orEmpty(),
+                    "boundPage" to pageViews.entries.firstOrNull { it.value.player === owner }?.key,
+                    "offscreen" to (auxSlots.firstOrNull { it.exo === owner }?.offscreenActive == true),
+                ))
+                runCatching { owner.playWhenReady = false }
+                // 完全首帧、0 缓冲：出第 0 帧后立刻冻结该槽专属 LoadControl 并中止在途预读，
+                // 不再发任何后续 Range 请求；晋升主路时 thaw()/resumeAhead() 再恢复边播边缓冲。
+                auxSlots.firstOrNull { it.exo === owner }?.let { slot ->
+                    runCatching { slot.loadControl.freeze() }
+                    slot.remote?.let { runCatching { it.pauseAhead() } }
+                }
+                // 强弱网统一链式首帧池：一路出帧并冻结后立刻启动下一路，避免多路首块均分带宽导致谁都出不来。
+                mainHandler.post { if (!released) ensureAuxAround(index) }
+            }
+        }
+
+        // onRenderedFirstFrame 偶发丢失（日志里出现过 FEED_FIRST_FRAME_FALLBACK），
+        // 主路真正进入 isPlaying 且视频轨已就绪时立刻按「已出画」处理，撤掉页面占位图标，
+        // 避免首帧已经在播、暗色图标还压在上面形成重叠。
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (released || !isPlaying || owner !== player) return
+            if (renderedFirstFrame[owner] == true) return
+            if (owner.videoFormat == null) return
+            renderedFirstFrame[owner] = true
+            markPageFrame(owner)
+            if (owner.currentMediaItem?.mediaId == episodes.getOrNull(index)) {
+                firstFrameSettleAt = 0L
+                firstFrameReady = true
+            }
+            clearSwitchLoadingLabel()
+        }
+
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            if (released || playbackState != Player.STATE_READY) return
+            // 回调丢失兜底：READY 且视频轨已就绪后仍没收到首帧回调，短暂宽限后撤掉占位图标。
+            mainHandler.postDelayed({
+                if (released || renderedFirstFrame[owner] == true) return@postDelayed
+                if (owner.playbackState != Player.STATE_READY || owner.videoFormat == null) return@postDelayed
+                renderedFirstFrame[owner] = true
+                markPageFrame(owner)
+                if (owner === player) {
+                    if (owner.currentMediaItem?.mediaId == episodes.getOrNull(index)) {
+                        firstFrameSettleAt = 0L
+                        firstFrameReady = true
+                    }
+                } else {
+                    // 兜底同样不能让槽位在首帧后继续静音空跑或继续拉流。
+                    runCatching { owner.playWhenReady = false }
+                    auxSlots.firstOrNull { it.exo === owner }?.let { slot ->
+                        runCatching { slot.loadControl.freeze() }
+                        slot.remote?.let { runCatching { it.pauseAhead() } }
+                    }
+                    mainHandler.post { if (!released) ensureAuxAround(index) }
+                }
+            }, PAGE_FIRST_FRAME_FALLBACK_MS)
+        }
+    }
+
+    private var auxPreloadEnabled = false
+    /** 5 路首帧预渲染池，按切集方向链式准备 +1/+2/+3/+4/-1 的第 0 帧。 */
+    private val auxSlots = ArrayList<PreloadSlot>(AUX_SLOT_COUNT)
+    /** 已播暂停实例池（key=episodeKey）：容量 [SHARE_POOL_MAX]，回切命中直接 resume。 */
+    private val sharePool = LinkedHashMap<String, SharedMain>(SHARE_POOL_MAX)
+    /** 最近一次切集方向：+1 向下集，-1 向上集；备路按方向取 E±1。 */
+    private var auxDirection = 1
+    /** 主路首帧前 300ms 的门控任务是否已排期，避免重复 postDelayed。 */
+    private var firstFrameGatePosted = false
+    /** 本集 prepare 起始时刻（elapsedRealtime），用于官方同款首帧前 300ms 预渲染门控。 */
+    private var mainPrepareAt = 0L
+    /** 300ms 首帧门控只在会话首次冷起播生效一次；之后切集不再拖 300ms，否则连切备路永远追不上。 */
+    private var auxColdGateUsed = false
+    /** 离屏 SurfaceView 宿主：备路未被 Pager 页面承载时挂在窗口上，保证能真实渲染首帧。 */
+    private var auxSurfaceHost: FrameLayout? = null
 
     /**
      * 错误归属，界面据此给不同的补救动作：
@@ -438,6 +613,78 @@ class PlayerSession(
     private data class PreparedStream(val video: RemoteVideo, val quality: String, val greenDowngraded: Boolean = false)
 
     /**
+     * 第二层相邻集预渲染槽（对齐官方红果 PlayerHandlerExt 的 f/g 主备与 ShortPlayerSharePool
+     * 语义）：每槽常驻一个独立 ExoPlayer（静音、暂停、只预渲染到首帧并绑定在 Pager 邻页上）。
+     * 切到相邻集时与主播放器互换角色：晋升的槽变主并直接起播，旧主路（含缓冲/进度）降为回退槽，
+     * 另一侧槽复用去准备再下一个邻集——上下集往返都瞬时出画、不再重新解析与缓冲。
+     */
+    private class PreloadSlot(
+        val exo: ExoPlayer,
+        val loadControl: FastStartLoadControl,
+        /** 未绑定到 Pager 页面时使用的离屏 SurfaceView；挂在 decorView 上，保证能真实渲染首帧。 */
+        val offscreenView: SurfaceView? = null,
+    ) {
+        var episodeIndex: Int = -1
+        var episodeId: String = ""
+        var remote: RemoteVideo? = null
+        var qualityLabel: String = ""
+        var greenDowngraded: Boolean = false
+        var failed: Boolean = false
+        var generation: Int = 0
+        var job: Job? = null
+        /** 当前视频输出是否正绑在离屏 SurfaceView 上（页面绑定时为 false）。 */
+        var offscreenActive: Boolean = false
+    }
+
+    /** 已播暂停实例（对齐官方 ShortPlayerSharePool 的 s35/c）：保留解码器与缓冲，回切 pull + resume。 */
+    private class SharedMain(
+        val exo: ExoPlayer,
+        val loadControl: FastStartLoadControl,
+        val remote: RemoteVideo,
+        val episodeIndex: Int,
+        val qualityLabel: String,
+        val greenDowngraded: Boolean,
+    )
+
+    /**
+     * 邻集预解析缓存（借鉴 MyDouyin 的 prefetched session 缓存）：
+     * 提前把 index±1 之外更远的集也解析并预热首块字节，连续快速切集时槽位直接接管、不现解析。
+     * 所有权一次性移交（取出即从缓存移除），避免同一 RemoteVideo 被主路与槽位同时使用。
+     */
+    private class CachedPrepared(
+        val index: Int,
+        val prepared: PreparedStream,
+        val atElapsedMs: Long,
+    )
+
+    /** 单飞中的深度预取解析任务：同一集只解析一次，槽位/主路切过去时可直接等它完成。 */
+    private class PrefetchFlight(val index: Int, val job: Job)
+
+    private val auxPreparedCacheLock = Any()
+    private val auxPreparedCache = LinkedHashMap<String, CachedPrepared>(8, 0.75f, true)
+    private val auxPrefetchJobs = HashMap<String, PrefetchFlight>()
+    private var auxLookaheadJob: Job? = null
+    private var auxCacheGeneration = 0
+    /** 延迟启动主路后台预读的待执行任务：连续快切时不先把 8~32MB 预读拉起来抢邻集首块带宽。 */
+    private var pendingWidenAhead: Runnable? = null
+    /** 首帧后延迟切回稳态大缓冲（15s/30s）的待执行任务：快切期间只留在轻缓冲档。 */
+    private var pendingSteadyBuffer: Runnable? = null
+
+    /**
+     * 协程被取消时立刻关闭正在准备/下载的流。
+     * 协程 cancel 打断不了 `withContext(Dispatchers.IO)` 里的阻塞 Range 下载：
+     * 不主动 close 的话，已经切走/作废的那一集首块会继续下到 512KB，
+     * 弱网下和新集的请求对半分带宽（日志里被取消的 34 集仍下了 19.5s）。
+     */
+    @OptIn(kotlinx.coroutines.InternalCoroutinesApi::class)
+    private fun Job?.abortRemoteOnCancel(slot: AtomicReference<RemoteVideo?>) {
+        if (this == null) return
+        invokeOnCompletion(onCancelling = true, invokeImmediately = true) { cause ->
+            if (cause != null) slot.get()?.let { runCatching { it.close() } }
+        }
+    }
+
+    /**
      * 预载流的后台预读窗口：按当前正在播的码率估算「目标秒数」需要的字节，
      * 低码率保底 8MB、高码率封顶 32MB。同剧同档，当前集码率可代表下一集。
      */
@@ -466,6 +713,12 @@ class PlayerSession(
         avoidUrl: String? = null,
         /** 后台预读窗口字节数；仅预载流关心，主播放流用默认值即可（其预读由 exo 播放驱动）。 */
         aheadBytes: Long = PRELOAD_AHEAD_DEFAULT_BYTES,
+        /** 首块短读上限；邻槽/深集预取只需要首帧，传更小的值可显著缩短弱网首块耗时。 */
+        firstChunkBytes: Int? = null,
+        /** 协程取消检查：阻塞下载无法被协程取消打断，解析/准备前后各查一次，取消即关流放弃。 */
+        cancelCheck: () -> Boolean = { false },
+        /** RemoteVideo 创建即回调，供调用方在协程被取消时立即 close，打断在途的阻塞 IO。 */
+        onVideoCreated: (RemoteVideo) -> Unit = {},
     ): PreparedStream {
         val startedAt = SystemClock.elapsedRealtime()
         val requestedQuality = qualityHint ?: effectiveQuality
@@ -502,7 +755,7 @@ class PlayerSession(
                 runCatching { localVideo.close() }
                 PlaybackDiagnostics.event("STREAM_OFFLINE_FALLBACK", failure.toString(), mapOf("episodeId" to episodeId))
                 downloadManager.removeByPath(localCached, deleteFile = true)
-                createPreparedStream(client, episodeId, notifyOnFallback, qualityHint, allowGreenDowngrade, primaryPlayback, avoidUrl)
+                createPreparedStream(client, episodeId, notifyOnFallback, qualityHint, allowGreenDowngrade, primaryPlayback, avoidUrl, aheadBytes, firstChunkBytes, cancelCheck, onVideoCreated)
             }
         }
 
@@ -536,13 +789,39 @@ class PlayerSession(
             ))
             throw failure
         }
-        val video = RemoteVideo(client, info, aheadBytes = aheadBytes)
+        val video = if (isTvDevice()) {
+            // TV 端恢复正式版取流：512KB 整块首块与后续块，无 64KB 小块续取（远端同款行为）。
+            RemoteVideo(
+                client, info,
+                firstChunkBytes = firstChunkBytes ?: 512 * 1024,
+                earlyChunkBytes = 512 * 1024,
+                aheadBytes = aheadBytes,
+            )
+        } else {
+            RemoteVideo(
+                client, info,
+                firstChunkBytes = firstChunkBytes ?: mainFirstChunkBytes(),
+                aheadBytes = aheadBytes,
+            )
+        }
+        onVideoCreated(video)
+        if (cancelCheck()) {
+            runCatching { video.close() }
+            throw java.util.concurrent.CancellationException("预取已取消")
+        }
         return try {
             PlaybackDiagnostics.event("STREAM_RESOLVED", "stream address resolved", mapOf(
                 "episodeId" to episodeId, "quality" to info.quality,
                 "resolveElapsedMs" to (SystemClock.elapsedRealtime() - startedAt),
             ))
+            val prepareStartedAt = SystemClock.elapsedRealtime()
             video.prepare()
+            if (cancelCheck()) {
+                runCatching { video.close() }
+                throw java.util.concurrent.CancellationException("预取已取消")
+            }
+            val prepareElapsed = SystemClock.elapsedRealtime() - prepareStartedAt
+            if (prepareElapsed > AUX_SLOW_FIRST_CHUNK_MS) slowFirstChunkAt = SystemClock.elapsedRealtime()
             PlaybackDiagnostics.event("STREAM_PREPARED", "RemoteVideo prepared", mapOf(
                 "episodeId" to episodeId, "quality" to info.quality,
                 "totalElapsedMs" to (SystemClock.elapsedRealtime() - startedAt),
@@ -573,7 +852,8 @@ class PlayerSession(
                         client, episodeId, notifyOnFallback,
                         qualityHint = next, allowGreenDowngrade = false,
                         primaryPlayback = primaryPlayback, avoidUrl = avoidUrl,
-                        aheadBytes = aheadBytes,
+                        aheadBytes = aheadBytes, firstChunkBytes = firstChunkBytes,
+                        cancelCheck = cancelCheck, onVideoCreated = onVideoCreated,
                     ).copy(greenDowngraded = true) // 无论主播放/预载都标记，供预载流切上来恢复调试标志。
                 }
             }
@@ -787,6 +1067,10 @@ class PlayerSession(
 
     private val bandwidthMeter = androidx.media3.exoplayer.upstream.DefaultBandwidthMeter.Builder(context).build()
 
+    /** 最近一次首块准备实测超过阈值的时间点（uptimeMillis），用于识别弱网并收敛预取并发。 */
+    @Volatile
+    private var slowFirstChunkAt = 0L
+
     private fun mainListenerFor(owner: ExoPlayer): Player.Listener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
             if (released || owner !== player) return
@@ -807,10 +1091,15 @@ class PlayerSession(
                 "decoderMode" to if (softwareDecoderForced) "software" else "default",
             ))
             when (playbackState) {
-                Player.STATE_BUFFERING -> buffering = true
+                Player.STATE_BUFFERING -> {
+                    buffering = true
+                    // 已经出过首帧后的再次缓冲（典型是拉进度 seek）：绝不能沿用「正在切换第 N 集」。
+                    if (firstFrameReady) clearSwitchLoadingLabel()
+                }
                 Player.STATE_READY -> {
                     buffering = false
                     ready = true
+                    clearSwitchLoadingLabel()
                     // 首帧回调丢失兜底：READY 且视频轨已就绪、feed 画面层已绑定时撤掉封面。
                     // 放在 downgrading 等提前 return 之前，弱网/降档路径同样能救回画面。
                     promoteFirstFrameIfReady()
@@ -845,14 +1134,21 @@ class PlayerSession(
                     }
                     if (downgrading) return
                     startDanmaku()
-                    // 原版时机：当前集真正可播后才启动预载，避免和主播放抢带宽。
-                    queueNextEpisode(index)
-                    // 手机端同步预载上一集，让「上一集」也能像下一集一样从已预热的流直接起播；
-                    // TV 端克制，不额外开一路预读。
-                    if (com.hongguotv.nativeapp.DeviceFormDetector.detect(context) !=
-                        com.hongguotv.nativeapp.DeviceForm.TV
-                    ) {
-                        queuePreviousEpisode(index)
+                    // 第二层（aux 开启）用双向预渲染槽准备上下集（官方 g 预渲染 + 回退槽），
+                    // 不再走单播放器 playlist 预载；未进入第二层时保持原逻辑。
+                    if (auxPreloadEnabled) {
+                        refreshPagePlayers()
+                        ensureAuxAround(index)
+                    } else {
+                        // 原版时机：当前集真正可播后才启动预载，避免和主播放抢带宽。
+                        queueNextEpisode(index)
+                        // 手机端同步预载上一集，让「上一集」也能像下一集一样从已预热的流直接起播；
+                        // TV 端克制，不额外开一路预读。
+                        if (com.hongguotv.nativeapp.DeviceFormDetector.detect(context) !=
+                            com.hongguotv.nativeapp.DeviceForm.TV
+                        ) {
+                            queuePreviousEpisode(index)
+                        }
                     }
                 }
                 Player.STATE_ENDED -> {
@@ -1087,14 +1383,38 @@ class PlayerSession(
         /** 首帧真正出画：记录渲染事实，与诊断事件同源。 */
         override fun onRenderedFirstFrame() {
             if (released || owner !== player) return
+            // 只接受「当前正在播的这一集」渲染出的首帧：切剧/切集时旧 MediaItem 的迟到回调
+            // 不能把新一轮的 firstFrameReady 抢跑置位（旧画面会先于新画面被放出来）。
+            val renderedMediaId = owner.currentMediaItem?.mediaId
+            val expectedMediaId = episodes.getOrNull(index)
+            if (renderedMediaId == null || renderedMediaId != expectedMediaId) return
             // 首帧真正出画：记录渲染事实，与诊断事件同源。
+            firstFrameSettleAt = 0L
+            lastVideoFrameAtMs = SystemClock.elapsedRealtime()
             firstFrameReady = true
-            loadControl.endFastStart()
+            if (!firstFrameEverRendered) {
+                firstFrameEverRendered = true
+                // 第一层首帧已出画：放行被闸门挂起的后台 JS（详情/弹幕/账号/剧内预热）。
+                // 第二层会立刻启动首帧池，后台 JS（preloadVideos/弹幕/账号/目录）延后 800ms
+                // 再放行，先把 JS 运行时与弱网出口让给邻槽的交互取流与首块。
+                JsFirstFrameGate.open(if (auxPreloadEnabled) 800L else 0L)
+            }
+            renderedFirstFrame[owner] = true
+            markPageFrame(owner)
+            // 首帧后先留在轻缓冲档（4s/8s）：若用户马上又划走，主路不会趁机拉满 30s（~1.7MB）
+            // 把邻集 512KB 首块挤到十几秒；稳定停留后再由 scheduleSteadyBuffer 切回稳态大缓冲。
+            // TV 端恢复正式版语义：首帧后立即切稳态大缓冲（远端同款）。
+            if (isTvDevice()) loadControl.endFastStart() else loadControl.beginLite()
+            scheduleSteadyBuffer(owner, index)
             PlaybackDiagnostics.event("FIRST_FRAME_RENDERED", "main player rendered first frame", mapOf(
                 "episodeIndex" to index, "positionMs" to owner.currentPosition,
                 "video" to "${owner.videoFormat?.width ?: 0}x${owner.videoFormat?.height ?: 0}",
                 "mime" to owner.videoFormat?.sampleMimeType, "codecs" to owner.videoFormat?.codecs,
             ))
+            // 强弱网统一：首帧前 aux 池完全让路；首帧出画后立刻启动 +1 链式首帧池。
+            if (auxPreloadEnabled) {
+                ensureAuxAround(index)
+            }
         }
     }
 
@@ -1105,6 +1425,13 @@ class PlayerSession(
             if (level >= TRIM_MEMORY_RUNNING_CRITICAL_LEVEL) {
                 // 预热槽是纯锦上添花，系统吃紧时第一时间让出解码器与内存给主画面。
                 FeedWarmupHolder.releaseAll()
+                if (auxPreloadEnabled) {
+                    // 邻集预渲染同样让出解码器与内存；下次主路 READY 会自动再建。
+                    clearAllAuxSlots()
+                    clearAuxPreparedCache()
+                    clearSharePool()
+                    refreshPagePlayers()
+                }
             }
         }
 
@@ -1112,6 +1439,12 @@ class PlayerSession(
         override fun onLowMemory() {
             PlaybackDiagnostics.event("LOW_MEMORY", "onLowMemory", mapOf("episodeIndex" to index))
             FeedWarmupHolder.releaseAll()
+            if (auxPreloadEnabled) {
+                clearAllAuxSlots()
+                clearAuxPreparedCache()
+                clearSharePool()
+                refreshPagePlayers()
+            }
         }
 
         override fun onConfigurationChanged(newConfig: Configuration) = Unit
@@ -1222,6 +1555,8 @@ class PlayerSession(
     private fun buildPlayer(): Boolean {
         var created: ExoPlayer? = null
         return try {
+            // 主播放器每次重建都换一份独立的 LoadControl（主备互换后 loadControl 可能指向辅助路）。
+            loadControl = FastStartLoadControl()
             val exo = ExoPlayer.Builder(context)
                 // 主播放器原来没开解码器回退：硬解初始化一失败就直接整集报废。
                 .waitForSlowCodecRelease(context)
@@ -1245,6 +1580,7 @@ class PlayerSession(
             applyPlaylistPolicy(exo)
             val listener = mainListenerFor(exo)
             exo.addListener(listener)
+            exo.addListener(firstFrameObserverFor(exo))
             attachDecoderWatch(exo)
             player = exo
             activeMainListener = listener
@@ -1252,6 +1588,7 @@ class PlayerSession(
             // 否则画面层仍挂着已释放的旧 ExoPlayer —— 新实例有声音，画面却永远不动/定格封面。
             feedSurfaceView?.let { view -> if (view.player !== exo) view.player = exo }
             playerView?.let { view -> if (view.player !== exo) view.player = exo }
+            if (auxPreloadEnabled) refreshPagePlayers()
             true
         } catch (problem: Exception) {
             created?.let { runCatching { it.release() } }
@@ -1395,6 +1732,7 @@ class PlayerSession(
         qualityOverride = next
         // 不设 autoDowngraded：那是解码器降档的专用锁（downgradeFor 拦截 + 软解判断）。
         // 绿屏降档只动 nonAlignedDowngraded，后续若真遇解码错误仍可正常走降档阶梯，不被锁死。
+        if (auxPreloadEnabled) resetAuxForNavigate()
         queueJob?.cancel()
         discardQueue()
         activeMainListener?.let { listener -> runCatching { player?.removeListener(listener) } }
@@ -1402,6 +1740,11 @@ class PlayerSession(
         runCatching { playerView?.player = null }
         runCatching { player?.release() }
         player = null
+        // 第二层页面不能再挂着已释放的主播放器；清空映射，等 buildPlayer + prepare 后重绑。
+        if (auxPreloadEnabled) {
+            detachPageViews()
+            pagePlayers.clear()
+        }
         error = null
         buffering = true
         ready = false
@@ -1440,6 +1783,7 @@ class PlayerSession(
 
     private fun rebuildForDecoderIssue(softwareOnly: Boolean) {
         if (released) return
+        if (auxPreloadEnabled) resetAuxForNavigate()
         val resumeAt = runCatching { player?.currentPosition ?: position }.getOrDefault(position)
         val target = index
         val token = ++recoveryToken
@@ -1455,6 +1799,11 @@ class PlayerSession(
         detachDecoderWatch()
         runCatching { player?.release() }
         player = null
+        // 第二层页面不能再挂着已释放的主播放器；清空映射，等 buildPlayer + prepare 后重绑。
+        if (auxPreloadEnabled) {
+            detachPageViews()
+            pagePlayers.clear()
+        }
         error = null
         buffering = true
         loadingLabel = "正在切换到兼容解码"
@@ -1488,6 +1837,7 @@ class PlayerSession(
         ready = false
         position = atMs.coerceAtLeast(0L)
         loadingLabel = "正在恢复播放"
+        if (auxPreloadEnabled) resetAuxForNavigate()
         runCatching {
             exo.stop()
             exo.clearMediaItems()
@@ -1532,8 +1882,9 @@ class PlayerSession(
         view.translationX = 0f
         if (view.player !== player) view.player = player
         // 会话可能先于画面视图创建：视图加入后补一次下一集预载。
+        // 第二层启用 aux 首帧池时由邻槽负责预热，不要再起单播放器 playlist 预载抢带宽/解码器。
         view.post {
-            if (released || !ready) return@post
+            if (released || !ready || auxPreloadEnabled) return@post
             if (queuedIndex == -1) queueNextEpisode(index, force = true)
         }
     }
@@ -1541,6 +1892,66 @@ class PlayerSession(
     fun detachPlayerView(view: PlayerView) {
         PlaybackDiagnostics.event("SURFACE_DETACH", "matches=${playerView === view}", mapOf("episodeIndex" to index))
         if (playerView === view) playerView = null
+    }
+
+    /**
+     * 第二层单集页登记自己的 PlayerView，并按 [pagePlayers] 绑定当前应显示的播放器。
+     * 由 MobileEpisodeVideoPage 的 AndroidView.update 调用（Compose 读到 SnapshotStateMap 变化会重跑）。
+     * 首次组合时 DisposableEffect 可能还没打开预渲染，为当前页直接回退绑主播放器，避免进第二层闪黑。
+     */
+    fun bindPageView(page: Int, view: PlayerView) {
+        val previous = pageViews.put(page, view)
+        if (previous != null && previous !== view) {
+            runCatching { if (previous.player === pagePlayers[page]) previous.player = null }
+        }
+        var exo = pagePlayers[page]
+        if (exo == null && page == index) {
+            // 仅主播放器确实处于可出画状态时回退；切集取流中的 IDLE 旧主不能绑，否则会闪旧画面。
+            val main = player
+            if (main != null && main.playbackState != Player.STATE_IDLE) exo = main
+        }
+        if (exo != null && hasRenderedFirstFrame(exo)) pageShownFrame[page] = true
+        if (exo != null && view.player !== exo) {
+            runCatching { view.player = exo }
+            val slot = auxSlots.firstOrNull { it.exo === exo }
+            if (slot != null) {
+                slot.offscreenActive = false
+                // 预取槽刚从离屏 SurfaceView 切到页面 SurfaceView：暂停态主动重绘当前帧，
+                // 否则新 Surface 上没有内容，会停在黑屏/旧帧。
+                if (exo !== player && exo.playbackState == Player.STATE_READY) {
+                    runCatching { exo.seekTo(exo.currentPosition) }
+                }
+            }
+        }
+    }
+
+    fun unbindPageView(page: Int, view: PlayerView) {
+        if (pageViews[page] === view) pageViews.remove(page)
+        pageShownFrame.remove(page)
+        val exo = view.player
+        runCatching { if (exo != null) view.player = null }
+        // 页面回收后把槽的 Surface 归还到离屏 SurfaceView，保证还能保帧/继续预热。
+        if (exo != null) {
+            val slot = auxSlots.firstOrNull { it.exo === exo }
+            if (slot != null && pageViews.values.none { it.player === slot.exo }) {
+                attachSlotOffscreen(slot)
+            }
+        }
+    }
+
+    /** 把槽的视频输出挂回离屏 SurfaceView（仅在它没被任何页面 PlayerView 承载时）。 */
+    private fun attachSlotOffscreen(slot: PreloadSlot) {
+        val view = slot.offscreenView ?: return
+        if (slot.offscreenActive) return
+        runCatching { slot.exo.setVideoSurfaceView(view) }
+        slot.offscreenActive = true
+    }
+
+    /** 解除所有已登记页面与播放器的绑定（不改 pagePlayers，供刷新映射/销毁前先摘 surface）。 */
+    private fun detachPageViews() {
+        pageViews.values.forEach { view ->
+            runCatching { if (view.player != null) view.player = null }
+        }
     }
 
     /**
@@ -1612,20 +2023,43 @@ class PlayerSession(
         val exo = player ?: return
         // 画面层仍绑在旧实例上时不能置位（否则撤掉封面只露出黑屏/旧画面）。
         if (feedSurfaceView?.player !== exo) return
+        // 当前媒体项必须就是本轮准备的那一集：切剧 clearMediaItems 后、新集 attach 前，
+        // 旧剧的 videoFormat / READY 都可能还没清干净，不能拿它们给新页放行。
+        val expectedMediaId = episodes.getOrNull(index) ?: return
+        if (exo.currentMediaItem?.mediaId != expectedMediaId) return
         val hasVideo = exo.videoFormat != null ||
             (exo.videoSize.width > 0 && exo.videoSize.height > 0) ||
             runCatching { exo.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO) }.getOrDefault(false)
-        if (hasVideo &&
-            (exo.playbackState == Player.STATE_READY || exo.isPlaying)
-        ) {
-            firstFrameReady = true
-            loadControl.endFastStart()
-            PlaybackDiagnostics.event(
-                "FEED_FIRST_FRAME_FALLBACK",
-                "promote firstFrameReady on READY+videoFormat (onRenderedFirstFrame lost)",
-                mapOf("episodeIndex" to index, "positionMs" to exo.currentPosition),
-            )
+        if (!hasVideo || !(exo.playbackState == Player.STATE_READY || exo.isPlaying)) {
+            // 尚未进入可出画状态：清掉旧计时，等下一次 READY/心跳重新开始计。
+            firstFrameSettleAt = 0L
+            return
         }
+        // READY 只代表媒体可播，不代表首帧已经提交到 TextureView（通常早一个渲染周期）。
+        // 先观察到首次 READY/在播，再等一段渲染宽限；期间 onRenderedFirstFrame 正常到达会
+        // 直接置位，兜底不会抢跑，也就不会把上一部剧的残留画面先放出来。
+        val now = SystemClock.elapsedRealtime()
+        if (firstFrameSettleAt == 0L) {
+            firstFrameSettleAt = now
+            return
+        }
+        if (now - firstFrameSettleAt < FEED_FIRST_FRAME_FALLBACK_MS) return
+        firstFrameReady = true
+        if (!firstFrameEverRendered) {
+            firstFrameEverRendered = true
+            JsFirstFrameGate.open()
+        }
+        renderedFirstFrame[exo] = true
+        markPageFrame(exo)
+        // TV 端恢复正式版语义：首帧后立即切稳态大缓冲（远端同款）。
+        if (isTvDevice()) loadControl.endFastStart() else loadControl.beginLite()
+        scheduleSteadyBuffer(exo, index)
+        PlaybackDiagnostics.event(
+            "FEED_FIRST_FRAME_FALLBACK",
+            "promote firstFrameReady on READY+videoFormat (onRenderedFirstFrame lost)",
+            mapOf("episodeIndex" to index, "positionMs" to exo.currentPosition),
+        )
+        if (auxPreloadEnabled) ensureAuxAround(index)
     }
 
     private fun friendlyError(error: PlaybackException): String {
@@ -1645,20 +2079,38 @@ class PlayerSession(
     fun prepare(targetIndex: Int, startMs: Long) {
         if (released) return
         if (targetIndex !in episodes.indices) return
+        // 帧停滞看门狗按「当前集」计时：新一轮 prepare 必须先清零旧集最后一帧时间戳，
+        // 否则旧集帧时间戳留到新集 READY 后，会立刻被判成「静默十几秒」→ seek → 重建，
+        // 强网正常切集也会被误杀（18:23 日志 12s 静默后 VIDEO_STALL_ESCALATE 即此）。
+        resetFrameStall()
+        // 即将换集：取消尚未执行的延迟扩预读，旧流立刻停预读，避免继续抢新集带宽。
+        pendingWidenAhead?.let { mainHandler.removeCallbacks(it) }
+        pendingWidenAhead = null
+        pendingSteadyBuffer?.let { mainHandler.removeCallbacks(it) }
+        pendingSteadyBuffer = null
+        // TV 端恢复正式版：旧流不做主动停预读（延迟退役 close 时自然停止，远端同款）。
+        if (!isTvDevice()) remote?.let { runCatching { it.pauseAhead() } }
         // 起播优先：压制后台弹幕预热，把 JS runtime 并发让给取流与首帧。
         DanmakuCache.notePlaybackStarted()
+        // 冷起播第一层首帧前挂起所有后台 JS（详情/弹幕/账号/目录/剧内预热），
+        // 让首集 resolveMedia 独占弱网带宽；首帧出画后立即放行，连切不再触发。
+        // TV 端恢复正式版：不开首帧门禁（远端无此机制），后台 JS 一律正常调度。
+        if (!isTvDevice() && !firstFrameEverRendered && startMs == 0L) JsFirstFrameGate.hold()
         // 新一轮准备重置首帧状态：递增 generation、归零 ready，保证首帧事件与当前剧/集对应。
         firstFrameGeneration += 1
         firstFrameReady = false
+        firstFrameSettleAt = 0L
+        mainPrepareAt = SystemClock.elapsedRealtime()
+        firstFrameGatePosted = false
         // 剧内 5 集批地址预热前移到起播之前（不阻塞本次取流，全部走 JsPriority.BACKGROUND）：
         // 之前放在 STATE_READY 之后再 delay 350ms，晚于 queueNextEpisode 的第 2 集现场解析，
         // 导致起播后马上点下一集仍要现跑 resolveMedia。暗场共享会话由 warmImmersiveNeighbors 负责。
-        if (!startupMode || !singleViewMode) {
-            val key = "${series.id}|$targetIndex|${episodes.getOrNull(targetIndex).orEmpty()}"
-            if (key != upcomingWarmKey) {
-                upcomingWarmKey = key
-                onEpisodeReady?.invoke(series.id, episodes, targetIndex)
-            }
+        // 第二层（含从暗场首页进来的共享会话）必须补后续集地址预热：
+        // 共享会话是 startupMode+singleViewMode，以前这里直接把预热跳过了，连切只能靠
+        // 单路邻槽现场解析；auxPreloadEnabled 为 true 时不再跳过。
+        if (!startupMode || !singleViewMode || auxPreloadEnabled) {
+            // 第二层：先让邻槽/深集预取以交互优先级拿到单飞权，再发后台地址预热（见 scheduleEpisodeWarm）。
+            scheduleEpisodeWarm(targetIndex, if (auxPreloadEnabled) AUX_WARM_PRIORITY_DELAY_MS else 0L)
         }
         PlaybackDiagnostics.event("PREPARE_BEGIN", "prepare target=${targetIndex + 1}", mapOf(
             "fromIndex" to index, "targetIndex" to targetIndex, "startMs" to startMs,
@@ -1672,18 +2124,51 @@ class PlayerSession(
         loadGeneration += 1
         loadJob?.cancel()
         loadJob = null
+        // 强弱网统一：槽位刚挂上 MediaSource、首帧还没解出来时绝不能直接晋升：
+        // 17:19 弱网日志 8 次 AUX_PROMOTE 有 7 次 firstFrameReady=false、state=BUFFERING，
+        // 正是因为 AUX_READY 只代表开始拉首块、不代表首帧已出。先冻结旧主把带宽让给目标槽，
+        // 等真正解出首帧再主备互换，切过去直接出画（强网同样等，彻底 0 缓冲）。
+        if (startMs == 0L && auxPreloadEnabled &&
+            auxSlotAwaitingFirstFrame(targetIndex) &&
+            tryTakeOverPendingAux(targetIndex, startMs, awaitFirstFrame = true)
+        ) {
+            return
+        }
+        // 第二层相邻集预渲染命中（对齐官方 f/g 主备互换）：直接晋升预渲染槽，零取流零缓冲。
+        if (startMs == 0L && auxPreloadEnabled && tryPromotePreload(targetIndex)) {
+            return
+        }
+        // 回切命中已播池（上一集暂停实例）：pull + resume，零取流零缓冲。
+        if (startMs == 0L && auxPreloadEnabled && tryResumeShared(targetIndex, startMs)) {
+            return
+        }
+        // 极端连切：目标集的邻槽还在解析（尚未 setMediaSource）时接管等待，不取消重解析；
+        // 等槽把媒体源挂上后仍走主备互换（期间旧主暂停但保留画面）。
+        if (startMs == 0L && auxPreloadEnabled && tryTakeOverPendingAux(targetIndex, startMs)) {
+            return
+        }
         // 目标正是同一播放器 playlist 里预载好的下一集，直接前进，不重建。
         if (startMs == 0L && switchToQueued(targetIndex)) {
             loadControl.endFastStart()
             return
         }
+        prepareNormal(targetIndex, startMs)
+    }
+
+    /**
+     * 常规取流路径（非预渲染命中）：接管队列预载或读取邻集预解析缓存（没有则现解析）→ attach。
+     * 与顶层 [prepare] 拆开，便于预渲染槽等待路径在失败时回落到这里。
+     */
+    private fun prepareNormal(targetIndex: Int, startMs: Long) {
         switchingTo = -1
         // 用户抢先点下一集时，+1 的预载往往还在解析/建连中。接管这条在途预载，
         // 而不是 discardQueue 取消它再现场重解析一遍——后者正是「每集都要解析缓冲」的根因。
         val inflight = queueInFlight?.takeIf { queuePreparingIndex == targetIndex && it.isActive }
         if (inflight != null) queueInFlight = null
-        // 首帧优先小缓冲：切剧/手动切集先用 1s/2.5s 抢出第 0 帧，出画后恢复主档。
-        loadControl.beginFastStart()
+        // 完全首帧优先：切剧/手动切集首帧前 0 起播阈值、100ms/400ms，只等第 0 帧；
+        // onRenderedFirstFrame 出画后立即 beginLite() 边播边缓冲。
+        // TV 端恢复正式版语义：首帧前 fast 档、首帧后稳态档（远端同款）。
+        if (isTvDevice()) loadControl.beginFastStart() else loadControl.beginFirstFrame()
         val episodeId = episodes[targetIndex]
         // 消费待避让地址：仅当它属于本集时才用，防止切集后把上一集的死地址传给新集。
         // 走到这里说明不会走上面的 playlist 队列接管捷径，确实要重新取流。
@@ -1699,7 +2184,22 @@ class PlayerSession(
             errorKind = ""
         }
         if (index != targetIndex || duration > 0 || position > 0) saveLeavingEpisode(targetIndex)
+        val fromIndex = index
         index = targetIndex
+        // 非预渲染命中（跨集跳转/恢复/换清晰度）：超出首帧池覆盖范围的跳转才清空旧窗口。
+        // 连续快切（|Δ| <= 3）绝不能清：否则每集都从零重新解析，池里已出首帧的目标
+        // 和正在下载首块的槽被一并取消，永远追不上连切节奏。
+        if (auxPreloadEnabled) {
+            if (kotlin.math.abs(targetIndex - fromIndex) > AUX_SLOT_COUNT - 1) {
+                clearAllAuxSlots()
+                clearAuxPreparedCache()
+                clearSharePool()
+            }
+            // 旧主立刻要 stop/clear，先摘掉第二层各页面的 surface 绑定，避免新页闪出上一集尾帧
+            // （新集 attach 完成后再由 refreshPagePlayers 重新绑回主播放器）。
+            detachPageViews()
+            pagePlayers.clear()
+        }
         error = null
         buffering = true
         ready = false
@@ -1719,6 +2219,8 @@ class PlayerSession(
         }
         // clearMediaItems() 会异步释放 MediaSource/DataSource；旧 RemoteVideo 延迟退役，
         // 给正在退出的读取回调留出收尾窗口，避免切集瞬间把旧流强制 close。
+        // TV 端恢复正式版：旧流不做主动停预读（延迟退役 close 时自然停止，远端同款）。
+        if (!isTvDevice()) remote?.let { runCatching { it.pauseAhead() } }
         remote?.let(::releaseSoon)
         remote = null
         if (inflight != null) {
@@ -1734,17 +2236,55 @@ class PlayerSession(
         loadJob = scope.launch {
             // Retain ownership outside withContext: cancellation may win during dispatch back to Main.
             val pending = AtomicReference<PreparedStream?>(null)
+            val selfJob = coroutineContext[Job]
+            val creating = AtomicReference<RemoteVideo?>(null)
+            selfJob.abortRemoteOnCancel(creating)
             try {
+                // 邻集深度预取已解析并预热首块的流：主路切过去直接接管，不再现解析。
+                var cached = if (inflight == null) takeCachedPrepared(episodeId) else null
+                if (cached == null && inflight == null) {
+                    // 深度预取在途（地址已解析、首块正在下）：等它落缓存后直接接管，
+                    // 绝不另起一路重复下同一集的首块（日志里同集两次 STREAM_PREPARED 各下 512KB）。
+                    val flight = auxPrefetchJobs[auxCacheKey(episodeId)]?.takeIf {
+                        it.index == targetIndex && it.job.isActive
+                    }
+                    if (flight != null) {
+                        PlaybackDiagnostics.event("AUX_AWAIT_PREFETCH", "await in-flight deep prefetch for main", mapOf(
+                            "targetIndex" to targetIndex, "episodeId" to episodeId,
+                        ))
+                        flight.job.join()
+                        cached = takeCachedPrepared(episodeId)
+                    }
+                }
+                val ready = cached
+                if (ready != null) pending.set(ready)
                 val result = withContext(Dispatchers.IO) {
                     runCatching {
                         if (inflight != null) {
                             PlaybackDiagnostics.event("QUEUE_TAKEOVER", "await inflight next-episode preload", mapOf("targetIndex" to targetIndex))
                             inflight.await()
+                        } else if (ready != null) {
+                            PlaybackDiagnostics.event("STREAM_CACHE_HIT", "take prefetched neighbor stream", mapOf(
+                                "targetIndex" to targetIndex, "episodeId" to episodeId,
+                            ))
+                            ready
                         } else {
-                            createPreparedStream(repository.http, episodeId, primaryPlayback = true, avoidUrl = avoidForThis)
-                        }.also(pending::set)
+                            createPreparedStream(
+                                repository.http, episodeId, primaryPlayback = true, avoidUrl = avoidForThis,
+                                cancelCheck = { selfJob?.isActive == false },
+                                onVideoCreated = { creating.set(it) },
+                            )
+                        }
+                    }.also { r ->
+                        val used = r.getOrNull()
+                        val previous = pending.getAndSet(used)
+                        if (previous != null && previous !== used) {
+                            runCatching { previous.video.close() }
+                        }
                     }
                 }
+                // 结果所有权已交给 pending/remote，取消保护不再代管，避免误关正在播放的流。
+                creating.set(null)
                 if (released || loadGeneration != requestGeneration) return@launch
                 result.onSuccess { preparedStream ->
                     qualityLabel = preparedStream.quality
@@ -1760,6 +2300,11 @@ class PlayerSession(
                     remote = preparedStream.video
                     pending.compareAndSet(preparedStream, null)
                     attach(preparedStream.video, targetIndex, startMs)
+                    // 深度预取只预读了首块；成为主路并稳定播放后再扩预读，避免连续切集时抢邻集首块带宽。
+                    // TV 端恢复正式版：预读窗口保持创建时的固定值，不动态扩窗（远端无 widen）。
+                    if (!isTvDevice() && ready != null && preparedStream.video === ready.video) {
+                        scheduleWidenAhead(player, targetIndex, preparedStream.video)
+                    }
                 }.onFailure { failure ->
                     val message = failure.message.orEmpty()
                     val fatal = message.contains("不支持", true) || message.contains("解码", true) ||
@@ -1814,6 +2359,8 @@ class PlayerSession(
             return
         }
         try {
+            renderedFirstFrame.remove(exo)
+            resetFrameStall()
             exo.setMediaSource(episodeSource(episodes[targetIndex], prepared))
             if (startMs > 0L) exo.seekTo(startMs)
             exo.prepare()
@@ -1821,6 +2368,13 @@ class PlayerSession(
             exo.playWhenReady = allowAutoPlay()
             exo.setPlaybackSpeed(speed)
             loadingLabel = ""
+            // 普通取流 attach 完成：第二层当前页重新绑回主播放器（预渲染未命中路径的页面恢复）。
+            // 与 MyDouyin 在 session 解析完成后立刻 prefetchNext 一致：主路一挂上 MediaSource
+            // 就马上启动邻集预渲染与更远集预解析，不等主路 READY。
+            if (auxPreloadEnabled) {
+                refreshPagePlayers()
+                ensureAuxAround(targetIndex)
+            }
         } catch (problem: Exception) {
             // MediaSource/Player 可能在切页或重建边界失效；把异常收敛到播放错误状态，
             // 不让 IllegalStateException 从主线程直接导致应用闪退。
@@ -1838,6 +2392,1164 @@ class PlayerSession(
             error = "播放器准备失败：${problem.message ?: problem::class.java.simpleName}"
             PlayerLog.error("attach 失败：${problem::class.java.simpleName}: ${problem.message}")
         }
+    }
+
+    // ------------------------------------------------------------ 第二层相邻集预渲染
+
+    /** 触发剧内后续集地址预热；同一集只触发一次，避免每次重组/刷新重复下发。 */
+    private fun notifyEpisodeWarm(targetIndex: Int) {
+        val callback = onEpisodeReady ?: return
+        if (targetIndex !in episodes.indices) return
+        val key = "${series.id}|$targetIndex|${episodes.getOrNull(targetIndex).orEmpty()}"
+        if (key == upcomingWarmKey) return
+        upcomingWarmKey = key
+        callback(series.id, episodes, targetIndex)
+    }
+
+    /**
+     * 第二层延迟发后台地址预热：等邻槽/深集预取的交互调用先占住同集单飞，
+     * 避免后台 prefetch 抢先成为在途调用、把邻槽解析拖进 BACKGROUND 队列。
+     */
+    private fun scheduleEpisodeWarm(targetIndex: Int, delayMs: Long) {
+        if (delayMs <= 0L) {
+            notifyEpisodeWarm(targetIndex)
+            return
+        }
+        mainHandler.postDelayed({
+            if (!released && index == targetIndex) notifyEpisodeWarm(targetIndex)
+        }, delayMs)
+    }
+
+    /**
+     * 开关第二层相邻集预渲染（由 MobileEpisodePager 的 DisposableEffect 驱动）。
+     * 开启后维持 index-1、index+1 两个常驻预渲染槽；关闭只清内容与页面映射、保留实例复用。
+     */
+    fun setAuxPreloadEnabled(enabled: Boolean) {
+        if (released) return
+        if (auxPreloadEnabled == enabled) {
+            if (enabled) {
+                ensureAuxAround(index)
+                scheduleEpisodeWarm(index, AUX_WARM_PRIORITY_DELAY_MS)
+            }
+            return
+        }
+        auxPreloadEnabled = enabled
+        PlaybackDiagnostics.event("AUX_TOGGLE", "aux preload enabled=$enabled", mapOf("episodeIndex" to index))
+        if (enabled) {
+            // 第二层切换全部走预渲染槽：第一层遗留的单播放器 playlist 队列（可能已追加下一集）
+            // 不能直接丢掉——如果它正在预载下一集，把在途结果转交邻集缓存，避免切过去又要
+            // 重新解析/下载一遍（之前正是这里把已经起跑的下一集作废，造成连切第一下必卡）。
+            if (!handoffQueueToAux()) discardQueue()
+            // 先让邻槽/深集预取以交互优先级起跑（单飞占位），再发后续集地址预热：
+            // 顺序反了的话地址预热会先抢到同集的单飞权并以 BACKGROUND 排进 JS 闸门，
+            // 邻槽只能等它慢解析（日志里暖机窗口在进第二层瞬间发 5 个后台 resolveMedia）。
+            ensureAuxAround(index)
+            scheduleEpisodeWarm(index, AUX_WARM_PRIORITY_DELAY_MS)
+        } else {
+            clearAllAuxSlots()
+            clearAuxPreparedCache()
+            clearSharePool()
+            // 退出第二层先把页面 surface 摘下再清映射，避免离开动画期间残留上一帧。
+            refreshPagePlayers()
+            // 回到第一层恢复单播放器 playlist 预载（主路此时已就绪，不会再触发 STATE_READY）。
+            if (ready && error == null) {
+                queueNextEpisode(index)
+                if (com.hongguotv.nativeapp.DeviceFormDetector.detect(context) !=
+                    com.hongguotv.nativeapp.DeviceForm.TV
+                ) {
+                    queuePreviousEpisode(index)
+                }
+            }
+        }
+    }
+
+    /**
+     * 5 路首帧预渲染池窗口：按最近切集方向排布顺向 +1/+2/+3/+4，再补逆向 -1。
+     * 顺序即优先级：链式模式下先出 +1 首帧，再依次 +2 → +3 → +4 → -1，
+     * 连续快切前 5 下都能命中已出画实例，且任意时刻只有一路在下载首块。
+     */
+    /**
+     * TV 端行为分流判定。必须是无委托的即时计算（结果缓存在私有 companion object）：
+     * 冷启动会在 PlayerSession 构造期间直接起播首集（<init> → prepare → 本判定），
+     * 实例 `by lazy` 的委托字段在构造期尚未赋值，访问即 NPE（08:31 崩溃根因）。
+     */
+    private fun isTvDevice(): Boolean {
+        cachedTvDevice?.let { return it }
+        val tv = runCatching {
+            com.hongguotv.nativeapp.DeviceFormDetector.detect(context) ==
+                com.hongguotv.nativeapp.DeviceForm.TV
+        }.getOrDefault(false)
+        cachedTvDevice = tv
+        return tv
+    }
+
+    /** TV 端按硬件声明解码实例数推算的槽位上限（首次探测后缓存，避免切集瞬间 format 未到导致抖动）。 */
+    private var tvAuxSlotLimitCache = -1
+
+    /**
+     * 当前设备允许同时持有的首帧预渲染槽数。
+     *
+     * 手机沿用 5 路统一并发；电视端很多盒子只声明 1~2 路硬解，主路之外再开太多会抢走
+     * 主解码器（严重时 native abort），所以按「系统声明实例数 - 主路 1 路」保守收敛。
+     * 主路真实分辨率/编码还没拿到（冷起播瞬间）时先返回 0，等首帧出画后再启动邻槽。
+     */
+    private fun auxSlotLimit(): Int {
+        if (!isTvDevice()) return AUX_SLOT_COUNT
+        // 已探测过「设备不支持并发」或邻槽解码失败降级过的，本次会话不再开启（避免反复抢主路解码器）。
+        if (tvAuxSlotLimitCache == 0) return 0
+        val format = player?.videoFormat
+        if (format != null && format.width >= 16 && format.height >= 16) {
+            val max = DecoderCapacity.maxInstances(
+                format.sampleMimeType, format.width, format.height,
+            )
+            tvAuxSlotLimitCache = (max - 1).coerceIn(0, AUX_SLOT_COUNT)
+        }
+        return tvAuxSlotLimitCache.coerceAtLeast(0)
+    }
+
+    private fun auxWindow(center: Int): List<Int> {
+        val limit = auxSlotLimit()
+        if (limit <= 0) return emptyList()
+        val dir = auxDirection
+        val ordered = listOf(
+            center + dir, center + 2 * dir, center + 3 * dir, center + 4 * dir, center - dir,
+        )
+        return LinkedHashSet(ordered.filter { it in episodes.indices }).toList().take(limit)
+    }
+
+    /**
+     * 维护多路首帧预渲染池：每个目标集各自占一路独立 ExoPlayer，
+     * 只拉首块解码第 0 帧就立刻暂停（不过度缓冲）；切集时主备互换、命中即出画。
+     *
+     * 槽位按 episodeIndex 稳定绑定：连切/方向改变只补齐缺失目标，绝不取消已持有或
+     * 正在下载首块的槽（单路时代每次方向变化都会把唯一槽顶掉，导致永远追不上连切）。
+     * 强弱网完全统一：主路冷起播首帧出画前池不启动，全带宽给第一层；
+     * 首帧出画后 5 路**并行**起跑（+1/+2/+3/+4/-1），每路各自解出第 0 帧即冻结零缓冲，
+     * 切集后由首帧回调/切集路径自动补齐缺位，始终保持 5 路满载首帧。
+     */
+    private fun ensureAuxAround(center: Int) {
+        if (released || !auxPreloadEnabled) return
+        if (center !in episodes.indices) return
+        // 主路尚未挂上媒体源（新开会话首次解析中）时先不抢 JS/带宽；attach 完成后会再次调用。
+        if (player?.currentMediaItem == null && !ready) return
+        if (!auxColdGateUsed && !firstFrameReady && mainPrepareAt > 0L) {
+            val coldElapsed = SystemClock.elapsedRealtime() - mainPrepareAt
+            if (coldElapsed < AUX_COLD_WAIT_MAIN_FRAME_MS) {
+                if (!firstFrameGatePosted) {
+                    firstFrameGatePosted = true
+                    mainHandler.postDelayed({
+                        firstFrameGatePosted = false
+                        if (!released && !firstFrameReady) {
+                            auxColdGateUsed = true
+                            ensureAuxAround(center)
+                        }
+                    }, AUX_COLD_WAIT_MAIN_FRAME_MS)
+                }
+                return
+            }
+        }
+        auxColdGateUsed = true
+        val limit = auxSlotLimit()
+        val targets = auxWindow(center)
+        if (limit <= 0 || targets.isEmpty()) {
+            clearAllAuxSlots()
+            refreshPagePlayers()
+            return
+        }
+        fun slotValidFor(slot: PreloadSlot, target: Int): Boolean {
+            val id = episodes[target]
+            return slot.episodeIndex == target && slot.episodeId == id && !slot.failed &&
+                slot.exo.playerError == null && (slot.remote != null || slot.job?.isActive == true)
+        }
+        fun priorityOf(idx: Int): Int = targets.indexOf(idx).let { if (it >= 0) it else Int.MAX_VALUE }
+        // 1) 窗口之外且还没出首帧的槽一律清空取消（含在途），不占带宽；
+        //    已解出首帧的槽是冻结态零带宽资产，先保留（槽位不够时下面再回收）。
+        for (slot in auxSlots) {
+            if (slot.episodeIndex in targets) continue
+            if (renderedFirstFrame[slot.exo] == true) continue
+            clearAuxSlot(slot)
+        }
+        // 2) 窗口内所有还没有有效槽的目标一次性并行起跑（强弱网统一 5 路并发首帧）。
+        //    每路独立 ExoPlayer 只拉首块解第 0 帧，出帧即 freeze+pauseAhead 零缓冲；
+        //    切集后新窗口缺哪路就补哪路，已有且已出帧的槽不动。
+        for (target in targets) {
+            if (auxSlots.any { slotValidFor(it, target) }) continue
+            val reusable = auxSlots.firstOrNull { it.episodeIndex == target }
+                ?: auxSlots.firstOrNull {
+                    it.episodeIndex !in targets && it.job?.isActive != true &&
+                        renderedFirstFrame[it.exo] != true
+                }
+                ?: if (auxSlots.size < limit) {
+                    newAuxSlot("g${auxSlots.size}").also { auxSlots += it }
+                } else {
+                    // 槽满时先回收窗口外资产，其次回收未出首帧的槽，最后才动已出帧的槽。
+                    auxSlots.filter { it.episodeIndex !in targets }.minByOrNull { priorityOf(it.episodeIndex) }
+                        ?: auxSlots.filter { renderedFirstFrame[it.exo] != true }
+                            .minByOrNull { priorityOf(it.episodeIndex) }
+                        ?: auxSlots.minByOrNull { priorityOf(it.episodeIndex) }
+                }
+            if (reusable == null) break
+            loadAuxSlot(reusable, target, staggerMs = 0L)
+        }
+        pruneAuxPrepared(center)
+        scheduleAuxLookahead(center)
+        refreshPagePlayers()
+    }
+
+    /** Pager 手势阶段的提前预热提示：方向改变只调整窗口优先级，不清空在途首帧槽。 */
+    fun hintPreloadPage(page: Int) {
+        if (released || !auxPreloadEnabled || page !in episodes.indices) return
+        if (page == index) return
+        val dir = if (page > index) 1 else -1
+        if (dir != auxDirection) {
+            auxDirection = dir
+            ensureAuxAround(index)
+        }
+    }
+
+    private fun newAuxSlot(tag: String): PreloadSlot {
+        val lc = FastStartLoadControl().apply { beginAux() }
+        val exo = ExoPlayer.Builder(context)
+            .waitForSlowCodecRelease(context)
+            .setRenderersFactory(renderersFactory())
+            .setBandwidthMeter(bandwidthMeter)
+            .setLoadControl(lc)
+            .build()
+        val offscreen = createOffscreenSurfaceView()
+        if (offscreen != null) runCatching { exo.setVideoSurfaceView(offscreen) }
+        exo.addListener(firstFrameObserverFor(exo))
+        // 辅助路全程静音、不申请音频焦点、不参与后台保活；只负责把邻集准备到首帧。
+        runCatching { exo.setAudioAttributes(mediaAudioAttributes(), false) }
+        runCatching { exo.setHandleAudioBecomingNoisy(false) }
+        runCatching { exo.volume = 0f }
+        runCatching { exo.playWhenReady = false }
+        PlaybackDiagnostics.event("AUX_SLOT_NEW", "create aux player tag=$tag", mapOf("episodeIndex" to index))
+        return PreloadSlot(exo, lc, offscreen).apply { offscreenActive = offscreen != null }
+    }
+
+    /** 离屏 SurfaceView：挂在 decorView 上的 2x2 透明宿主里，让未被 Pager 组合的槽也能真实渲染首帧。 */
+    private fun createOffscreenSurfaceView(): SurfaceView? {
+        val activity = context.findActivity() ?: return null
+        val decor = activity.window?.decorView as? ViewGroup ?: return null
+        val host = auxSurfaceHost ?: FrameLayout(context).also { h ->
+            h.isFocusable = false
+            h.isClickable = false
+            h.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            h.alpha = 0.01f
+            runCatching { decor.addView(h, ViewGroup.LayoutParams(2, 2)) }
+            auxSurfaceHost = h
+        }
+        val view = SurfaceView(context)
+        runCatching { host.addView(view, FrameLayout.LayoutParams(2, 2)) }
+        return view
+    }
+
+    private fun releaseOffscreenView(view: SurfaceView?) {
+        if (view == null) return
+        runCatching { (view.parent as? ViewGroup)?.removeView(view) }
+    }
+
+    private fun clearAllAuxSlots() {
+        auxSlots.forEach { clearAuxSlot(it) }
+    }
+
+    /** 清空一个预渲染槽的内容与页面映射；保留 ExoPlayer 与离屏 SurfaceView 实例供下次复用。 */
+    private fun clearAuxSlot(slot: PreloadSlot?) {
+        if (slot == null) return
+        slot.job?.cancel()
+        slot.job = null
+        slot.generation += 1
+        slot.episodeIndex = -1
+        slot.episodeId = ""
+        slot.qualityLabel = ""
+        slot.greenDowngraded = false
+        slot.failed = false
+        val oldRemote = slot.remote
+        slot.remote = null
+        renderedFirstFrame.remove(slot.exo)
+        runCatching { slot.exo.playWhenReady = false }
+        runCatching { slot.exo.stop() }
+        runCatching { slot.exo.clearMediaItems() }
+        oldRemote?.let(::releaseSoon)
+    }
+
+    /** 集预取缓存键：集 + 当前有效清晰度（手动/自动换档后旧地址缓存不再命中）。 */
+    private fun auxCacheKey(id: String): String = "${episodeKey(id)}@$effectiveQuality"
+
+    private fun auxSlotHolds(index: Int, id: String, requireRemote: Boolean): Boolean =
+        auxSlots.any {
+            it.episodeIndex == index && it.episodeId == id && (!requireRemote || it.remote != null)
+        }
+
+    /** 取走一份预解析并预热过首块的流（所有权移交给调用方）。 */
+    private fun takeCachedPrepared(id: String): PreparedStream? {
+        val key = auxCacheKey(id)
+        val removed = synchronized(auxPreparedCacheLock) { auxPreparedCache.remove(key) } ?: return null
+        if (SystemClock.elapsedRealtime() - removed.atElapsedMs > AUX_PREPARED_TTL_MS) {
+            runCatching { removed.prepared.video.close() }
+            return null
+        }
+        return removed.prepared
+    }
+
+    private fun storeCachedPrepared(index: Int, id: String, prepared: PreparedStream) {
+        val key = auxCacheKey(id)
+        val evicted = ArrayList<PreparedStream>()
+        synchronized(auxPreparedCacheLock) {
+            auxPreparedCache.remove(key)?.let { evicted += it.prepared }
+            auxPreparedCache[key] = CachedPrepared(index, prepared, SystemClock.elapsedRealtime())
+            while (auxPreparedCache.size > AUX_PREPARED_CACHE_MAX) {
+                val it = auxPreparedCache.entries.iterator()
+                if (!it.hasNext()) break
+                evicted += it.next().value.prepared
+                it.remove()
+            }
+        }
+        for (old in evicted) {
+            if (old.video !== remote) runCatching { old.video.close() }
+        }
+    }
+
+    /** 丢弃全部已解析/预热的邻集流并取消深度预取（换清晰度/地址失效/离开第二层/低内存）。 */
+    private fun clearAuxPreparedCache() {
+        auxCacheGeneration += 1
+        auxLookaheadJob?.cancel()
+        auxLookaheadJob = null
+        val flights = auxPrefetchJobs.values.toList()
+        auxPrefetchJobs.clear()
+        flights.forEach { runCatching { it.job.cancel() } }
+        val cached = synchronized(auxPreparedCacheLock) {
+            val all = auxPreparedCache.values.map { it.prepared }
+            auxPreparedCache.clear()
+            all
+        }
+        cached.forEach { if (it.video !== remote) runCatching { it.video.close() } }
+    }
+
+    /** 剔除当前集窗口之外的缓存与解析任务，避免来回切集时内存/请求无界增长。 */
+    private fun pruneAuxPrepared(center: Int) {
+        val lo = center - AUX_PREFETCH_RADIUS
+        val hi = center + AUX_PREFETCH_RADIUS
+        val staleFlights = ArrayList<PrefetchFlight>()
+        for ((key, flight) in auxPrefetchJobs.toList()) {
+            if (flight.index !in lo..hi) {
+                auxPrefetchJobs.remove(key)
+                staleFlights += flight
+            }
+        }
+        staleFlights.forEach { runCatching { it.job.cancel() } }
+        val stale = ArrayList<PreparedStream>()
+        val now = SystemClock.elapsedRealtime()
+        synchronized(auxPreparedCacheLock) {
+            val it = auxPreparedCache.entries.iterator()
+            while (it.hasNext()) {
+                val entry = it.next().value
+                if (entry.index !in lo..hi || now - entry.atElapsedMs > AUX_PREPARED_TTL_MS) {
+                    stale += entry.prepared
+                    it.remove()
+                }
+            }
+        }
+        stale.forEach { if (it.video !== remote) runCatching { it.video.close() } }
+    }
+
+    /** 后台预解析一集：地址 + 首块字节预热，单飞去重；结果进缓存供槽位/主路直接接管。 */
+    private fun scheduleAuxPrefetch(index: Int): Job? {
+        if (released || !auxPreloadEnabled || index !in episodes.indices) return null
+        if (index == this.index) return null
+        val id = episodes[index]
+        // 已有槽位把它当目标（加载中或已持有）时由槽负责。
+        if (auxSlotHolds(index, id, requireRemote = false)) return null
+        val key = auxCacheKey(id)
+        if (synchronized(auxPreparedCacheLock) { auxPreparedCache.containsKey(key) }) return null
+        auxPrefetchJobs[key]?.takeIf { it.job.isActive }?.let { return it.job }
+        val generation = auxCacheGeneration
+        val pending = AtomicReference<PreparedStream?>(null)
+        val job = scope.launch {
+            val selfJob = coroutineContext[Job]
+            val creating = AtomicReference<RemoteVideo?>(null)
+            selfJob.abortRemoteOnCancel(creating)
+            try {
+                val prepared = withContext(Dispatchers.IO) {
+                    runCatching {
+                        // 只解析地址并预热首块（chunk 0），不铺任何 ahead；真正晋升主路时再扩预读窗口。
+                        // 预取只为首帧服务：弱网首块 128KB、强网 256KB，不铺任何 ahead。
+                        createPreparedStream(
+                            repository.http, id, aheadBytes = 0L,
+                            firstChunkBytes = auxFirstChunkBytes(),
+                            cancelCheck = { selfJob?.isActive == false },
+                            onVideoCreated = { creating.set(it) },
+                        )
+                            .also(pending::set)
+                            .also { creating.set(null) }
+                    }.getOrNull()
+                }
+                if (prepared == null) return@launch
+                if (released || !auxPreloadEnabled || auxCacheGeneration != generation) return@launch
+                // 期间已被槽位接管（槽里已有同一集流）则本次结果作废。
+                // 注意：主路切到本集时现在会 join 本 flight 再取缓存，所以「index == 当前集」不能再丢弃，
+                // 否则主路等完 flight 拿不到结果，又另起一路重复下首块。
+                val takenElsewhere = auxSlotHolds(index, id, requireRemote = true)
+                if (takenElsewhere) return@launch
+                if (pending.compareAndSet(prepared, null)) {
+                    storeCachedPrepared(index, id, prepared)
+                    PlaybackDiagnostics.event("AUX_PREFETCH_READY", "deep neighbor stream prefetched", mapOf(
+                        "targetIndex" to index, "episodeId" to id, "quality" to prepared.quality,
+                    ))
+                }
+            } finally {
+                if (auxPrefetchJobs[key]?.job === coroutineContext[Job]) {
+                    auxPrefetchJobs.remove(key)
+                }
+                pending.getAndSet(null)?.video?.let { runCatching { it.close() } }
+            }
+        }
+        if (job.isActive) auxPrefetchJobs[key] = PrefetchFlight(index, job)
+        return job
+    }
+
+    /** 首帧池的最高优先级目标是否已真正解出首帧（或已失败）；用于给更远集预解析让路。 */
+    private fun adjacentSlotsPrimed(center: Int): Boolean {
+        val target = auxWindow(center).firstOrNull() ?: return true
+        val slot = auxSlots.firstOrNull {
+            it.episodeIndex == target && it.episodeId == episodes[target]
+        } ?: return false
+        if (slot.failed) return true
+        return slot.remote != null && (renderedFirstFrame[slot.exo] == true ||
+            slot.exo.playbackState == Player.STATE_READY)
+    }
+
+    /**
+     * 多集预解析：+2 立即、+3 与 -2 错峰，连续多切时下一集总已在缓存里。
+     * 但必须先等上下邻槽的首帧准备完成，避免更远集的解析/首块下载抢走邻槽带宽。
+     */
+    /**
+     * 当前是否处于带宽受限状态：带宽估计低于阈值，或最近一次首块准备实测超过阈值。
+     * 弱网下 5 路首块（邻槽 + 1 路 + +2/+3/+4/-2 四路深预取）各 512KB 会分光带宽，
+     * 实测主路/邻槽首块被拖到 8~50s，探活 1KB 请求 1.2s 超时、取流 POST 超时重试。
+     */
+    private fun constrainedNetwork(): Boolean {
+        val bps = runCatching { bandwidthMeter.bitrateEstimate }.getOrDefault(-1L)
+        if (bps in 1..AUX_WEAK_NETWORK_BPS) return true
+        val slowAt = slowFirstChunkAt
+        return slowAt > 0L && SystemClock.elapsedRealtime() - slowAt < AUX_SLOW_WINDOW_MS
+    }
+
+    /** 完全首帧优先：弱网邻槽只取 64KB、强网 256KB，够解出第 0 帧即可，绝不为缓冲多下一字节。 */
+    private fun auxFirstChunkBytes(): Int =
+        if (constrainedNetwork()) AUX_FIRST_CHUNK_WEAK_BYTES else AUX_FIRST_CHUNK_PREFETCH_BYTES
+
+    /** 主路首块：弱网 128KB、强网 256KB；后续首帧区由 RemoteVideo 按 64KB 小块续取。 */
+    private fun mainFirstChunkBytes(): Int =
+        if (constrainedNetwork()) MAIN_FIRST_CHUNK_WEAK_BYTES else AUX_FIRST_CHUNK_PREFETCH_BYTES
+
+    private fun scheduleAuxLookahead(center: Int) {
+        if (released || !auxPreloadEnabled) return
+        if (player?.currentMediaItem == null && !ready) return
+        auxLookaheadJob?.cancel()
+        auxLookaheadJob = null
+        // 完全首帧优先：5 路首帧池已覆盖 +1/+2/+3/+4/-1，强弱网都绝不再开池外深预取，
+        // 把全部带宽留给链式首块，保证「全部先首帧，切过去再边播边缓冲」。
+    }
+
+    /**
+     * 首帧出画后延迟切回稳态缓冲（15s/30s）：连续快切时每集停留通常 < 1s，
+     * 若首帧一到就切稳态，主路会立刻拉满 30s（1080p 约 1.7MB），
+     * 把邻集 512KB 首块挤到 10~20s（16:12 日志里 34 集首块被拖到 19.5s）。
+     * 等待 [AUX_STEADY_BUFFER_DELAY_MS] 后仍停在同集才切，期间用 4s/8s 轻缓冲保证不断流。
+     */
+    private fun scheduleSteadyBuffer(exo: ExoPlayer, targetIndex: Int) {
+        pendingSteadyBuffer?.let { mainHandler.removeCallbacks(it) }
+        pendingSteadyBuffer = null
+        if (released) return
+        val task = Runnable {
+            pendingSteadyBuffer = null
+            if (released || player !== exo || index != targetIndex) return@Runnable
+            val state = runCatching { exo.playbackState }.getOrDefault(Player.STATE_IDLE)
+            if (state == Player.STATE_READY || runCatching { exo.isPlaying }.getOrDefault(false)) {
+                runCatching { loadControl.endFastStart() }
+            }
+        }
+        pendingSteadyBuffer = task
+        mainHandler.postDelayed(task, AUX_STEADY_BUFFER_DELAY_MS)
+    }
+
+    /**
+     * 主路稳定播 [AUX_AHEAD_WIDEN_DELAY_MS] 后再把后台预读扩到常规窗口。
+     *
+     * 新集一晋升就 widen(8~32MB) 会立刻把这条流变成满速下载线程：连续切集时
+     * 「当前集预读 + 已播池里暂停集的预读 + 邻槽 512KB 首块 + 深集 512KB」同时抢带宽，
+     * 日志里邻槽首块因此从 0.9s 拖到 3.5s、连续切换在 8 连切时卡 3.2s。
+     * 在快切期间只保留邻槽与深集的 512KB 首块；等用户停下（仍停在目标集）再开预读。
+     * 这段等待期内 ExoPlayer 按需读取，首块已缓存，不影响起播与正常播放。
+     */
+    private fun scheduleWidenAhead(exo: ExoPlayer?, targetIndex: Int, remote: RemoteVideo?) {
+        pendingWidenAhead?.let { mainHandler.removeCallbacks(it) }
+        pendingWidenAhead = null
+        if (released || exo == null || remote == null) return
+        val task = Runnable {
+            pendingWidenAhead = null
+            if (released || player !== exo || index != targetIndex) return@Runnable
+            runCatching { remote.widen(preloadAheadBytes()) }
+            runCatching { remote.resumeAhead() }
+        }
+        pendingWidenAhead = task
+        mainHandler.postDelayed(task, AUX_AHEAD_WIDEN_DELAY_MS)
+    }
+
+    /** 把已解析的流挂到槽的 ExoPlayer 上（缓存命中与常规解析共用）。 */
+    private fun attachAuxPrepared(
+        slot: PreloadSlot,
+        target: Int,
+        id: String,
+        prepared: PreparedStream,
+        generation: Int,
+    ) {
+        if (released || !auxPreloadEnabled || slot.generation != generation ||
+            slot.episodeIndex != target || slot.episodeId != id
+        ) {
+            runCatching { prepared.video.close() }
+            return
+        }
+        slot.remote = prepared.video
+        slot.qualityLabel = prepared.quality
+        slot.greenDowngraded = prepared.greenDowngraded
+        try {
+            // 槽位只负责首帧：不铺预读窗口；晋升为主路时再扩窗。
+            slot.loadControl.beginAux()
+            renderedFirstFrame.remove(slot.exo)
+            // 先把槽位映射到目标页并同步绑定已组合页面的 PlayerView，让 ExoPlayer 直接用全尺寸
+            // 页面 Surface 渲染首帧；邻页尚未组合时才退回 2x2 离屏 SurfaceView 兜底。
+            refreshPagePlayers()
+            if (pageViews.values.none { it.player === slot.exo }) attachSlotOffscreen(slot)
+            slot.exo.setMediaSource(episodeSource(id, prepared.video))
+            slot.exo.volume = 0f
+            slot.exo.prepare()
+            // 关键：预渲染槽必须短暂 playWhenReady=true 才会真正解码并渲染第 0 帧；
+            // 首帧回调 firstFrameObserverFor 里立刻暂停（不是靠缓冲秒数门限），只保留首帧。
+            slot.exo.playWhenReady = true
+            refreshPagePlayers()
+            PlaybackDiagnostics.event("AUX_READY", "neighbor preloaded", mapOf(
+                "targetIndex" to target, "quality" to prepared.quality,
+            ))
+        } catch (problem: Exception) {
+            slot.failed = true
+            slot.episodeIndex = -1
+            slot.episodeId = ""
+            val failedRemote = slot.remote
+            slot.remote = null
+            runCatching { slot.exo.playWhenReady = false }
+            runCatching { slot.exo.stop() }
+            runCatching { slot.exo.clearMediaItems() }
+            failedRemote?.let(::closeRemote)
+            refreshPagePlayers()
+            PlayerLog.warn("AUX_LOAD_FAILED ${problem::class.java.simpleName}: ${problem.message}")
+        }
+    }
+
+    /** 把槽切到目标集：优先接管已预解析缓存的流，其次等在途深度预取，最后才现场解析。 */
+    private fun loadAuxSlot(slot: PreloadSlot, target: Int, staggerMs: Long = 0L) {
+        if (!auxPreloadEnabled || target !in episodes.indices) return
+        clearAuxSlot(slot)
+        if (!auxPreloadEnabled || target !in episodes.indices) return
+        val id = episodes[target]
+        val generation = slot.generation
+        slot.episodeIndex = target
+        slot.episodeId = id
+        refreshPagePlayers()
+        PlaybackDiagnostics.event("AUX_LOAD_BEGIN", "preload neighbor episode", mapOf(
+            "targetIndex" to target, "episodeId" to id, "staggerMs" to staggerMs,
+        ))
+        slot.job = scope.launch {
+            // 按池内优先级错峰起跑：+1 立刻，+2/+3/-1 依次启动；
+            // 普通切集/方向变化会 cancel 这个 job，不会把旧目标的流挂到新目标上。
+            if (staggerMs > 0L) delay(staggerMs)
+            if (released || !auxPreloadEnabled || slot.generation != generation ||
+                slot.episodeIndex != target || slot.episodeId != id
+            ) return@launch
+            // 预解析缓存命中：零 IO、零解析，直接挂上媒体源出首帧。
+            val cached = takeCachedPrepared(id)
+            if (cached != null) {
+                PlaybackDiagnostics.event("AUX_CACHE_HIT", "neighbor slot took cached stream", mapOf(
+                    "targetIndex" to target, "episodeId" to id,
+                ))
+                attachAuxPrepared(slot, target, id, cached, generation)
+                return@launch
+            }
+            // 与主 prepare 同口径：取消中途落地的流必须由 finally 兜底关闭，不能泄漏 RemoteVideo。
+            val pending = AtomicReference<PreparedStream?>(null)
+            val selfJob = coroutineContext[Job]
+            val creating = AtomicReference<RemoteVideo?>(null)
+            selfJob.abortRemoteOnCancel(creating)
+            try {
+                var prepared = pending.get()
+                if (prepared == null && queuePreparingIndex == target && queueJob?.isActive == true) {
+                    // 第一层 playlist 队列正在预载同一集（已由 handoffQueueToAux 转交）：
+                    // 等它把结果落进邻集缓存，绝不另开一路重复解析。
+                    PlaybackDiagnostics.event("AUX_AWAIT_QUEUE", "await first-layer queued preload handoff", mapOf(
+                        "targetIndex" to target, "episodeId" to id,
+                    ))
+                    val deadline = SystemClock.elapsedRealtime() + AUX_SLOT_FLIGHT_WAIT_MS
+                    while (isActive && SystemClock.elapsedRealtime() < deadline &&
+                        queuePreparingIndex == target && queueJob?.isActive == true
+                    ) {
+                        delay(16L)
+                        takeCachedPrepared(id)?.let { prepared = it; pending.set(it); break }
+                    }
+                    if (prepared == null) {
+                        prepared = takeCachedPrepared(id)
+                        if (prepared != null) pending.set(prepared)
+                    }
+                }
+                if (prepared == null) {
+                    // 深度预取在途：直接等它落缓存，不重复 /play 与脚本解析。
+                    val flight = auxPrefetchJobs[auxCacheKey(id)]?.takeIf {
+                        it.index == target && it.job.isActive
+                    }
+                    if (flight != null) {
+                        PlaybackDiagnostics.event("AUX_AWAIT_PREFETCH", "await in-flight deep prefetch", mapOf(
+                            "targetIndex" to target, "episodeId" to id,
+                        ))
+                        // 不设等待超时：flight 必定结束（成功写缓存 / 失败 / 被取消）。
+                        // 以前 3.2s 超时后槽位自己另起 createPreparedStream，弱网首块慢时
+                        // 会和仍在下载的 flight 重复下同一集首块（日志里同集出现 2~5 次
+                        // STREAM_PREPARED），把本就不够的带宽再对半分。
+                        flight.job.join()
+                        prepared = takeCachedPrepared(id)
+                        if (prepared != null) pending.set(prepared)
+                    }
+                }
+                if (prepared == null) {
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            // 只准备首块（moov + 第 0 块），不扩大预读窗口：槽位只需要首帧。
+                            createPreparedStream(
+                                repository.http, id, aheadBytes = 0L,
+                                firstChunkBytes = auxFirstChunkBytes(),
+                                cancelCheck = { selfJob?.isActive == false },
+                                onVideoCreated = { creating.set(it) },
+                            )
+                                .also(pending::set)
+                                .also { creating.set(null) }
+                        }
+                    }
+                    prepared = pending.get()
+                }
+                if (released || !auxPreloadEnabled || slot.generation != generation ||
+                    slot.episodeIndex != target || slot.episodeId != id
+                ) {
+                    return@launch
+                }
+                if (prepared == null) {
+                    slot.failed = true
+                    slot.episodeIndex = -1
+                    slot.episodeId = ""
+                    refreshPagePlayers()
+                    PlaybackDiagnostics.event("AUX_LOAD_FAILED", "neighbor preload failed", mapOf("targetIndex" to target))
+                    return@launch
+                }
+                // 所有权从 pending 移交给槽位；attach 失败时由槽位关闭。
+                pending.compareAndSet(prepared, null)
+                attachAuxPrepared(slot, target, id, prepared, generation)
+            } finally {
+                pending.getAndSet(null)?.video?.let(::closeRemote)
+            }
+        }
+    }
+
+    /**
+     * 供 Pager 每页读取/绑定的映射刷新。
+     * 先同步解除所有失效/变更的旧绑定，再更新 SnapshotStateMap，最后给已存在的页面页直接重绑：
+     * 这样槽位轮转（旧邻页的 ExoPlayer 复用给新邻页）不会让同一个实例短暂挂在两个 PlayerView 上，
+     * 也就不会出现旧页 setPlayer(null) 把新页 surface 摘掉的黑屏。
+     */
+    private fun refreshPagePlayers() {
+        if (released || !auxPreloadEnabled) {
+            detachPageViews()
+            if (pagePlayers.isNotEmpty()) pagePlayers.clear()
+            return
+        }
+        val desired = HashMap<Int, ExoPlayer?>()
+        player?.let { desired[index] = it }
+        // 单路按方向备路映射到对应集号：Pager 一组合目标页就直接绑定备路实例，
+        // 拖动落定时首帧已在页面上，主备互换不重建解码器。
+        for (slot in auxSlots) {
+            val idx = slot.episodeIndex
+            if (idx in episodes.indices && idx != index && slot.exo.playerError == null) {
+                desired[idx] = slot.exo
+            }
+        }
+        // 1) 先摘掉不再对应现值的旧页面绑定，避免双绑窗口。
+        for (key in pagePlayers.keys.toList()) {
+            val old = pagePlayers[key]
+            if (desired[key] !== old) {
+                pageViews[key]?.let { view -> if (view.player === old) runCatching { view.player = null } }
+            }
+        }
+        // 2) 更新映射，驱动尚未组合的页面在下次 bindPageView 时取到新值。
+        for (key in pagePlayers.keys.toList()) {
+            if (!desired.containsKey(key)) pagePlayers.remove(key)
+        }
+        for ((key, value) in desired) {
+            if (pagePlayers[key] !== value) pagePlayers[key] = value
+        }
+        // 3) 已存在的页面直接重绑到新值（不在组合期也立即生效，拖动过程不空帧）。
+        for ((key, value) in desired) {
+            pageViews[key]?.let { view ->
+                if (view.player !== value) runCatching { view.player = value }
+                if (value != null && hasRenderedFirstFrame(value)) pageShownFrame[key] = true
+                if (value != null && value !== player) {
+                    auxSlots.firstOrNull { it.exo === value }?.offscreenActive = false
+                }
+            }
+        }
+        // 4) 没被任何页面承载的槽（+2..+5 或已滑出邻页）挂回离屏 SurfaceView，保证继续真实出首帧。
+        for (slot in auxSlots) {
+            val onPage = pageViews.values.any { it.player === slot.exo }
+            if (onPage) slot.offscreenActive = false else attachSlotOffscreen(slot)
+        }
+    }
+
+    /** 普通切集/重建/换季前清空邻集窗口（不释放 ExoPlayer 实例），等主路 READY 后重建邻集。 */
+    private fun resetAuxForNavigate() {
+        if (!auxPreloadEnabled) return
+        clearAllAuxSlots()
+        clearAuxPreparedCache()
+        clearSharePool()
+        refreshPagePlayers()
+    }
+
+    /** 目标集的预渲染槽是否已挂上流但首帧尚未解出（弱网下不能立刻晋升）。 */
+    private fun auxSlotAwaitingFirstFrame(targetIndex: Int): Boolean {
+        val id = episodes.getOrNull(targetIndex) ?: return false
+        return auxSlots.any {
+            it.episodeIndex == targetIndex && it.episodeId == id && !it.failed &&
+                it.remote != null && it.exo.currentMediaItem?.mediaId == id &&
+                renderedFirstFrame[it.exo] != true
+        }
+    }
+
+    /**
+     * 极端连切（A 刚落定 B 立刻又切 C，而 C 的邻槽还在解析地址/预热首块）：
+     * 不取消这条加载中的预渲染槽，也不重新解析，而是等待槽把首帧真正解出后直接主备互换。
+     * [awaitFirstFrame] 为 true 时连「已挂 MediaSource 但首帧未出」的槽也纳入等待，
+     * 保证弱网切过去就是已出画画面，而不是 BUFFERING 黑屏。
+     * 期间旧主暂停但保留画面/缓冲；等超时或槽失败才落回常规取流。
+     */
+    private fun tryTakeOverPendingAux(
+        targetIndex: Int,
+        startMs: Long,
+        awaitFirstFrame: Boolean = false,
+    ): Boolean {
+        if (targetIndex !in episodes.indices) return false
+        val id = episodes[targetIndex]
+        val slot = auxSlots.firstOrNull { slot ->
+            slot.episodeIndex == targetIndex && slot.episodeId == id && !slot.failed &&
+                slot.exo.playerError == null &&
+                (awaitFirstFrame || slot.exo.currentMediaItem?.mediaId != id) &&
+                (slot.job?.isActive == true || slot.remote != null)
+        } ?: return false
+        val token = loadGeneration
+        val fromIndex = index
+        PlaybackDiagnostics.event("AUX_PENDING_TAKEOVER", "await parsing neighbor slot", mapOf(
+            "fromIndex" to fromIndex, "targetIndex" to targetIndex,
+            "awaitFirstFrame" to awaitFirstFrame,
+        ))
+        // 旧主先暂停（保住画面与已缓冲数据，不重建播放器），并冻结加载：
+        // 否则暂停后 ExoPlayer 仍会按 15s/30s 往缓冲里灌，把正在下的邻集首块挤到十几秒。
+        runCatching { player?.playWhenReady = false }
+        runCatching { loadControl.freeze() }
+        buffering = true
+        loadingLabel = "正在切换第 ${targetIndex + 1} 集"
+        loadJob = scope.launch {
+            val deadline = SystemClock.elapsedRealtime() + AUX_PENDING_TAKEOVER_MS
+            var promotable = false
+            while (!released && loadGeneration == token && SystemClock.elapsedRealtime() < deadline) {
+                if (slot.episodeIndex != targetIndex || slot.episodeId != id || slot.failed) break
+                if (slot.exo.playerError != null) break
+                if (slot.exo.currentMediaItem?.mediaId == id &&
+                    slot.remote != null &&
+                    (!awaitFirstFrame || renderedFirstFrame[slot.exo] == true)
+                ) {
+                    promotable = true
+                    break
+                }
+                delay(16L)
+            }
+            if (released || loadGeneration != token) return@launch
+            if (promotable && tryPromotePreload(targetIndex)) return@launch
+            // 槽失败：清掉坏槽后走常规取流（缓存若已落地仍会直接命中）。
+            // 超时但槽位仍在下载首块（弱网下 256KB 首块可达 8s+）：绝不能清槽重来——
+            // 那会取消在途 createPreparedStream 并把已经下了几秒的首块扔掉重下（日志里
+            // 19 集 3.2s 超时清槽后重下了 17s，累计卡死 22 秒）。保留槽位，交给 prepare
+            // 的 takeover 接力继续等同一个槽，下载完成即主备互换。
+            val slotStillLoading = slot.job?.isActive == true && !slot.failed && slot.exo.playerError == null
+            if (!slotStillLoading && slot.episodeIndex == targetIndex && slot.episodeId == id) {
+                clearAuxSlot(slot)
+                refreshPagePlayers()
+            }
+            if (awaitFirstFrame) {
+                // 等首帧超时：直接晋升已挂源的槽继续解帧，不再回 prepare（避免再次进入等首帧死循环）。
+                if (tryPromotePreload(targetIndex)) return@launch
+                prepareNormal(targetIndex, startMs)
+            } else {
+                mainHandler.post {
+                    if (!released && loadGeneration == token) prepare(targetIndex, startMs)
+                }
+            }
+        }
+        return true
+    }
+
+    /**
+     * 预渲染命中切集：主播放器与相邻集预渲染槽互换角色，零解析、零 prepare、零缓冲。
+     * 必须在 [prepare] 完成通用前置（首帧代际、loadJob 取消）之后、普通取流之前调用。
+     */
+    private fun tryPromotePreload(targetIndex: Int): Boolean {
+        if (released || !auxPreloadEnabled) return false
+        if (targetIndex !in episodes.indices) return false
+        val id = episodes[targetIndex]
+        // 优先晋升已真正解出首帧的槽（多路池里目标集若有多个候选，出画的那个最稳）。
+        val promoted = auxSlots.filter {
+            it.episodeIndex == targetIndex && it.episodeId == id && !it.failed
+        }.maxByOrNull { if (renderedFirstFrame[it.exo] == true) 1 else 0 } ?: return false
+        val newExo = promoted.exo
+        if (newExo.playerError != null) return false
+        // 只要媒体源已挂到目标集（即使仍在 BUFFERING / IDLE 瞬间）就可晋升：
+        // 切过去就是同一路由继续加载，不再重新解析、重建解码器。
+        if (promoted.remote == null) return false
+        if (newExo.currentMediaItem?.mediaId != id) return false
+        val oldExo = player
+        val oldIndex = index
+        val oldRemote = remote
+        val oldQuality = qualityLabel
+        val oldGreen = nonAlignedDowngraded
+        if (oldExo === newExo) return false
+        if (oldIndex !in episodes.indices) return false
+
+        // 离开旧集：先按旧播放器位置落盘进度（save 读 player 实时位置），再切换。
+        saveLeavingEpisode(targetIndex)
+        discardQueue()
+        // 旧集的预读立刻停掉（在途预读块一并取消）：切走后再继续灌 8~32MB 会饿死邻集首块。
+        oldRemote?.let { runCatching { it.pauseAhead() } }
+        val oldMainLc = loadControl
+        val oldMainPosition = runCatching { oldExo?.currentPosition }.getOrNull()
+        val keepOldAsShared = oldExo != null && oldRemote != null &&
+            oldExo.playbackState != Player.STATE_IDLE &&
+            oldExo.playerError == null
+
+        // 旧主路立即停声暂停；入已播池时冻结在原进度（回切 pull + resume）。
+        if (oldExo != null) {
+            activeMainListener?.let { listener -> runCatching { oldExo.removeListener(listener) } }
+            runCatching { oldExo.playWhenReady = false }
+            runCatching { oldExo.volume = 0f }
+            runCatching { oldExo.pause() }
+        }
+        activeMainListener = null
+        detachDecoderWatch()
+
+        // 预渲染槽的流所有权移交给会话主路径；槽位从池中移除，旧主降级回池用于回切。
+        val promotedRemote = promoted.remote
+        val promotedQuality = promoted.qualityLabel
+        val promotedGreen = promoted.greenDowngraded
+        val promotedOffscreen = promoted.offscreenView
+        auxSlots.remove(promoted)
+        promoted.remote = null
+        promoted.job?.cancel()
+        promoted.job = null
+        promoted.generation += 1
+        promoted.episodeIndex = -1
+        promoted.episodeId = ""
+        if (keepOldAsShared) {
+            rememberSharedMain(SharedMain(oldExo, oldMainLc, oldRemote, oldIndex, oldQuality, oldGreen))
+        } else {
+            oldRemote?.let(::releaseSoon)
+            // 旧主不再复用：立刻释放解码器，避免活跃实例无限增长。
+            runCatching { oldExo?.release() }
+        }
+
+        // 主播放器切换：新主接管监听、解码器看门狗、音频属性与画面输出绑定。
+        loadControl = promoted.loadControl
+        player = newExo
+        val listener = mainListenerFor(newExo)
+        newExo.addListener(listener)
+        activeMainListener = listener
+        attachDecoderWatch(newExo)
+        runCatching { newExo.setAudioAttributes(mediaAudioAttributes(), false) }
+        runCatching { newExo.setHandleAudioBecomingNoisy(true) }
+        runCatching {
+            newExo.setWakeMode(if (keepAliveInBackground) C.WAKE_MODE_NETWORK else C.WAKE_MODE_NONE)
+        }
+        runCatching { newExo.volume = 1f }
+        runCatching { newExo.setPlaybackSpeed(speed) }
+        // 保留为回退槽的旧主可能停在片尾/ENDED（自动连播切走、播完前离开）：
+        // 回切晋升时必须从头起播，不能僵在最后一帧。
+        val atEnd = runCatching {
+            val d = newExo.duration
+            newExo.playbackState == Player.STATE_ENDED || (d > 0L && newExo.currentPosition >= d - 500L)
+        }.getOrDefault(false)
+        if (atEnd) runCatching { newExo.seekTo(0L) }
+        // 第二层画面由各页 PlayerView 承载；第一层的 feed/playerView 绑定只在该模式关闭时生效，
+        // 否则会把已出画槽位的视频输出抢到旧/不可见 surface 上（表现为声音在播、画面卡住）。
+        // 第二层画面由各页 PlayerView 承载时（pageViews 非空）交给 refreshPagePlayers 处理；
+        // TV 第二层是单一 playerView、首页 feed 是单 feedSurfaceView，主备互换/回切后必须立刻重绑，
+        // 否则声音已在新实例上播，画面仍停在旧实例或旧帧。
+        if (!auxPreloadEnabled || pageViews.isEmpty()) {
+            feedSurfaceView?.let { view -> if (view.player !== newExo) view.player = newExo }
+            playerView?.let { view -> if (view.player !== newExo) view.player = newExo }
+        }
+
+        // 会话状态切到新集（与普通 prepare 换集同口径：每集重新给降档/重试机会）。
+        index = targetIndex
+        remote = promotedRemote
+        // 槽位预加载阶段不扩预读；主路稳定后再扩到常规窗口，连续快切期间把带宽留给邻集首块。
+        scheduleWidenAhead(newExo, targetIndex, promotedRemote)
+        qualityLabel = promotedQuality
+        nonAlignedDowngraded = promotedGreen
+        autoDowngraded = false
+        qualityOverride = null
+        failedQualityLabel = ""
+        decodeRetries = 0
+        sourceRetries = 0
+        error = null
+        errorKind = ""
+        switchingTo = -1
+        stopDanmaku()
+        danmakuLoaded = 0
+        val state = newExo.playbackState
+        val readyNow = state == Player.STATE_READY
+        ready = readyNow
+        buffering = !readyNow && state != Player.STATE_ENDED
+        loadingLabel = if (readyNow) "" else "正在切换第 ${targetIndex + 1} 集"
+        duration = runCatching { newExo.duration }.getOrDefault(0L).coerceAtLeast(0L)
+        position = runCatching { newExo.currentPosition }.getOrDefault(0L).coerceAtLeast(0L)
+        firstFrameSettleAt = 0L
+        firstFrameReady = renderedFirstFrame[newExo] == true
+        // 槽位在极小缓冲档；晋升主路后先切到首帧快速档，已出画时延迟片刻再切稳态大缓冲，
+        // 避免刚起步就被稳态 2.5s 起播阈值判定成缓冲。
+        loadControl.beginFirstFrame()
+        promotedRemote?.resumeAhead()
+        if (firstFrameReady) {
+            // 槽位晋升前已渲染过首帧（被主备互换时首帧已在画面上）：直接进轻缓冲并向稳态过渡。
+            loadControl.beginLite()
+            scheduleSteadyBuffer(newExo, targetIndex)
+        } else if (readyNow) {
+            mainHandler.postDelayed({
+                if (!released && player === newExo && ready) loadControl.beginLite()
+            }, PROMOTED_FAST_START_MS)
+        }
+        // 会话状态已切到新集后再起播：即使回调同步到达，读到的也是新 index/remote。
+        newExo.playWhenReady = allowAutoPlay()
+        // 晋升的是刚开始准备的槽位（IDLE 尚未收到 prepare 状态回调）时，立即 prepare。
+        if (newExo.playbackState == Player.STATE_IDLE) runCatching { newExo.prepare() }
+        newExo.videoFormat?.let { format ->
+            videoWidth = format.width
+            videoHeight = format.height
+            videoBitrate = format.bitrate
+            videoFrameRate = format.frameRate
+            videoCodec = prettyCodec(format.sampleMimeType, format.codecs)
+            hdrLabel = when (format.colorInfo?.colorTransfer) {
+                C.COLOR_TRANSFER_ST2084 -> "HDR10"
+                C.COLOR_TRANSFER_HLG -> "HLG"
+                else -> "SDR"
+            }
+            videoBitDepth = if (hdrLabel == "SDR") 8 else 10
+            newExo.audioFormat?.let { af ->
+                audioCodec = prettyCodec(af.sampleMimeType, af.codecs)
+                audioChannels = af.channelCount
+            }
+        }
+        if (readyNow) {
+            newExo.videoFormat?.let { noticeGreenRiskIfNeeded(it.width, it.height) }
+            promoteFirstFrameIfReady()
+            startDanmaku()
+        }
+        PlaybackDiagnostics.event("AUX_PROMOTE", "switch to preloaded neighbor", mapOf(
+            "fromIndex" to oldIndex, "targetIndex" to targetIndex,
+            "direction" to if (targetIndex > oldIndex) 1 else -1,
+            "keptOldAsShared" to keepOldAsShared,
+            "oldPositionMs" to (oldMainPosition ?: -1L),
+            "state" to state,
+            "firstFrameReady" to firstFrameReady,
+            "poolSize" to auxSlots.size,
+        ))
+        // 补齐新的邻集预渲染（复用轮转出的实例，只加载窗口最远端）。
+        ensureAuxAround(targetIndex)
+        refreshPagePlayers()
+        // 目标页若已绑着该槽位实例（预渲染首帧就在这块 SurfaceView 上），绝不能先清空再重挂：
+        // 那会重建输出 Surface，页面已经拿到的首帧被丢掉，表现就是每次切集都先黑/出图标再出画。
+        // 只有尚未绑定时才补挂；离屏兜底/页面刚组合的情况由 bindPageView 自行接管。
+        pageViews[targetIndex]?.let { view ->
+            runCatching { if (view.player !== newExo) view.player = newExo }
+        }
+        // 页面已经接管新主的 Surface 后再移除它原来的离屏 SurfaceView，避免移除瞬间黑一帧。
+        releaseOffscreenView(promotedOffscreen)
+        return true
+    }
+
+    /** 复用官方 ShortPlayerSharePool 思路：按 vid 存已播暂停实例，容量上限 [SHARE_POOL_MAX]。 */
+    private fun rememberSharedMain(entry: SharedMain) {
+        val key = episodeKey(episodes.getOrNull(entry.episodeIndex).orEmpty())
+        if (key.isBlank()) {
+            runCatching { entry.exo.release() }
+            closeRemote(entry.remote)
+            return
+        }
+        val evicted = if (sharePool.size >= SHARE_POOL_MAX) {
+            sharePool.remove(sharePool.keys.first())
+        } else {
+            sharePool.remove(key)
+        }
+        // 同 vid 旧实例或超容量淘汰实例一并释放，杜绝隐藏的播放器堆积。
+        if (evicted != null && evicted.exo !== entry.exo) {
+            runCatching { evicted.exo.release() }
+            closeRemote(evicted.remote)
+        }
+        // 入池即暂停后台预读并冻结 ExoPlayer 加载：回切前它不应继续抢带宽。
+        runCatching { entry.loadControl.freeze() }
+        runCatching { entry.remote.pauseAhead() }
+        sharePool[key] = entry
+        PlaybackDiagnostics.event("SHARE_PUSH", "pause and keep played player", mapOf(
+            "episodeIndex" to entry.episodeIndex, "poolSize" to sharePool.size,
+        ))
+    }
+
+    private fun clearSharePool() {
+        sharePool.values.forEach { entry ->
+            runCatching { entry.exo.release() }
+            closeRemote(entry.remote)
+        }
+        sharePool.clear()
+    }
+
+    /**
+     * 回切命中已播池（对齐官方 V4/resumeSharePlayer）：pull 出原播放器直接 resume，
+     * 不重新解析、不重建解码器，旧主顺次入池，保证 A↔B 往返都瞬时。
+     */
+    private fun tryResumeShared(targetIndex: Int, startMs: Long): Boolean {
+        if (released || !auxPreloadEnabled || startMs != 0L) return false
+        val id = episodes[targetIndex]
+        val key = episodeKey(id)
+        val entry = sharePool.remove(key) ?: return false
+        val oldExo = player
+        val oldIndex = index
+        val oldRemote = remote
+        val oldLc = loadControl
+        val oldQuality = qualityLabel
+        val oldGreen = nonAlignedDowngraded
+        saveLeavingEpisode(targetIndex)
+        discardQueue()
+        // 旧集切走即停预读，避免和回切流的按需读取抢带宽。
+        oldRemote?.let { runCatching { it.pauseAhead() } }
+        if (oldExo != null && oldExo !== entry.exo) {
+            activeMainListener?.let { listener -> runCatching { oldExo.removeListener(listener) } }
+            runCatching { oldExo.playWhenReady = false }
+            runCatching { oldExo.volume = 0f }
+            runCatching { oldExo.pause() }
+            if (oldRemote != null && oldExo.playerError == null &&
+                oldExo.playbackState != Player.STATE_IDLE && oldIndex in episodes.indices
+            ) {
+                rememberSharedMain(SharedMain(oldExo, oldLc, oldRemote, oldIndex, oldQuality, oldGreen))
+            } else {
+                oldRemote?.let(::releaseSoon)
+                runCatching { oldExo.release() }
+            }
+        }
+        activeMainListener = null
+        detachDecoderWatch()
+        val newExo = entry.exo
+        loadControl = entry.loadControl
+        player = newExo
+        val listener = mainListenerFor(newExo)
+        newExo.addListener(listener)
+        activeMainListener = listener
+        attachDecoderWatch(newExo)
+        runCatching { newExo.setAudioAttributes(mediaAudioAttributes(), false) }
+        runCatching { newExo.setHandleAudioBecomingNoisy(true) }
+        runCatching { newExo.setWakeMode(if (keepAliveInBackground) C.WAKE_MODE_NETWORK else C.WAKE_MODE_NONE) }
+        runCatching { newExo.volume = 1f }
+        runCatching { newExo.setPlaybackSpeed(speed) }
+        // 第二层画面由各页 PlayerView 承载时（pageViews 非空）交给 refreshPagePlayers 处理；
+        // TV 第二层是单一 playerView、首页 feed 是单 feedSurfaceView，主备互换/回切后必须立刻重绑，
+        // 否则声音已在新实例上播，画面仍停在旧实例或旧帧。
+        if (!auxPreloadEnabled || pageViews.isEmpty()) {
+            feedSurfaceView?.let { view -> if (view.player !== newExo) view.player = newExo }
+            playerView?.let { view -> if (view.player !== newExo) view.player = newExo }
+        }
+        index = targetIndex
+        remote = entry.remote
+        // 解除暂停留存时的加载冻结：回切先用轻缓冲档续播（不立刻拉 30s 抢邻集带宽），
+        // 稳定停留后再由 scheduleSteadyBuffer 切回稳态大缓冲。
+        runCatching { entry.loadControl.beginLite() }
+        scheduleSteadyBuffer(newExo, targetIndex)
+        // 已播池里的流在暂停期间已停预读；回切稳定后再恢复，避免连切时两路预读抢带宽。
+        scheduleWidenAhead(newExo, targetIndex, entry.remote)
+        qualityLabel = entry.qualityLabel
+        nonAlignedDowngraded = entry.greenDowngraded
+        autoDowngraded = false
+        qualityOverride = null
+        failedQualityLabel = ""
+        decodeRetries = 0
+        sourceRetries = 0
+        error = null
+        errorKind = ""
+        switchingTo = -1
+        stopDanmaku()
+        danmakuLoaded = 0
+        val state = newExo.playbackState
+        val readyNow = state == Player.STATE_READY
+        ready = readyNow
+        buffering = !readyNow && state != Player.STATE_ENDED
+        loadingLabel = if (readyNow) "" else "正在切换第 ${targetIndex + 1} 集"
+        duration = runCatching { newExo.duration }.getOrDefault(0L).coerceAtLeast(0L)
+        position = runCatching { newExo.currentPosition }.getOrDefault(0L).coerceAtLeast(0L)
+        firstFrameSettleAt = 0L
+        firstFrameReady = renderedFirstFrame[newExo] == true
+        val atEnd = runCatching {
+            val d = newExo.duration
+            newExo.playbackState == Player.STATE_ENDED || (d > 0L && newExo.currentPosition >= d - 500L)
+        }.getOrDefault(false)
+        if (atEnd) runCatching { newExo.seekTo(0L) }
+        newExo.playWhenReady = allowAutoPlay()
+        if (newExo.playbackState == Player.STATE_IDLE) runCatching { newExo.prepare() }
+        auxDirection = if (targetIndex > oldIndex) 1 else -1
+        ensureAuxAround(targetIndex)
+        refreshPagePlayers()
+        pageViews[targetIndex]?.let { view ->
+            // 回切页若已绑着该实例，不先清空重挂（会重建输出 Surface 丢掉已缓冲的首帧）。
+            runCatching { if (view.player !== newExo) view.player = newExo }
+        }
+        if (readyNow) {
+            newExo.videoFormat?.let { noticeGreenRiskIfNeeded(it.width, it.height) }
+            promoteFirstFrameIfReady()
+            startDanmaku()
+        }
+        PlaybackDiagnostics.event("SHARE_RESUME", "resume played player from share pool", mapOf(
+            "fromIndex" to oldIndex, "targetIndex" to targetIndex, "state" to state,
+        ))
+        return true
+    }
+
+    /** 会话彻底释放时销毁预渲染槽（仅 release() 调用；普通进出第二层只清内容复用实例）。 */
+    private fun releaseAuxPlayers() {
+        auxPreloadEnabled = false
+        clearAuxPreparedCache()
+        clearSharePool()
+        renderedFirstFrame.clear()
+        // 先解除页面 surface 绑定，再释放辅助实例（SurfaceView 不能挂着已 release 的 player）。
+        detachPageViews()
+        auxSlots.forEach { slot ->
+            clearAuxSlot(slot)
+            runCatching { slot.exo.release() }
+        }
+        auxSlots.clear()
+        auxSurfaceHost?.let { host ->
+            runCatching { (host.parent as? ViewGroup)?.removeView(host) }
+        }
+        auxSurfaceHost = null
+        pagePlayers.clear()
+        pageViews.clear()
+        pageShownFrame.clear()
     }
 
     // ------------------------------------------------------------ 单实例 playlist 预载
@@ -1872,6 +3584,9 @@ class PlayerSession(
         PlaybackDiagnostics.event("QUEUE_START", "fetch next episode", mapOf("targetIndex" to nextIndex, "generation" to requestGeneration))
         queueJob = scope.launch {
             val pending = AtomicReference<PreparedStream?>(null)
+            val selfJob = coroutineContext[Job]
+            val creating = AtomicReference<RemoteVideo?>(null)
+            selfJob.abortRemoteOnCancel(creating)
             try {
                 val prepared = withContext(Dispatchers.IO) {
                     // 剧内 5 集批预热正在后台把 +1 完整地址落进 90s 缓存；最多短候 600ms，
@@ -1885,8 +3600,13 @@ class PlayerSession(
                         delay(60L)
                     }
                     runCatching {
-                        createPreparedStream(repository.http, targetId, aheadBytes = preloadAheadBytes())
+                        createPreparedStream(
+                            repository.http, targetId, aheadBytes = preloadAheadBytes(),
+                            cancelCheck = { selfJob?.isActive == false },
+                            onVideoCreated = { creating.set(it) },
+                        )
                             .also(pending::set)
+                            .also { creating.set(null) }
                             .also { it.video.warm() } // 启动后台预读：切集后首帧到连续播放不断流
                     }.getOrNull()
                 }
@@ -1896,6 +3616,22 @@ class PlayerSession(
                     return@launch
                 }
                 queuePreparingIndex = -1
+                // 第二层已启用预渲染：第一层遗留的在途预载不再追加 playlist，
+                // 直接落进邻集预解析缓存，正在等的邻槽可立刻接管——零重复解析/下载。
+                if (auxPreloadEnabled) {
+                    if (nextIndex == index + 1) {
+                        pending.compareAndSet(prepared, null)
+                        storeCachedPrepared(nextIndex, targetId, prepared)
+                        result.cancel()
+                        PlaybackDiagnostics.event("AUX_HANDOFF_READY", "in-flight queue stream handed to aux cache", mapOf(
+                            "targetIndex" to nextIndex, "episodeId" to targetId, "quality" to prepared.quality,
+                        ))
+                        ensureAuxAround(index)
+                    } else {
+                        result.cancel()
+                    }
+                    return@launch
+                }
                 // 先把流从 finally 的兜底关闭里移出所有权，再交出结果：
                 // 用户抢先点下一集时 prepare 会等待并接管它，绝不能在这里被误关。
                 pending.compareAndSet(prepared, null)
@@ -1944,6 +3680,9 @@ class PlayerSession(
         val generation = ++previousGeneration
         previousPreparingIndex = prevIndex
         previousJob = scope.launch {
+            val selfJob = coroutineContext[Job]
+            val creating = AtomicReference<RemoteVideo?>(null)
+            selfJob.abortRemoteOnCancel(creating)
             val cacheId = episodeKey(targetId)
             val deadline = SystemClock.elapsedRealtime() + QUEUE_CACHE_WAIT_MS
             // 让 +1 与当前集先拿资源，再短候上一集地址落缓存。
@@ -1955,7 +3694,12 @@ class PlayerSession(
             }
             val prepared = withContext(Dispatchers.IO) {
                 runCatching {
-                    createPreparedStream(repository.http, targetId, aheadBytes = PRELOAD_AHEAD_DEFAULT_BYTES)
+                    createPreparedStream(
+                        repository.http, targetId, aheadBytes = PRELOAD_AHEAD_DEFAULT_BYTES,
+                        cancelCheck = { selfJob?.isActive == false },
+                        onVideoCreated = { creating.set(it) },
+                    )
+                        .also { creating.set(null) }
                         .also { it.video.warm() }
                 }.getOrNull()
             }
@@ -2115,12 +3859,48 @@ class PlayerSession(
             startDanmaku()
         }
         PlaybackDiagnostics.event("EPISODE_TRANSITION_END", "playlist transition applied", mapOf("episodeIndex" to index, "hasQueuedStream" to (queued != null)))
-        queueNextEpisode(newIndex)
-        if (com.hongguotv.nativeapp.DeviceFormDetector.detect(context) !=
-            com.hongguotv.nativeapp.DeviceForm.TV
-        ) {
-            queuePreviousEpisode(newIndex)
+        if (auxPreloadEnabled) {
+            refreshPagePlayers()
+            ensureAuxAround(newIndex)
+        } else {
+            queueNextEpisode(newIndex)
+            if (com.hongguotv.nativeapp.DeviceFormDetector.detect(context) !=
+                com.hongguotv.nativeapp.DeviceForm.TV
+            ) {
+                queuePreviousEpisode(newIndex)
+            }
         }
+    }
+
+    /**
+     * 进入第二层时接管第一层 playlist 队列里正在预载的下一集：
+     * 不取消在途协程，只摘掉已追加的 playlist 项；它完成后会落进邻集预解析缓存，
+     * 由邻槽直接挂载。返回 false 表示没有可接管的在途任务，调用方按原逻辑 discardQueue。
+     */
+    private fun handoffQueueToAux(): Boolean {
+        if (queueJob?.isActive != true || queueInFlight?.isActive != true) return false
+        val target = queuePreparingIndex
+        if (target != index + 1 || target !in episodes.indices) return false
+        val targetId = episodes[target]
+        val exo = player
+        if (queuedAppended && exo != null) {
+            for (i in exo.mediaItemCount - 1 downTo 0) {
+                if (i != exo.currentMediaItemIndex && exo.getMediaItemAt(i).mediaId == targetId) {
+                    runCatching { exo.removeMediaItem(i) }
+                }
+            }
+        }
+        queuedIndex = -1
+        queuedAppended = false
+        queuedStream?.video?.let(::releaseSoon)
+        queuedStream = null
+        discardPrevious()
+        // 结果改由 queueJob 按 auxPreloadEnabled 分支写进邻集缓存；旧 deferred 不再有人消费。
+        queueInFlight = null
+        PlaybackDiagnostics.event("AUX_HANDOFF_QUEUE", "keep first-layer queue flight for aux", mapOf(
+            "targetIndex" to target, "episodeId" to targetId,
+        ))
+        return true
     }
 
     /** 关闭预载通道：把已追加的下一集从队列里摘掉，再释放它的数据源。 */
@@ -2411,7 +4191,9 @@ class PlayerSession(
     private fun checkFrameStall(exo: ExoPlayer) {
         val lastFrameAt = lastVideoFrameAtMs
         // 守卫 1：只有「确实在播放」才检测。暂停/缓冲/未就绪/出错时无帧是正常的。
-        val inNormalPlayback = ready && !buffering && error.isNullOrEmpty() &&
+        // 另外新集首帧尚未出画前也不做停滞判定：切集等待本身可能长达 10s+，不能把加载
+        // 时间算成「无新帧」，否则 READY 后第一轮心跳就会立刻 seek 打断刚出的首帧。
+        val inNormalPlayback = ready && firstFrameReady && !buffering && error.isNullOrEmpty() &&
             exo.playbackState == Player.STATE_READY && exo.isPlaying
         // 守卫 2：片尾区间交给正常的 STATE_ENDED / 预载过渡处理，不在这里 seek，避免抢切集。
         val nearEnd = duration > 0L && position >= duration - 3_000L
@@ -2856,6 +4638,8 @@ class PlayerSession(
     fun seekTo(ms: Long) {
         val exo = player ?: return
         val target = ms.coerceIn(0L, if (duration > 0) duration else Long.MAX_VALUE)
+        // 拉进度是用户主动 seek，不是切集：清掉可能残留的切集文案，缓冲时显示通用提示。
+        clearSwitchLoadingLabel()
         exo.seekTo(target)
         position = target
         // 同步弹幕层：把焦点水位线移到落点、清掉在途槽位，避免跳转后连播一串历史焦点。
@@ -3075,6 +4859,10 @@ class PlayerSession(
     fun switchSeries(next: com.hongguotv.core.Series, nextEpisodes: List<String>) {
         if (released || nextEpisodes.isEmpty()) return
         if (next.id == series.id) return
+        // 切剧前先让旧页画面层脱离播放器：新页视图只在会话切到新剧后才创建，
+        // 先断开可保证旧剧最后一帧不会经共享 exo 再输出到任何 TextureView 上。
+        feedSurfaceView?.let { view -> if (view.player === player) view.player = null }
+        if (auxPreloadEnabled) resetAuxForNavigate()
         // 先用「旧剧」身份落盘当前进度：save() 读 series/episodes/index/position，
         // 若换成新剧数据后再 prepare（内部会 saveLeavingEpisode），旧进度会被记到新剧名下。
         saveLeavingEpisode()
@@ -3187,6 +4975,8 @@ class PlayerSession(
 
     /** 让当前这一集的取流地址缓存立即失效，下一次 stream() 会重新签名并避开这条死地址。 */
     private fun invalidateStreamAddress() {
+        // 旧签名地址可能被邻集预解析缓存复用，一并不会再命中死地址。
+        clearAuxPreparedCache()
         runCatching {
             val videoId = episodes.getOrNull(index) ?: return@runCatching
             val key = episodeKey(videoId)
@@ -3205,6 +4995,7 @@ class PlayerSession(
         nonAlignedDowngraded = false
         failedQualityLabel = ""
         decodeRetries = 0
+        clearAuxPreparedCache()
         prepare(index, position)
     }
 
@@ -3230,6 +5021,7 @@ class PlayerSession(
         val next = previous.next(library.rotationScope)
         val rebuild = VideoRotation.requiresSurfaceRebuild(previous, next)
         if (rebuild) {
+            if (auxPreloadEnabled) resetAuxForNavigate()
             val resumeAt = runCatching { player?.currentPosition ?: position }.getOrDefault(position)
             val wasPlaying = playing
             pendingRotationRebuild = Triple(index, resumeAt.coerceAtLeast(0L), wasPlaying)
@@ -3387,8 +5179,12 @@ class PlayerSession(
         saveLeavingEpisode()
         settleWatchTime() // 结算最后一段真实观看秒数，退出不丢账
         released = true
+        // 会话退出时兜底放开首帧闸门，避免首帧失败的会话把后台 JS 永久挂起。
+        JsFirstFrameGate.open()
         // 尽早取消本会话触发的剧内批预热，避免退出后继续占着 JS 闸门。
         onRelease?.invoke()
+        // 销毁第二层相邻集预渲染槽（先停后放，解除页面映射）。
+        releaseAuxPlayers()
         PlaybackCoordinator.unregister(this)
         // 会话结束放弃音频焦点，避免退出后仍占用焦点影响其它 app。
         abandonAudioFocus()
@@ -3436,6 +5232,10 @@ class PlayerSession(
     }
 
     private companion object {
+        /** 设备形态探测结果缓存：只探测一次，构造期 [isTvDevice] 也能安全读取。 */
+        @Volatile
+        private var cachedTvDevice: Boolean? = null
+
         /** 片源不报时长时，弹幕窗口按这个跨度铺开（短剧远达不到 45 分钟）。 */
         const val UNKNOWN_DURATION_MS = 45 * 60_000L
 
@@ -3468,6 +5268,11 @@ class PlayerSession(
 
         /** seek 到队列下一项后迟迟没有过渡回调时的兜底时限。 */
         const val SWITCH_FALLBACK_MS = 1_200L
+        /**
+         * 首帧兜底的渲染宽限：READY 只说明媒体可播，首帧提交到 TextureView 通常晚一个渲染周期。
+         * 必须等满这个窗口仍没收到 onRenderedFirstFrame 才绕过回调放行，避免把上一轮残留画面先放出来。
+         */
+        const val FEED_FIRST_FRAME_FALLBACK_MS = 300L
 
         /** 下一集预载等待剧内批预热把 +1 地址落进缓存的上限；超时直接现场解析。 */
         /** 下一集预载对 +1 地址缓存的短候上限：预热未命中时不白等太久，尽快起解析。 */
@@ -3489,6 +5294,55 @@ class PlayerSession(
         const val PRELOAD_AHEAD_MAX_BYTES = 32L * 1024 * 1024
         /** 预载流默认预读窗口（码率未知时兜底）。 */
         const val PRELOAD_AHEAD_DEFAULT_BYTES = 8L * 1024 * 1024
+
+        /**
+         * 多路首帧预渲染池（对齐 MyDouyin PhoneFeedPlayerPool / 官方 VideoPrepareManager）：
+         * 常驻 5 路独立 ExoPlayer，每路完成「取流 → 首块 → 解码第 0 帧 → 立刻冻结+停预读」，
+         * 覆盖当前集顺向 +1/+2/+3/+4 与逆向 -1；切到任一集直接命中已出首帧的实例，
+         * 显示画面后再由主路边播边缓冲。强弱网统一「完全首帧、0 缓冲、优先首帧」：
+         * 一次只让一路占用首块带宽，出帧即链式启动下一路，绝不多路抢带宽。
+         */
+        const val AUX_SLOT_COUNT = 5
+        /** 首帧池按距离错峰启动（保留兼容常量，链式模式下同时只有一路在途）。 */
+        const val AUX_SLOT_STAGGER_FAST_MS = 60L
+        const val AUX_SLOT_STAGGER_MS = 180L
+        const val AUX_PREFETCH_AHEAD = 1
+        /** 强弱网统一：第一层首帧未出画时 aux 池完全让路，最长等待这么久后兜底启动。 */
+        const val AUX_COLD_WAIT_MAIN_FRAME_MS = 10_000L
+        /** 已播暂停实例池（对齐官方 ShortPlayerSharePool）：只保留最近播过的集，回切直接 resume。 */
+        const val SHARE_POOL_MAX = 1
+        /** 邻集预解析缓存：LRU 容量、有效期（与脚本地址缓存 90s 对齐）、窗口半径。 */
+        const val AUX_PREPARED_CACHE_MAX = 6
+        const val AUX_PREPARED_TTL_MS = 90_000L
+        const val AUX_PREFETCH_RADIUS = 5
+        const val AUX_LOOKAHEAD_SLOT_WAIT_MS = 150L
+        const val AUX_LOOKAHEAD_POLL_MS = 50L
+        const val PROMOTED_FAST_START_MS = 1_500L
+        const val PAGE_FIRST_FRAME_FALLBACK_MS = 400L
+        /** 邻槽等待在途深度预取落缓存的上限；一次脚本解析 + 首块准备在弱网下可达数秒，
+         *  必须覆盖完整一轮，否则超时后邻槽会另起一路重复 prepare 同一集。 */
+        const val AUX_SLOT_FLIGHT_WAIT_MS = 5_000L
+        /** 深度预解析（+2 立即，+3/-2 错峰）的节拍与单集等待上限。 */
+        const val AUX_LOOKAHEAD_STAGGER_MS = 200L
+        const val AUX_LOOKAHEAD_FETCH_WAIT_MS = 2_500L
+        /** 邻槽解析中时，主路等待其挂上媒体源再主备互换的上限；宁可等槽完成也不取消重解析。 */
+        const val AUX_PENDING_TAKEOVER_MS = 8_000L
+        /** 主路稳定停留这么久后才切稳态 15s/30s 缓冲、启动 8~32MB 后台预读。 */
+        const val AUX_STEADY_BUFFER_DELAY_MS = 4_000L
+        /** 主路稳定播放这么久后再启动后台预读（8~32MB）：连续快切期间只留邻槽/深集首块占带宽。 */
+        const val AUX_AHEAD_WIDEN_DELAY_MS = AUX_STEADY_BUFFER_DELAY_MS
+        /** 邻槽/深集预取只为首帧服务，强网首块 256KB、弱网 64KB；主路弱网首块 128KB、强网 256KB。 */
+        const val AUX_FIRST_CHUNK_PREFETCH_BYTES = 256 * 1024
+        const val AUX_FIRST_CHUNK_WEAK_BYTES = 64 * 1024
+        const val MAIN_FIRST_CHUNK_WEAK_BYTES = 128 * 1024
+        /** 第二层后台地址预热让位给邻槽/深集交互取流的延迟（先让交互调用占到同集单飞）。 */
+        const val AUX_WARM_PRIORITY_DELAY_MS = 250L
+        /** 弱网判定：带宽估计低于该值（bps），或首块准备实测超过该时长（ms）即收敛深预取并发。 */
+        const val AUX_WEAK_NETWORK_BPS = 3_000_000L
+        const val AUX_SLOW_FIRST_CHUNK_MS = 2_500L
+        const val AUX_SLOW_WINDOW_MS = 30_000L
+        /** 弱网下等邻槽首帧就绪再起 +2 深预取的上限。 */
+        const val AUX_WEAK_ADJ_WAIT_MS = 6_000L
 
     }
 }

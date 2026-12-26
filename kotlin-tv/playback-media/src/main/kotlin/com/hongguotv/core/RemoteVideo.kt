@@ -20,12 +20,27 @@ private const val DEFAULT_REFERER = "https://novel.snssdk.com/"
 class RemoteVideo(
     private val http: OkHttpClient,
     val info: StreamInfo,
-    private val chunkBytes: Int = 2*1024*1024,
-    private val aheadBytes: Long = 8*1024*1024L,
+    private val chunkBytes: Int = 512*1024,
+    /** 首块短读上限：只取 moov/首帧所需，避免预渲染/冷起播时为一个 2MB 整块等满带宽。 */
+    private val firstChunkBytes: Int = minOf(chunkBytes, 512*1024),
+    /**
+     * 首帧前的小块粒度：首块之后到 [earlyLimitBytes] 之前按这个小块分段请求，
+     * 避免解码器只差几十 KB 就能出第 0 帧时，却被迫等完整个 512KB 后续块
+     * （弱网 512KB 单块要 5~20s，日志里首块完成后首帧还要再等 6.9s 正是这个原因）。
+     */
+    private val earlyChunkBytes: Int = 64 * 1024,
+    /** 小块区上限，必须是 [chunkBytes] 的整数倍，且与首块/小块边界对齐（默认 1MB）。 */
+    private val earlyLimitBytes: Long = 1024L * 1024L,
+    aheadBytes: Long = 8*1024*1024L,
     /** 离线播放：本地已解密的明文 MP4。非空时所有 range 读取走本地文件，不联网。 */
     private val localFile: File? = null,
 ): Closeable {
+    private var aheadBytes: Long = aheadBytes
     @Volatile private var closed=false
+    /** 后台预读暂停开关：流被暂停/存入已播池/切走后停读，避免多个 8~32MB 预读同时吃满带宽。 */
+    @Volatile private var aheadPaused=false
+    /** 正在进行的预读请求；pauseAhead 时立即取消，不等它下完一整个 512KB。 */
+    @Volatile private var aheadCall: Call? = null
     private val calls=mutableSetOf<Call>()
     @Volatile private var localRaf: RandomAccessFile? = null
     /** 视频轨道显示宽高，来自 MP4 tkhd（与 ExoPlayer 上报同源）。prepare() 之后才可用，懒解析一次。 */
@@ -65,7 +80,7 @@ class RemoteVideo(
     }
     fun stats(): Stats = synchronized(lock) { Stats(readerChunks,aheadChunks,hitChunks,missChunks,fetchedBytes) }
 
-    private fun range(start: Long,end: Long,maxAttempts: Int = 3): Range {
+    private fun range(start: Long,end: Long,maxAttempts: Int = 3, trackAsAhead: Boolean = false): Range {
         if(closed) throw IOException("播放请求已取消")
         require(start>=0 && end>=start && end-start<8*1024*1024)
         val local = localFile
@@ -99,6 +114,17 @@ class RemoteVideo(
         val request=builder.build()
         return NetworkRetry.execute(request, maxAttempts) {
             val call=http.newCall(request)
+            if (trackAsAhead) {
+                // 先登记再复核暂停标记，与 pauseAhead 互斥：
+                // 要么暂停先到、这里直接放弃，要么这里登记后暂停能取消掉在途预读。
+                aheadCall = call
+                synchronized(lock) {
+                    if (aheadPaused || closed) {
+                        aheadCall = null
+                        throw IOException("预读已暂停")
+                    }
+                }
+            }
             synchronized(calls) { if(closed) throw IOException("播放请求已取消"); calls+=call }
             try {
                 RequestScope.execute(call) { response ->
@@ -116,13 +142,40 @@ class RemoteVideo(
                     if(bytes.size!=n) throw java.io.EOFException("视频分段长度不完整：期望 ${n} 字节，实际 ${bytes.size} 字节")
                     Range(bytes,full)
                 }
-            } finally { synchronized(calls) { calls-=call } }
+            } finally {
+                if (trackAsAhead) aheadCall = null
+                synchronized(calls) { calls-=call }
+            }
         }
     }
-    private fun fetchChunk(start: Long,maxAttempts: Int = 3): Range {
-        val requestedEnd=if(start>Long.MAX_VALUE-chunkBytes.toLong()) Long.MAX_VALUE else start+chunkBytes.toLong()
+    /**
+     * 首块从 0 起只覆盖 [0, firstChunkBytes)；首帧区（< [earlyLimitBytes]）按 [earlyChunkBytes]
+     * 细粒度分段，让解码器拿到第 0 帧所需的那几十 KB 就立刻开工，而不是等 512KB 整块；
+     * 超过首帧区后仍按 512KB 对齐，保持长播/预读的请求效率不变。
+     */
+    private fun chunkStartAt(offset: Long): Long {
+        if (offset < firstChunkBytes) return 0L
+        if (offset < earlyLimitBytes) {
+            val rel = offset - firstChunkBytes
+            return firstChunkBytes + (rel / earlyChunkBytes) * earlyChunkBytes
+        }
+        val aligned = offset - offset % chunkBytes
+        return if (aligned == 0L && firstChunkBytes < chunkBytes) firstChunkBytes.toLong() else aligned
+    }
+    private fun nextChunkStart(start: Long): Long {
+        if (start == 0L && firstChunkBytes < chunkBytes) return firstChunkBytes.toLong()
+        if (start >= firstChunkBytes && start < earlyLimitBytes) return start + earlyChunkBytes
+        return start + chunkBytes
+    }
+    private fun fetchChunk(start: Long,maxAttempts: Int = 3,trackAsAhead: Boolean = false): Range {
+        val size = when {
+            start == 0L -> firstChunkBytes.toLong()
+            start >= firstChunkBytes && start < earlyLimitBytes -> earlyChunkBytes.toLong()
+            else -> chunkBytes.toLong()
+        }
+        val requestedEnd=if(start>Long.MAX_VALUE-size) Long.MAX_VALUE else start+size
         val end=if(total>0) minOf(total,requestedEnd)-1 else requestedEnd-1
-        return range(start,end,maxAttempts)
+        return range(start,end,maxAttempts,trackAsAhead)
     }
     private fun inFlightLocked(start: Long)=fetchingRead==start || fetchingAhead==start
     /** Fetch one chunk into the cache from the reader path; waits out an in-flight duplicate. */
@@ -259,21 +312,62 @@ class RemoteVideo(
         synchronized(lock) { lastRead=0; ensureAheadLocked(); lock.notifyAll() }
         return this
     }
+
+    /**
+     * Warms the stream and, when given, widens the read-ahead window for a stream first parsed
+     * with a smaller window (e.g. deep neighbour prefetch, later handed to a playback slot).
+     */
+    @Synchronized fun warm(aheadBytes: Long): RemoteVideo {
+        if (aheadBytes > this.aheadBytes) this.aheadBytes = aheadBytes
+        return warm()
+    }
+
+    /**
+     * Widens the read-ahead window without rewinding the read cursor. Used when a
+     * first-frame-only neighbour stream is promoted to the main playback slot.
+     */
+    @Synchronized fun widen(aheadBytes: Long): RemoteVideo {
+        if (aheadBytes > this.aheadBytes) this.aheadBytes = aheadBytes
+        synchronized(lock) { ensureAheadLocked(); lock.notifyAll() }
+        return this
+    }
+
+    /**
+     * 暂停后台预读：离开主路进入已播池/被新集顶替后，这条流不再需要继续往缓存里灌
+     * 8~32MB，否则连续切集时新旧两路同时满速预读会把 512KB 的邻集首块挤到数秒。
+     * 在途的预读块也立即取消，不等它白下完。
+     */
+    @Synchronized fun pauseAhead(): RemoteVideo {
+        synchronized(lock) { aheadPaused = true; lock.notifyAll() }
+        runCatching { aheadCall?.cancel() }
+        return this
+    }
+
+    /** 恢复后台预读（重新回到主路且确认稳定播放后调用）。 */
+    @Synchronized fun resumeAhead(): RemoteVideo {
+        synchronized(lock) {
+            aheadPaused = false
+            ensureAheadLocked()
+            lock.notifyAll()
+        }
+        return this
+    }
+
     private fun ensureAheadLocked() {
         if(aheadBytes<=0 || aheadThread!=null || closed || total<=chunkBytes) return
         val thread=Thread({ aheadLoop() },"RemoteVideo-ahead")
         thread.isDaemon=true; aheadThread=thread; thread.start()
     }
     private fun nextMissingLocked(): Long {
-        if(total<=0) return -1
+        if(total<=0 || aheadPaused || aheadBytes<=0) return -1
         val aheadEnd=if(lastRead>Long.MAX_VALUE-aheadBytes) Long.MAX_VALUE else lastRead+aheadBytes
         val target=minOf(total,aheadEnd)
-        var at=lastRead-lastRead%chunkBytes
-        while(at<target) { if(!cache.containsKey(at) && !inFlightLocked(at) && at !in aheadFailed) return at; at+=chunkBytes }
+        var at=chunkStartAt(lastRead)
+        while(at<target) { if(!cache.containsKey(at) && !inFlightLocked(at) && at !in aheadFailed) return at; at=nextChunkStart(at) }
         return -1
     }
     private fun evictLocked() {
-        val floor=lastRead-lastRead%chunkBytes
+        val floor=chunkStartAt(lastRead)
         cache.keys.filter { it!=0L && it<floor }.forEach { cache.remove(it) }
 
         // Failure bookkeeping is only useful while a failed chunk is inside the active
@@ -291,7 +385,7 @@ class RemoteVideo(
                 next=synchronized(lock) {
                     var candidate=-1L
                     while(!closed && candidate<0L) {
-                        candidate=nextMissingLocked()
+                        candidate=if (aheadPaused) -1L else nextMissingLocked()
                         if(candidate<0L) lock.wait()
                     }
                     if(closed) -1L else { fetchingAhead=candidate; candidate }
@@ -299,9 +393,14 @@ class RemoteVideo(
             } catch(e: InterruptedException) { return }
             if(next<0) return
             try {
-                val chunk=fetchChunk(next,maxAttempts=1)
+                val chunk=fetchChunk(next,maxAttempts=1,trackAsAhead=true)
                 synchronized(lock) { if(total==0L) total=chunk.total; if(!closed) { cache[next]=chunk.bytes; evictLocked() }; aheadFailed.remove(next); aheadAttempts.remove(next); fetchingAhead=-1L; aheadChunks++; fetchedBytes+=chunk.bytes.size; lock.notifyAll() }
             } catch(e: Exception) {
+                // pauseAhead 取消在途请求 / 暂停后不再重试：不清失败计数，恢复后从同一块继续。
+                if (aheadPaused) {
+                    synchronized(lock) { fetchingAhead=-1L; lock.notifyAll() }
+                    continue
+                }
                 // Runtime/parse errors from a malformed response must not escape this
                 // daemon worker as an uncaught exception and crash the whole process.
                 // They are marked permanent for this offset; foreground reads can retry.
@@ -363,9 +462,9 @@ class RemoteVideo(
         }
         var at=start
         while(at<end) {
-            val k=at-at%chunkBytes
+            val k=chunkStartAt(at)
             if(cached(k)) synchronized(lock) { hitChunks++ } else { synchronized(lock) { missChunks++ }; readChunk(k) }
-            at=k+chunkBytes
+            at=nextChunkStart(k)
         }
         return (end-start).toInt() to end
     }
@@ -373,7 +472,7 @@ class RemoteVideo(
     private fun copyInto(target: ByteArray,targetOffset: Int,start: Long,end: Long) {
         var pos=start; var written=0
         while(pos<end) {
-            val k=pos-pos%chunkBytes
+            val k=chunkStartAt(pos)
             val chunk=chunkOrFetch(k)
             val from=(pos-k).toInt()
             val count=minOf(chunk.size-from,(end-pos).toInt())

@@ -1,3 +1,5 @@
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
 import java.util.Properties
 plugins {
     id("com.android.application")
@@ -62,9 +64,23 @@ android {
         }
     }
 
-    // 保持 Android Gradle Plugin 默认产物名，兼容正式版与测试版发布工作流：
-    // app/build/outputs/apk/release/app-release.apk
+    // 保持 release 默认产物名：app/build/outputs/apk/release/app-release.apk
     // 版本名、版本码由 APK 内部 BuildConfig 和发布清单记录，不依赖文件名。
+}
+
+// debug 构建产物带构建时间戳，便于真机反复安装/回看时区分版本；release 产物名保持不变。
+val debugApkTimestamp: String = LocalDateTime.now()
+    .format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
+androidComponents {
+    onVariants { variant ->
+        if (variant.buildType == "debug") {
+            variant.outputs.forEach { output ->
+                (output as? com.android.build.api.variant.impl.VariantOutputImpl)
+                    ?.outputFileName
+                    ?.set("HongGuoTV-debug-$debugApkTimestamp.apk")
+            }
+        }
+    }
 }
 dependencies {
     // Use Android's built-in emoji font; do not bundle Emoji2's large font assets.

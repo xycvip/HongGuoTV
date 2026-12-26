@@ -83,6 +83,8 @@ class JsScriptRunner(
                     // 优先级从协程上下文读：取流路径会包 JsPriority.INTERACTIVE，可占预留位，
                     // 不用排在前面的后台预热之后；其余调用默认走后台队列。
                     val interactive = JsPriority.isInteractive(currentCoroutineContext())
+                    // 冷起播首帧前：后台 JS 全部挂起让路，首集取流独占运行时和网络带宽。
+                    JsFirstFrameGate.awaitIfBackground(interactive)
                     val runtime = JsRuntimeThreads.borrow(interactive)
                     JsRuntimeDiagnostics.event(
                         "JS_RUNTIME_ACQUIRED",

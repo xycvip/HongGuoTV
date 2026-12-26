@@ -36,7 +36,21 @@ class HongguoJsStreamSource(
 
     /** 详情页/邻剧预热：走后台队列，不能抢占交互预留位，否则「预热」就变成了「抢播」。 */
     fun prefetch(id: String, maxQuality: Int) {
-        runCatching { resolve(id, maxQuality, null, interactive = false) }
+        // 后台预热限流：弱网下 5 个预热 resolveMedia 同时灌满后台闸门（permits-1）和带宽，
+        // 日志里 POST 被拖到 8~15s、交互切集要排 3~6s。最多 2 路并发，拿不到槽就放弃这轮预热
+        // （切到那集时 stream() 会自己现解析），绝不堵住交互取流。
+        val acquired = try {
+            warmGate.tryAcquire(PREFETCH_SLOT_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+        if (!acquired) return
+        try {
+            runCatching { resolve(id, maxQuality, null, interactive = false) }
+        } finally {
+            warmGate.release()
+        }
     }
 
     private fun resolve(id: String, maxQuality: Int, avoidUrl: String?, interactive: Boolean): StreamInfo {
@@ -50,6 +64,81 @@ class HongguoJsStreamSource(
                 if (now - entry.at < CACHE_TTL_MS) return entry.info
             }
         }
+        // 同一条地址的并发解析单飞：队列预载、邻槽预渲染、深集预解析、首页预热
+        // 常常在同一时刻请求同一集；以前各自跑一遍完整的 resolveMedia（脚本里反复
+        // 拉分片校验/签名，一次 0.8~1.5 秒），不仅白耗流量，还互相拖慢首帧。
+        // 后到的调用共享在途结果（仍按自己的优先级等待，不重复触发脚本）。
+        if (fresh) return resolveRemote(id, maxQuality, avoidUrl, interactive)
+        val mine = Flight(java.util.concurrent.CompletableFuture(), interactive)
+        val prior = inFlight.putIfAbsent(cacheKey, mine)
+        if (prior != null) {
+            // 交互取流遇到后台预热在飞：绝不 awaitFlight 等它跑完。
+            // 弱网下一次后台 resolveMedia 要 3~7s，而它已经占着同集单飞权，
+            // 日志里邻槽交互解析被它拖到 5.4s 才出结果。这里用交互 flight 顶替占位
+            // 自己另起一路（可占预留位），后台完成后按 remove(key, prior) 不会误清；
+            // 旧的后台结果也不会覆盖更新的缓存（resolveRemote 内按解析开始时间判定）。
+            if (interactive && !prior.interactive) {
+                if (inFlight.replace(cacheKey, prior, mine)) {
+                    return try {
+                        val info = resolveRemote(id, maxQuality, null, true)
+                        mine.future.complete(info)
+                        info
+                    } catch (failure: Throwable) {
+                        mine.future.completeExceptionally(failure)
+                        throw failure
+                    } finally {
+                        inFlight.remove(cacheKey, mine)
+                    }
+                }
+                // prior 刚好结束并已移除：直接按交互解析（缓存若已写好会立即命中）。
+                return resolveRemote(id, maxQuality, null, true)
+            }
+            return awaitFlight(prior)
+        }
+        try {
+            // 抢到单飞权后再查一次缓存：可能刚被上一个同 key 调用写入。
+            cache[cacheKey]?.let { entry ->
+                if (System.currentTimeMillis() - entry.at < CACHE_TTL_MS) {
+                    mine.future.complete(entry.info)
+                    return entry.info
+                }
+            }
+            val info = resolveRemote(id, maxQuality, avoidUrl, interactive)
+            mine.future.complete(info)
+            return info
+        } catch (failure: Throwable) {
+            mine.future.completeExceptionally(failure)
+            throw failure
+        } finally {
+            inFlight.remove(cacheKey, mine)
+        }
+    }
+
+    private fun awaitFlight(flight: Flight): StreamInfo {
+        return try {
+            flight.future.get()
+        } catch (failure: java.util.concurrent.ExecutionException) {
+            val cause = failure.cause
+            when (cause) {
+                is IOException -> throw cause
+                is RuntimeException -> throw cause
+                else -> throw InterruptedIOException(cause?.message ?: "取流等待失败")
+            }
+        } catch (failure: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw InterruptedIOException("取流等待被中断")
+        }
+    }
+
+    private class Flight(
+        val future: java.util.concurrent.CompletableFuture<StreamInfo>,
+        val interactive: Boolean,
+    )
+
+    private fun resolveRemote(id: String, maxQuality: Int, avoidUrl: String?, interactive: Boolean): StreamInfo {
+        val startedAt = System.currentTimeMillis()
+        val fresh = !avoidUrl.isNullOrBlank()
+        val cacheKey = "$id|$maxQuality"
         val (seriesId, videoId) = parseEpisodeId(id)
         val task = JSONObject()
             .put("dramaId", seriesId)
@@ -81,8 +170,13 @@ class HongguoJsStreamSource(
             variants = variants,
         )
         if (!fresh) {
-            if (cache.size > MAX_ENTRIES) cache.entries.removeIf { now - it.value.at >= CACHE_TTL_MS }
-            cache[cacheKey] = Cached(info, now)
+            val at = System.currentTimeMillis()
+            if (cache.size > MAX_ENTRIES) cache.entries.removeIf { at - it.value.at >= CACHE_TTL_MS }
+            // 慢的旧解析（例如后台预热 5s 后才回来）不能覆盖更新的结果（交互取流已写），
+            // 用解析开始时间比较：晚开始的代表更新一轮的地址。
+            cache.compute(cacheKey) { _, old ->
+                if (old == null || old.at <= startedAt) Cached(info, at) else old
+            }
         }
         return info
     }
@@ -103,6 +197,11 @@ class HongguoJsStreamSource(
         private const val MAX_ENTRIES = 24
 
         private val cache = java.util.concurrent.ConcurrentHashMap<String, Cached>()
+        /** 同一条地址正在解析时的单飞占位：后到调用直接等结果，不再重复跑 resolveMedia。 */
+        private val inFlight = java.util.concurrent.ConcurrentHashMap<String, Flight>()
+        /** 后台预热最多 2 路并发：防止弱网下批量预热灌满 JS 闸门与带宽。 */
+        private val warmGate = java.util.concurrent.Semaphore(2)
+        private const val PREFETCH_SLOT_WAIT_MS = 1_200L
 
         /** 脚本热更新后清空，避免旧线路地址残留。 */
         fun clearCache() = cache.clear()

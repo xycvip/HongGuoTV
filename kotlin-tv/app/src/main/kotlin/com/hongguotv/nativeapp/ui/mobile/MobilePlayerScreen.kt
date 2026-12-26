@@ -13,7 +13,6 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -21,6 +20,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -101,11 +101,11 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
@@ -119,6 +119,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
@@ -151,6 +152,7 @@ import com.hongguotv.nativeapp.LandscapeVerticalGesture
 import com.hongguotv.nativeapp.TapGestureAction
 import com.hongguotv.nativeapp.R
 import com.hongguotv.nativeapp.ui.components.PlayerBufferingIndicator
+import com.hongguotv.nativeapp.ui.components.PulseDots
 import com.hongguotv.nativeapp.ui.player.BackgroundPlaybackBridge
 import com.hongguotv.nativeapp.ui.player.BackgroundPlaybackService
 import com.hongguotv.nativeapp.ui.player.PlayerSession
@@ -890,7 +892,7 @@ fun MobilePlayerScreen(
     ) {
         // ── 视频画面（TextureView 层，横竖屏切换无需重建 surface）────────────
         // 注意：视频区域外（竖屏横向片源上下黑边 / 横屏竖向片源左右黑边）保持纯黑，
-        // 不再叠加封面海报底纹或半透明遮罩，避免露出前一页的视觉元素。
+        // 不铺海报底纹；页内首帧前仅在中央显示暗色应用图标占位。
         key(session) {
             MobileEpisodePager(session, scrollEnabled = !landscape)
         }
@@ -915,7 +917,13 @@ fun MobilePlayerScreen(
 
 
         // ── 缓冲指示（TV / 手机共用）───────────────────────────────────────
-        PlayerBufferingIndicator(session.buffering, session.error, session.loadingLabel)
+        // 第二层首帧前由页面中央的暗色应用图标占位；出画后再出现真正的缓冲提示，
+        // 避免切集时叠一层「正在切换第 X 集」和脉冲点。
+        PlayerBufferingIndicator(
+            buffering = session.buffering && session.firstFrameReady,
+            error = session.error,
+            label = session.loadingLabel,
+        )
 
         // ── 双击播放/暂停图标反馈 ─────────────────────────────────────────
         AnimatedVisibility(
@@ -1415,8 +1423,9 @@ fun MobilePlayerScreen(
 // 工具函数
 // ─────────────────────────────────────────────────────────────────────────────
 
-private fun buildMobilePlayerView(ctx: Context, session: PlayerSession, slot: Int): PlayerView {
-    val view = android.view.View.inflate(ctx, R.layout.player_view_texture, null) as PlayerView
+private fun buildMobilePlayerView(ctx: Context): PlayerView {
+    // 手机端固定用 SurfaceView（零拷贝直通显示）：不需要 TV 端旋转画面时的纹理变换。
+    val view = android.view.View.inflate(ctx, R.layout.player_view_surface, null) as PlayerView
     return view.apply {
         useController = false
         isFocusable = false
@@ -1424,14 +1433,8 @@ private fun buildMobilePlayerView(ctx: Context, session: PlayerSession, slot: In
         descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
         setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
         setShutterBackgroundColor(android.graphics.Color.TRANSPARENT)
+        setBackgroundColor(android.graphics.Color.TRANSPARENT)
         findViewById<AspectRatioFrameLayout>(androidx.media3.ui.R.id.exo_content_frame)?.setAspectRatio(9f / 16f)
-        session.attachPlayerView(this)
-        post {
-            if (isAttachedToWindow) {
-                resizeMode = session.frameResizeMode
-                requestLayout()
-            }
-        }
     }
 }
 
@@ -1481,11 +1484,20 @@ private fun startBrightnessOrVolumeDelta(
  * 第二层「按集分页」的翻页容器，直接复用首页第一层 [MobileImmersiveHomeScreen] 的
  * `VerticalPager` 页面机制：每集一页、一页一集，按住上下拖动可实时跟手、松手前可滑回，
  * `settledPage` 即切集事件（与第一层 `settledPage` 驱动 `switchSeries` 一一对应）。
- * 当前停稳页绑定共享播放器，其余页纯黑（第二层无海报、无最后一帧快照）。
- * 自动连播 / 跨多集选集静默落位，不连滚过中间黑页；横屏保留原有手势配置不启用 Pager 拖动。
+ *
+ * 画面层对齐官方红果「主播放器 + 预渲染槽」的主备互换结构（见 PlayerSession 的
+ * `pagePlayers` / `setAuxPreloadEnabled`）：当前集绑主播放器，上下相邻集各绑一路静音预渲染
+ * 播放器（真实解码到首帧、渲染到各自页的 PlayerView）。上下拖动时邻页直接显示预渲染首帧，
+ * 松手切集只做主备互换，不重新取流/缓冲，切上一集与下一集都瞬时起播。
+ * 自动连播 / 跨多集选集静默落位；横屏保留原有手势配置不启用 Pager 拖动。
  */
 @Composable
 private fun MobileEpisodePager(session: PlayerSession, scrollEnabled: Boolean) {
+    // 仅在第二层挂载期间启用相邻集预渲染槽；退出第二层自动清理（保留实例供复用）。
+    DisposableEffect(session) {
+        session.setAuxPreloadEnabled(true)
+        onDispose { session.setAuxPreloadEnabled(false) }
+    }
     val lastIndex = (session.episodes.size - 1).coerceAtLeast(0)
     // 与第一层同样的「稳定单调 pageCount」：换季/分集列表抖动时不让 Pager measure 阶段 getKey 越界。
     val stablePageCount = remember(session) { mutableIntStateOf(session.episodes.size.coerceAtLeast(1)) }
@@ -1502,6 +1514,14 @@ private fun MobileEpisodePager(session: PlayerSession, scrollEnabled: Boolean) {
         val last = (session.episodes.size - 1).coerceAtLeast(0)
         if (pagerState.currentPage > last) pagerState.scrollToPage(last)
     }
+    // 手势跨过半页即提前按方向刷新单路备路与轻量预解析，松手落定时目标首帧已就绪。
+    // 手势跨过半页（currentPage 变化、尚未落定）就立刻按方向刷新单路备路与轻量预解析，
+    // 给备路留出拖动到松手之间的解码窗口；原先的 !pagerScrolling 条件会让它永不触发。
+    LaunchedEffect(pagerState.currentPage, scrollEnabled) {
+        if (scrollEnabled && pagerState.currentPage != settledPage) {
+            session.hintPreloadPage(pagerState.currentPage)
+        }
+    }
     // 与第一层同构：停稳页就是切集事件，拖动途中可随时滑回，不提前切集。
     var pagerDrivenIndex by remember(session) { mutableIntStateOf(-1) }
     LaunchedEffect(settledPage, pagerScrolling, session.series.id, scrollEnabled) {
@@ -1509,40 +1529,94 @@ private fun MobileEpisodePager(session: PlayerSession, scrollEnabled: Boolean) {
         pagerDrivenIndex = settledPage
         session.selectEpisode(settledPage)
     }
-    // 自动连播 / 选集面板 / 上下一集按钮：把 Pager 静默或动画同步到会话当前集。
+    // 自动连播 / 选集面板 / 上下一集按钮：静默落位，不用回弹动画，避免与手势互相打架。
     var handledManualNotice by remember(session) { mutableLongStateOf(session.manualSwitchNotice) }
     LaunchedEffect(session.series.id, session.index, session.manualSwitchNotice) {
         val target = session.index.coerceIn(0, lastIndex)
         val from = pagerState.currentPage
-        val manual = session.manualSwitchNotice != handledManualNotice
         handledManualNotice = session.manualSwitchNotice
-        if (from == target || target == pagerDrivenIndex) return@LaunchedEffect
-        if (manual && kotlin.math.abs(target - from) <= 1) {
-            pagerState.animateScrollToPage(target, animationSpec = tween(220, easing = FastOutSlowInEasing))
-        } else {
-            pagerState.scrollToPage(target)
+        // 用户手势已经滑到 pagerDrivenIndex，会话切集是异步的：
+        // 这期间 session.index 仍是旧值，绝不能按旧 index 把 Pager 弹回上一页。
+        if (pagerDrivenIndex >= 0 && target != pagerDrivenIndex &&
+            (from == pagerDrivenIndex || settledPage == pagerDrivenIndex)
+        ) {
+            return@LaunchedEffect
         }
+        if (pagerDrivenIndex >= 0 && target == pagerDrivenIndex) pagerDrivenIndex = -1
+        if (from == target || target == pagerDrivenIndex) return@LaunchedEffect
+        pagerState.scrollToPage(target)
     }
     VerticalPager(
         state = pagerState,
         modifier = Modifier.fillMaxSize().clipToBounds(),
         // 竖屏启用 Pager 原生拖动（按住滑动、可滑回）；横屏交给原有手势配置。
         userScrollEnabled = scrollEnabled,
-        beyondViewportPageCount = 1,
+        // 多预组合 4 页，让 5 路首帧池（+1/+2/+3/+4/-1）都直接绑定真实尺寸的页面 PlayerView 渲染，
+        // 不必先挤在 2x2 离屏 SurfaceView 上、切过去再换 Surface 重绘。
+        beyondViewportPageCount = 4,
         key = { it },
     ) { page ->
-        Box(Modifier.fillMaxSize().background(Color.Black)) {
-            // 与第一层 previewSettled 同口径：滑动途中停稳页不变，画面层保持 attach 不重建。
-            if (page == settledPage) {
-                AndroidView(
-                    factory = { ctx -> buildMobilePlayerView(ctx, session, 0) },
-                    update = { view ->
-                        view.resizeMode = session.frameResizeMode
-                        session.reapplyVideoLayerOrder()
-                    },
-                    onRelease = { view -> session.detachPlayerView(view) },
-                    modifier = Modifier.fillMaxSize(),
+        MobileEpisodeVideoPage(session, page)
+    }
+}
+
+/**
+ * 第二层单集画面页：每页各自持有一个 PlayerView（独立 TextureView，互不重建），
+ * 从 `session.pagePlayers` 取本页应绑定的播放器：当前集=主播放器，相邻集=预渲染槽。
+ * 槽位变化会通过 SnapshotStateMap 触发本页重组重绑，主备互换后同一页仍是同一个视频实例
+ * 或切到新的预渲染实例，全程无黑屏；`keep_content_on_player_reset` 继续保留离开页的最后一帧。
+ */
+@Composable
+private fun MobileEpisodeVideoPage(session: PlayerSession, page: Int) {
+    // 第二层不使用海报封面。切过去还没渲染首帧的页面保持纯黑，只在中央显示一枚
+    // 暗淡的应用图标等待首帧；首帧真正渲染后立即撤掉（保留上一帧的页面不会闪图标）。
+    val boundPlayer = session.pagePlayers[page]
+    val hasFrame = session.pageHasFrame(page)
+    // 首帧迟迟不出（弱网/切集等待）：超过阈值后给一条文字提示，避免一直只有一枚暗色图标像卡死。
+    var slowFirstFrameHint by remember(page, boundPlayer) { mutableStateOf(false) }
+    LaunchedEffect(hasFrame, boundPlayer) {
+        if (hasFrame) {
+            slowFirstFrameHint = false
+            return@LaunchedEffect
+        }
+        delay(350L)
+        if (!session.pageHasFrame(page)) slowFirstFrameHint = true
+    }
+    Box(
+        modifier = Modifier.fillMaxSize().background(Color.Black),
+        contentAlignment = Alignment.Center,
+    ) {
+        AndroidView(
+            factory = { ctx -> buildMobilePlayerView(ctx) },
+            update = { view ->
+                // 登记页面并由会话按 pagePlayers 绑定（当前页=主播放器，邻页=预渲染槽），
+                // pagePlayers 是 SnapshotStateMap，主备互换/槽位轮转会自动触发本块重跑。
+                session.bindPageView(page, view)
+                view.resizeMode = session.frameResizeMode
+                session.reapplyVideoLayerOrder()
+            },
+            onRelease = { view ->
+                session.unbindPageView(page, view)
+            },
+            modifier = Modifier.fillMaxSize(),
+        )
+        if (!hasFrame) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Image(
+                    painter = painterResource(R.drawable.ic_launcher_capsule),
+                    contentDescription = null,
+                    modifier = Modifier.size(72.dp).alpha(0.22f),
                 )
+                if (slowFirstFrameHint) {
+                    Spacer(Modifier.height(14.dp))
+                    PulseDots(Color.White)
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        "正在加载…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = com.hongguotv.nativeapp.ui.theme.Paper.Secondary,
+                    )
+                }
             }
         }
     }

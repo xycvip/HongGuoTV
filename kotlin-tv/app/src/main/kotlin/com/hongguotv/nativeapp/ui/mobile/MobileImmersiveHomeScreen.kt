@@ -495,10 +495,12 @@ fun MobileImmersiveHomeScreen(
             warmOverlayAllowed = true
         }
     }
-    // 首帧预热池：只消费 warmImmersiveNeighbors 落进 90s 缓存的 StreamInfo，给 +1 页解出第 0 帧。
-    // 地址缓存晚于停稳事件就绪（220ms 延迟 + 后台取流），所以低频补触发直到 +1 槽建立或超时；
+    // 首帧预热池：只消费 warmImmersiveNeighbors 落进 90s 缓存的 StreamInfo，给相邻页解出第 0 帧。
+    // 与第二层「多路并行首帧、切集自动补缺」同构：手机第一层按 +1 → -1 → +2 → +3 铺满暖槽
+    // （容量受硬解并发与运行时成败约束），切剧瞬间保留当前页已暖好的首帧贴帧，主路出画后释放。
+    // 地址缓存晚于停稳事件就绪（220ms 延迟 + 后台取流），所以低频补触发直到各目标槽建立或超时；
     // 主播放器尚未出视频轨或硬件不支持并发解码时 activate 直接返回 false，不空转。
-    LaunchedEffect(settledId, pagerScrolling, sharedSession) {
+    LaunchedEffect(settledId, pagerScrolling, sharedSession, sharedSession?.firstFrameReady) {
         val pool = warmPool ?: return@LaunchedEffect
         val s = sharedSession ?: return@LaunchedEffect
         if (pagerScrolling || settledId == null || items.isEmpty()) return@LaunchedEffect
@@ -509,18 +511,29 @@ fun MobileImmersiveHomeScreen(
             StartupCategory.AI -> vm.aiPool.value
         }
         fun activateOnce(): Boolean {
-            val page = settledPage.coerceIn(0, (liveItems().size - 1).coerceAtLeast(0))
+            val live = liveItems()
+            val page = settledPage.coerceIn(0, (live.size - 1).coerceAtLeast(0))
             return pool.activate(
                 page,
-                liveItems(),
+                live,
                 s.player?.videoFormat?.sampleMimeType,
                 s.videoWidth,
                 s.videoHeight,
+                // 切剧瞬间当前页若已有上一轮暖好的首帧，保留它贴帧直到主路出画。
+                includeCurrent = !s.firstFrameReady && pool.slotFor(page) != null,
             )
+        }
+        fun hasMissingForwardSlot(): Boolean {
+            val live = liveItems()
+            for (offset in 1..3) {
+                val p = settledPage + offset
+                if (p in live.indices && pool.slotFor(p) == null) return true
+            }
+            return false
         }
         if (!activateOnce()) return@LaunchedEffect
         var tries = 0
-        while (isActive && tries < 8 && pool.slotFor(settledPage + 1) == null) {
+        while (isActive && tries < 8 && hasMissingForwardSlot()) {
             delay(500L)
             tries++
             if (pagerScrolling || vm.immersiveHomeChannel.value != category) break
@@ -728,7 +741,19 @@ private fun ImmersiveSeriesPage(
     // 会让新页视频层提前 alpha=1，盖住海报和暖帧，露出共享 TextureView 上上一部剧的定格最后一帧。
     val pageFrameReady = pageSession != null && pageSession.firstFrameReady
     Box(Modifier.fillMaxSize().background(Color.Black)) {
-        // 封面只用于本页首帧前的打底。
+        // 自动试看画面层（共享模式下只有停住页 attach surface，避免相邻页抢占 session 的 slot 0）。
+        // 手机端视频层用 SurfaceView（直通显示），SurfaceView 位于窗口下层，无法像 TextureView
+        // 那样靠 Compose alpha 隐藏；因此封面/暖帧改为叠在视频层之上，首帧就绪后立即撤掉。
+        // 传 previewSettled 而非 previewActive：滑动途中停住页不变，画面层保持 attach 不重建。
+        // sessionMatches：停稳到 switchSeries 完成之间共享会话还停在上一部剧，此时绝不能创建
+        // 新页 PlayerView 并 attach——那会把旧剧最后一帧定格在新页上，随后首帧放行时闪出上一部剧的尾帧。
+        MobileFeedVideoLayer(
+            preview,
+            Modifier.fillMaxSize(),
+            active = previewSettled,
+            sessionMatches = pageSession != null,
+        )
+        // 封面只用于本页首帧前打底，叠在 SurfaceView 之上才有遮挡效果。
         if (!pageFrameReady) {
             MobileImage(
                 url = series.cover,
@@ -737,9 +762,7 @@ private fun ImmersiveSeriesPage(
                 fallback = series.title,
             )
         }
-        // 首帧预热槽的第 0 帧：海报停留窗口结束后才淡入，盖在封面之上、共享画面层之下。
-        // 主共享会话切到本页后 prepare + 拉首段仍需时间，这段时间由暖帧顶住，避免露出封面转圈；
-        // 主会话出首帧后暖帧 alpha 归零，但 TextureView 仍留在窗口里，回滑时不丢暖帧。
+        // 首帧预热槽的第 0 帧：海报窗口结束后淡入，盖在封面之上；主会话出首帧后立即撤掉。
         if (warmSlot != null) {
             WarmSlotFrame(
                 slot = warmSlot,
@@ -749,14 +772,6 @@ private fun ImmersiveSeriesPage(
                 modifier = Modifier.fillMaxSize(),
             )
         }
-        // 自动试看画面层（共享模式下只有停住页 attach surface，避免相邻页抢占 session 的 slot 0）。
-        // 传 previewSettled 而非 previewActive：滑动途中停住页不变，画面层保持 attach 不重建。
-        MobileFeedVideoLayer(
-            preview,
-            Modifier.fillMaxSize(),
-            active = previewSettled,
-            frameReady = pageFrameReady,
-        )
         // 上下压暗，保证白字在亮画面上也清晰
         Box(
             Modifier

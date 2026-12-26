@@ -64,6 +64,7 @@ import com.hongguotv.js.HongguoJsContent
 import com.hongguotv.js.DeviceRotation
 import com.hongguotv.js.HongguoJsStore
 import com.hongguotv.js.HongguoJsStreamSource
+import com.hongguotv.js.JsPriority
 import com.hongguotv.js.JsScriptUpdater
 import com.hongguotv.js.ScriptUpdateOutcome
 import com.hongguotv.nativeapp.ui.components.qrPngBytes
@@ -4127,51 +4128,86 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 失败静默：旧脚本没有 preloadVideos 导出时返回 legacy=true，调用方无需关心；
      * 真正播放时若未命中缓存，仍走原来的现场解析路径，不影响可用性。
      */
-    private suspend fun batchPreloadVideos(vids: List<String>) = withContext(Dispatchers.IO) {
-        if (vids.isEmpty()) return@withContext
-        val js = HongguoJsStore.getOrNull(getApplication(), repository.http) ?: return@withContext
-        // 预热是尽力而为：导出不存在（旧脚本）/网络失败都静默，不影响真正播放。
-        runCatching { js.call("preloadVideos", vids) }
-    }
-
-    private var episodeWarmJob: kotlinx.coroutines.Job? = null
-
-    /** 退出播放器时取消尚未完成的剧内批预热，避免后台继续占 JS 闸门。 */
-    fun cancelEpisodeWarm() {
-        episodeWarmJob?.cancel()
-        episodeWarmJob = null
-    }
+    private suspend fun batchPreloadVideos(vids: List<String>) =
+        withContext(Dispatchers.IO + JsPriority.BACKGROUND) {
+            if (vids.isEmpty()) return@withContext
+            val js = HongguoJsStore.getOrNull(getApplication(), repository.http) ?: return@withContext
+            // 预热是尽力而为：导出不存在（旧脚本）/网络失败都静默，不影响真正播放。
+            runCatching { js.call("preloadVideos", vids) }
+        }
 
     /**
-     * 剧内连播的 5 集批地址预热（对齐 MyDouyin `playbackBatch.pending`）：
-     * 起流前触发（不阻塞当前集），优先把 +1 完整地址落进 90s `StreamInfo` 缓存，
-     * 再把后续 4 集交给官方 `preloadVideos` 批接口，然后串行铺 +2/+3。
-     * 手机/TV 第二层切集共用这条「缓存命中 → 批 model 预热 → 现场解析」回退链；
-     * TV 克制体现在第一层暖槽与不提前铺剧，切集取流预加载不减配。
-     * 单飞：切集/换剧时取消上一轮，只保留最新一份预热任务。
+     * 剧内连播的后续集地址预热（+1..+6 与上一集），按集独立、可叠加。
+     *
+     * 以前是一个串行 job：每次 prepare 都 `cancel()` 再从头跑「+1 → batch → +2 → +3…」，
+     * 连续快切时每次切集都把还没跑完的 +3/+4/+5 一起取消，结果永远只有 +1 在跑；
+     * 而且暗场共享会话是 startupMode+singleViewMode，之前这段预热直接不触发。
+     *
+     * 现在：
+     *  - 同剧内不取消已经起跑的后续集，只补齐新进入窗口的集；
+     *  - 每集一个后台协程，走 JsPriority.BACKGROUND，用满后台闸门但不占交互预留位；
+     *  - 回调/超时时由 HongguoJsStreamSource 的单飞与 90s 缓存去重，重复调用零成本；
+     *  - 先用 preloadVideos 批量灌模型缓存（每个窗口只补新 vid），再逐集解析地址；
+     *    全程 JsPriority.BACKGROUND，首帧/交互取流优先，不占交互预留位。
      */
+    private val episodeWarmJobs =
+        java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
+    /** 本剧已提交过 preloadVideos 批量模型预解析的 vid；同剧切集只补新进入窗口的集。 */
+    private val batchPreloadedVids = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val batchPreloadMutex = Mutex()
+    private var episodeWarmSeries: String = ""
+
+    /** 退出播放器时取消尚未完成的剧内预热，避免后台继续占 JS 闸门。 */
+    fun cancelEpisodeWarm() {
+        episodeWarmJobs.values.forEach { it.cancel() }
+        episodeWarmJobs.clear()
+        batchPreloadedVids.clear()
+        episodeWarmSeries = ""
+    }
+
+    /** 剧内连播预热：提前把后面 6 集和上一集的播放地址落进 90s 缓存，切集直接零解析。 */
     fun warmUpcomingEpisodes(seriesId: String, episodeIds: List<String>, currentIndex: Int) {
         if (seriesId.isBlank() || episodeIds.isEmpty()) return
-        val upcoming = upcomingEpisodeIds(episodeIds, currentIndex)
+        // 只有换剧才清掉旧剧在跑的预热；同剧连续切集必须保留已经在途的 +2/+3/+4。
+        if (episodeWarmSeries != seriesId) {
+            episodeWarmJobs.values.forEach { it.cancel() }
+            episodeWarmJobs.clear()
+            batchPreloadedVids.clear()
+            episodeWarmSeries = seriesId
+        }
+        // 切集节奏实测可到 0.5~0.8s/集，而一次脚本解析约 1.5~2.2s：
+        // 窗口必须比「下一集」远 4~6 集，让解析在用户滑到那里之前就完成。
+        val upcoming = upcomingEpisodeIds(episodeIds, currentIndex, limit = 6)
         if (upcoming.isEmpty()) return
-        episodeWarmJob?.cancel()
-        episodeWarmJob = viewModelScope.launch(Dispatchers.IO) {
-            // 触发点已前移到 prepare() 起流之前，且走 JsPriority.BACKGROUND，
-            // 不抢当前集 INTERACTIVE 闸门；不再额外 delay，让 +1 地址尽早落缓存。
-            // +1 是切第 2 集的关键：优先把完整 StreamInfo 落进 90s 缓存，命中即零解析。
-            prefetchPlayback(seriesId, upcoming.first())
-            if (!isActive) return@launch
-            batchPreloadVideos(upcoming)
-            // 串行逐集：避免把 JsPriority.BACKGROUND 一次排满而拖慢当前集取流。
-            // 手机/TV 第二层切集共用，TV 不再跳过完整地址预热（切集必走取流链路）。
-            for (episodeId in upcoming.drop(1).take(2)) {
-                if (!isActive) return@launch
-                prefetchPlayback(seriesId, episodeId)
+        val targets = ArrayList<String>(upcoming.size + 1)
+        targets += upcoming
+        episodeIds.getOrNull(currentIndex - 1)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { targets += it }
+        // 1) 批量模型预解析（官方 preload/v1）：一次把一个窗口的 vid 灌进脚本的
+        //    appVideoModels 缓存（跨调用持久化），随后 5 路并行首帧槽/补位槽的
+        //    resolveMedia 直接命中模型缓存，不再每集各发一次模型请求。只提交新增 vid，
+        //    避免连续快切重复整窗请求；后台优先级，首帧闸门开启前会被挂起让路。
+        val fresh = targets.filter { it.isNotBlank() && batchPreloadedVids.add(it) }
+        if (fresh.isNotEmpty()) {
+            viewModelScope.launch(Dispatchers.IO) {
+                batchPreloadMutex.withLock {
+                    if (isActive) batchPreloadVideos(fresh)
+                }
             }
-            // 上一集地址放在最后预热（手机端上切也走预载缓存，不抢 +1/+2/+3 的优先级）。
-            episodeIds.getOrNull(currentIndex - 1)?.let { prevId ->
-                if (isActive) prefetchPlayback(seriesId, prevId)
+        }
+        // 2) 逐集地址预热：拿完整 StreamInfo 进 90s 缓存，与首帧槽同集单飞不重复解析。
+        for (episodeId in targets) {
+            val key = "$seriesId:$episodeId"
+            if (episodeWarmJobs[key]?.isActive == true) continue
+            val job = viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    if (isActive) prefetchPlayback(seriesId, episodeId)
+                } finally {
+                    episodeWarmJobs.remove(key)
+                }
             }
+            episodeWarmJobs[key] = job
         }
     }
 

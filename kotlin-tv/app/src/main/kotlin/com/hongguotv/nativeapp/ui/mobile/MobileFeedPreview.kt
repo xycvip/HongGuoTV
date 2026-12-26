@@ -613,8 +613,13 @@ internal fun MobileFeedVideoLayer(
     preview: MobileFeedPreview,
     modifier: Modifier = Modifier,
     active: Boolean = true,
-    /** 本页画面确已出画（由调用方校验共享会话属于本剧），防止旧剧最后一帧闪出。 */
-    frameReady: Boolean = true,
+    /**
+     * 共享会话是否已切到本页的剧。切剧停稳后 settle 事件与 switchSeries→prepare 之间
+     * 存在时间差：这期间如果就创建新的 PlayerView 并 attach，会把仍停在上一部剧的
+     * 共享播放器绑到新页上，把旧剧最后一帧定格在「新页」里；
+     * 等首帧状态一放行就会露出上一集尾帧。共享模式下必须等会话切到本剧后再创建画面层。
+     */
+    sessionMatches: Boolean = true,
 ) {
     val exo = preview.player
     val shared = preview.sharedSession
@@ -623,12 +628,14 @@ internal fun MobileFeedVideoLayer(
     // 共享模式下只有停住页允许绑定 surface：相邻预加载页若也绑定，会抢占同一个播放器导致黑屏。
     // active 现在传的是 previewSettled（不含 !pagerScrolling），滑动途中停住页不变 → 保持绑定，
     // 只有停稳切到新页时才解绑旧页/绑定新页，杜绝快速滑动时的 attach/detach 风暴。
-    val canRender = if (shared != null) active else true
+    // 共享模式还必须等会话切到本剧（sessionMatches）才创建新页视图：否则新页视图会先绑到
+    // 还在播上一部剧的播放器上，把旧剧最后一帧留在新 TextureView 里，成为后续的闪回源。
+    val canRender = if (shared != null) active && sessionMatches else true
     Box(modifier.onSizeChanged { viewportW = it.width; viewportH = it.height }) {
         if (canRender && (exo != null || shared != null)) {
             AndroidView(
                 factory = { ctx ->
-                    val view = android.view.View.inflate(ctx, R.layout.player_view_texture, null) as PlayerView
+                    val view = android.view.View.inflate(ctx, R.layout.player_view_surface, null) as PlayerView
                     view.useController = false
                     view.isFocusable = false
                     view.isFocusableInTouchMode = false
@@ -657,13 +664,9 @@ internal fun MobileFeedVideoLayer(
                     if (shared != null) shared.detachFeedSurface(view)
                     view.player = null
                 },
-                // 首帧出来前不显示视频层，避免起播瞬间闪黑盖住封面。
-                // 共享模式下直接读 session 的首帧状态（Compose State，零延迟），不走 preview 的
-                // 90ms 镜像：从二级页返回时 preview 是新建的、镜像尚未跑第一轮，若读 preview.firstFrame
-                // 会让视频层在重新 attach surface 后仍保持 alpha=0，表现为「画面卡住、声音在播」。
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer { alpha = if (frameReady) 1f else 0f },
+                // 手机端用 SurfaceView 直通显示；封面/暖帧改为叠在视频层之上负责首帧前遮挡，
+                // 这里不再用 graphicsLayer alpha（SurfaceView 不参与窗口内 alpha 合成）。
+                modifier = Modifier.fillMaxSize(),
             )
         }
     }

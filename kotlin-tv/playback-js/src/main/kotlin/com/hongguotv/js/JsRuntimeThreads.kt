@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.js
 
+import android.os.SystemClock
 import com.dokar.quickjs.QuickJs
 import com.hongguotv.core.JsConcurrency
 import com.hongguotv.core.JsConcurrencySettings
 import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.channels.Channel
@@ -299,5 +301,50 @@ internal object JsRuntimeThreads {
     fun recycle(js: QuickJs) {
         pool.trySend(js)
         gate.release()
+    }
+}
+
+/**
+ * 首帧闸门：对齐官方 `firstFramePrepareTimeout` 的「主路优先」思路，且更严格——
+ * 冷起播第一集首帧出画前，所有后台 JS 调用（详情、弹幕、账号、目录、搜索、剧场、
+ * 剧内地址预热）一律挂起，让首集 `resolveMedia` 独占 JS 运行时与弱网出口带宽。
+ *
+ * 17:19 弱网实测：首集取流 POST 与 5 路后台预热同时发出，3 个 POST 均分带宽各耗 6.7s，
+ * 首帧拖到 9.4s。闸门只挡后台，交互取流（[JsPriority.INTERACTIVE]）始终立即放行。
+ *
+ * 由 PlayerSession 在冷起播 prepare 时 [hold]、主路 FIRST_FRAME_RENDERED 时 [open]；
+ * 12s 超时兜底自动放开，避免首帧失败时把列表/账号/弹幕永久卡住。
+ */
+object JsFirstFrameGate {
+    private const val MAX_HOLD_MS = 12_000L
+
+    @Volatile private var held = false
+    @Volatile private var holdStartedAt = 0L
+    /** 放行后的后台宽限期：首帧刚出来时先让交互取流/邻槽首帧跑一会儿，后台 JS 稍后进场。 */
+    @Volatile private var backgroundGraceUntil = 0L
+
+    fun hold() {
+        if (!held) {
+            holdStartedAt = SystemClock.elapsedRealtime()
+            held = true
+        }
+    }
+
+    fun open(graceMs: Long = 0L) {
+        if (graceMs > 0L) {
+            val until = SystemClock.elapsedRealtime() + graceMs
+            if (until > backgroundGraceUntil) backgroundGraceUntil = until
+        }
+        held = false
+    }
+
+    suspend fun awaitIfBackground(interactive: Boolean) {
+        if (interactive) return
+        while (held && SystemClock.elapsedRealtime() - holdStartedAt < MAX_HOLD_MS) {
+            delay(40L)
+        }
+        while (SystemClock.elapsedRealtime() < backgroundGraceUntil) {
+            delay(40L)
+        }
     }
 }

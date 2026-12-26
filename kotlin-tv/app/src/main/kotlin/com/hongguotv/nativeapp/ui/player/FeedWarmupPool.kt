@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -70,12 +71,18 @@ import kotlin.math.max
 internal data class FeedWarmupPlan(
     val keep: Set<Int>,
     val warm: Int?,
-    /** 按优先级排好的预热目标（TV 向下切：+1、+2；手机：+1）。 */
+    /** 按优先级排好的预热目标（TV 向下切：+1、+2；手机：+1、-1、+2、+3 取容量上限）。 */
     val targets: List<Int> = listOfNotNull(warm),
 )
 
-/** 允许的最大暖槽数（主会话之外再开 +1、+2 两路）。 */
+/** TV 端暖槽上限（主会话之外再开 +1、+2 两路）。 */
 internal const val MAX_WARM_SLOTS = 2
+
+/**
+ * 手机端第一层暖槽上限：与第二层 5 路首帧池同思路，主会话之外最多 4 路
+ * （顺向 +1/+2/+3 + 逆向 -1），真实并发数仍由硬件解码实例数决定，逐级回退。
+ */
+internal const val PHONE_MAX_WARM_SLOTS = 4
 
 /**
  * 按硬件解码并发与运行时降级档位决定的暖槽容量。
@@ -85,11 +92,14 @@ internal fun feedWarmupCapacity(
     decoderSlots: Int,
     decoderHealthy: Boolean,
     degradedCapacity: Int = MAX_WARM_SLOTS,
-): Int = if (!decoderHealthy) 0 else minOf(MAX_WARM_SLOTS, decoderSlots.coerceAtLeast(0), degradedCapacity.coerceAtLeast(0))
+    maxSlots: Int = MAX_WARM_SLOTS,
+): Int = if (!decoderHealthy) 0 else minOf(maxSlots, decoderSlots.coerceAtLeast(0), degradedCapacity.coerceAtLeast(0))
 
 /**
  * 围绕当前页规划保留/预热的页：
- * - 手机（[forward]=false）：保 `index-1 / index+1`，只对 `index+1` 重新解首帧；
+ * - 手机（[forward]=false）：按 `+1 → -1 → +2 → +3` 优先级铺满 [capacity] 个暖槽，
+ *   与第二层「+1..+4/-1 并行首帧」同构；切剧瞬间 [includeCurrent]=true 时先保留当前页
+ *   已暖好的第 0 帧贴帧（占一个槽位），主会话出画后立刻释放并补齐后面的目标；
  * - TV 第一层（[forward]=true，遥控器主要往下切）：按 `index+1 → index+2` 顺序预热；
  *   切剧瞬间主会话首帧未出时 [includeCurrent]=true，先把当前剧已暖好的第 0 帧保留住贴帧，
  *   主会话出画后再 [includeCurrent]=false 释放当前槽并铺满 +1/+2。
@@ -109,10 +119,15 @@ internal fun planFeedWarmup(
         val targets = (from..to).filter { it in 0 until pageCount }.toList()
         return FeedWarmupPlan(targets.toSet(), targets.firstOrNull(), targets)
     }
-    val next = (index + 1).takeIf { it in 0 until pageCount }
-    if (capacity == 1) return FeedWarmupPlan(setOfNotNull(next), next)
-    val keep = listOf(index - 1, index + 1).filter { it in 0 until pageCount }.toSet()
-    return FeedWarmupPlan(keep, next)
+    val ordered = buildList {
+        if (includeCurrent) add(index)
+        add(index + 1)
+        add(index - 1)
+        add(index + 2)
+        add(index + 3)
+    }.filter { it in 0 until pageCount }.distinct()
+    val targets = ordered.take(capacity)
+    return FeedWarmupPlan(targets.toSet(), targets.firstOrNull(), targets)
 }
 
 /**
@@ -133,6 +148,8 @@ internal class FeedWarmupPool(
     private val maxQuality: Int,
     private val scope: CoroutineScope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob()),
 ) {
+    /** 状态全部由 Compose State 暴露，实例身份稳定；显式 @Stable 避免增量编译丢失 $stable 元数据。 */
+    @Stable
     inner class Slot {
         var page by mutableIntStateOf(-1)
             internal set
@@ -148,11 +165,21 @@ internal class FeedWarmupPool(
         internal var job: Job? = null
         internal var remote: RemoteVideo? = null
         internal var client: OkHttpClient? = null
+        /** 本槽专用的 0 缓冲首帧档：出帧即 freeze，晋升/显示期间绝不再继续拉流。 */
+        internal var loadControl: FastStartLoadControl? = null
 
         internal val listener = object : Player.Listener {
             override fun onRenderedFirstFrame() {
                 ready = true
                 recoverCapacity()
+                // 手机 0 缓冲档：出画立刻暂停并冻结缓冲，不再发任何后续 Range 请求。
+                // TV 克制版槽没有 loadControl，保持远端稳定行为：解出首帧后按小缓冲继续拉流，
+                // 不做暂停/冻结/停预读。
+                if (loadControl != null) {
+                    runCatching { player?.playWhenReady = false }
+                    runCatching { loadControl?.freeze() }
+                    runCatching { remote?.pauseAhead() }
+                }
                 PlaybackDiagnostics.event(
                     "FEED_WARM_FIRST_FRAME",
                     "warm slot rendered frame 0",
@@ -173,20 +200,20 @@ internal class FeedWarmupPool(
         }
     }
 
-    // 手机保 index-1/index+1 两槽 + 新建一槽；TV 保 +1/+2 两槽，3 个足够轮换。
-    private val slots = List(MAX_WARM_SLOTS + 1) { Slot() }
+    // 手机最多 4 路并行暖槽 + 1 轮换位；TV 只用 +1/+2 两路，共用一个 5 槽数组足够。
+    private val slots = List(PHONE_MAX_WARM_SLOTS + 1) { Slot() }
     private var closed = false
 
-    /** 运行时逐级回退档位：2 → 1 → 0；某路预热失败降一档，成功解出首帧回升一档。 */
+    /** 运行时逐级回退档位：4 → 3 → 2 → 1 → 0；某路预热失败降一档，成功解出首帧回升一档。 */
     @Volatile
-    private var runtimeCapacity = MAX_WARM_SLOTS
+    private var runtimeCapacity = PHONE_MAX_WARM_SLOTS
 
     private fun degradeCapacity() {
         runtimeCapacity = (runtimeCapacity - 1).coerceAtLeast(0)
     }
 
     private fun recoverCapacity() {
-        runtimeCapacity = (runtimeCapacity + 1).coerceAtMost(MAX_WARM_SLOTS)
+        runtimeCapacity = (runtimeCapacity + 1).coerceAtMost(PHONE_MAX_WARM_SLOTS)
     }
 
     companion object {
@@ -218,7 +245,9 @@ internal class FeedWarmupPool(
         includeCurrent: Boolean = false,
     ): Boolean {
         if (closed || pages.isEmpty()) return false
-        val capacity = currentCapacity(mainMime, mainWidth, mainHeight)
+        // 手机第一层多路并行；TV 第一层仍收敛在 +1/+2 两路。
+        val maxSlots = if (forward) MAX_WARM_SLOTS else PHONE_MAX_WARM_SLOTS
+        val capacity = currentCapacity(mainMime, mainWidth, mainHeight, maxSlots)
         if (capacity <= 0) {
             releaseAll()
             return false
@@ -244,7 +273,7 @@ internal class FeedWarmupPool(
             if (slots.any { it.page == page && it.key == key }) continue
             val slot = slots.firstOrNull { it.page < 0 } ?: break
             release(slot)
-            warm(slot, page, target, episodeId, key)
+            warm(slot, page, target, episodeId, key, tvMode = forward)
         }
         return true
     }
@@ -267,18 +296,22 @@ internal class FeedWarmupPool(
         scope.cancel()
     }
 
-    private fun currentCapacity(mainMime: String?, mainWidth: Int, mainHeight: Int): Int {
+    private fun currentCapacity(mainMime: String?, mainWidth: Int, mainHeight: Int, maxSlots: Int): Int {
         // 主播放器尚未出视频轨时不能证明设备支持并发解码，保守不预热；
         // 等它出画后下一次 settled 事件会自然接上。不用 isLowRamDevice / 剩余内存一刀切。
         val decoderHealthy = !decoderDisabled &&
             mainMime?.startsWith("video/", ignoreCase = true) == true &&
             mainWidth >= 16 && mainHeight >= 16
-        // 主会话已占 1 路，剩余可并发路数即暖槽上限；系统只报 1 路时退到 0，报 3+ 路时最多 +2。
+        // 主会话已占 1 路，剩余可并发路数即暖槽上限；系统只报 1 路时退到 0。
         val decoderSlots = DecoderCapacity.maxInstances(mainMime, mainWidth, mainHeight) - 1
-        return feedWarmupCapacity(decoderSlots, decoderHealthy, runtimeCapacity)
+        return feedWarmupCapacity(decoderSlots, decoderHealthy, runtimeCapacity, maxSlots)
     }
 
-    private fun warm(slot: Slot, page: Int, series: Series, episodeId: String, key: String) {
+    /**
+     * [tvMode]=true（TV 第一层）完全恢复远端稳定实现：512KB 整块首块与后续块、固定小缓冲档、
+     * prepare 后保持暂停挂起、出帧后不暂停/冻结/停预读。手机端（tvMode=false）用 0 缓冲首帧档。
+     */
+    private fun warm(slot: Slot, page: Int, series: Series, episodeId: String, key: String, tvMode: Boolean = false) {
         // 只读命中地址缓存：绝不自己触发 JS 解析，最多短候预热任务落缓存。
         slot.page = page
         slot.key = key
@@ -296,8 +329,22 @@ internal class FeedWarmupPool(
             val prepared = withContext(Dispatchers.IO) {
                 runCatching {
                     val client = newWarmClient(http)
-                    val video = RemoteVideo(client, info, aheadBytes = 0L).apply { prepare() }
-                    video to client
+                    if (tvMode) {
+                        // TV 克制版（远端同款）：512KB 首块 + 512KB 后续块，无 64KB 小块续取。
+                        RemoteVideo(
+                            client, info,
+                            firstChunkBytes = 512 * 1024,
+                            earlyChunkBytes = 512 * 1024,
+                            aheadBytes = 0L,
+                        )
+                    } else {
+                        // 手机端首块短读：弱网不为 512KB 整块等带宽（后续首帧区按 64KB 小块续取）。
+                        RemoteVideo(
+                            client, info,
+                            firstChunkBytes = WARM_FIRST_CHUNK_BYTES,
+                            aheadBytes = 0L,
+                        )
+                    }.apply { prepare() } to client
                 }.getOrNull()
             }
             if (prepared == null || closed || slot.key != key) {
@@ -315,15 +362,22 @@ internal class FeedWarmupPool(
             val (video, client) = prepared
             slot.remote = video
             slot.client = client
-            val player = runCatching { warmPlayer(context) }.getOrNull()
+            // TV 克制版：远端同款固定小缓冲档（slot.loadControl 保持 null，出帧后不做冻结）；
+            // 手机端：与第二层邻槽同一套 0 缓冲首帧档，起播阈值 0、出首帧立刻 freeze。
+            val loadControl = if (tvMode) null else FastStartLoadControl().apply { beginAux() }
+            val player = runCatching {
+                if (loadControl != null) warmPlayer(context, loadControl) else warmPlayer(context)
+            }.getOrNull()
             if (player == null) {
                 degradeCapacity()
                 release(slot)
                 return@launch
             }
+            slot.loadControl = loadControl
             player.addListener(slot.listener)
             player.volume = 0f
-            player.playWhenReady = false
+            // 手机 0 缓冲档必须真正起播才解第 0 帧（出帧即暂停冻结）；TV 克制版与远端一致保持暂停挂起。
+            player.playWhenReady = !tvMode
             player.repeatMode = Player.REPEAT_MODE_OFF
             val item = MediaItem.Builder()
                 .setMediaId(episodeId)
@@ -361,6 +415,7 @@ internal class FeedWarmupPool(
             runCatching { player.release() }
         }
         slot.player = null
+        slot.loadControl = null
         slot.remote?.let { runCatching { it.close() } }
         slot.remote = null
         slot.client?.let(::closeClient)
@@ -385,12 +440,24 @@ internal class FeedWarmupPool(
     }
 }
 
-/** 首帧预热专用小缓冲：只要第 0 帧，绝不和主播放器抢带宽与内存。 */
+/** 暖槽首块短读上限：128KB 即可读到 moov + 首个视频样本，弱网不必为 512KB 整块等满。 */
+private const val WARM_FIRST_CHUNK_BYTES = 128 * 1024
+
+/** TV 克制版（远端同款）首帧预热小缓冲：只要第 0 帧，绝不和主播放器抢带宽与内存。 */
 @UnstableApi
 private fun warmPlayer(context: Context): ExoPlayer =
     ExoPlayer.Builder(context)
         .waitForSlowCodecRelease(context)
         .setLoadControl(PlaybackBufferPolicy.warm())
+        .build()
+        .also { it.videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT }
+
+/** 手机端预热播放器：0 缓冲首帧档，出帧即 freeze，绝不和主播放器抢带宽与内存。 */
+@UnstableApi
+private fun warmPlayer(context: Context, loadControl: FastStartLoadControl): ExoPlayer =
+    ExoPlayer.Builder(context)
+        .waitForSlowCodecRelease(context)
+        .setLoadControl(loadControl)
         .build()
         .also { it.videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT }
 

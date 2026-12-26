@@ -30,6 +30,21 @@ internal object PlaybackBufferPolicy {
     const val WARM_PLAYBACK_MS = 500
     const val WARM_REBUFFER_MS = 500
 
+    /**
+     * 预渲染槽只等首帧，不按秒数等缓冲：
+     * 起播/重缓冲阈值直接为 0（见 FastStartLoadControl.shouldStartPlayback 的 auxMode 直通），
+     * 只要解码器拿到第一帧就立即渲染并暂停，绝不因为「还没缓冲满 500ms」卡住首帧。
+     */
+    const val AUX_MIN_MS = 100
+    const val AUX_MAX_MS = 400
+    const val AUX_PLAYBACK_MS = 0
+    const val AUX_REBUFFER_MS = 0
+
+    const val LITE_MIN_MS = 4_000
+    const val LITE_MAX_MS = 8_000
+    const val LITE_PLAYBACK_MS = 1_500
+    const val LITE_REBUFFER_MS = 2_500
+
     const val MAIN_MIN_MS = 15_000
     const val MAIN_MAX_MS = 30_000
     const val MAIN_PLAYBACK_MS = 2_500
@@ -64,6 +79,19 @@ internal class FastStartLoadControl : LoadControl {
         )
         .setPrioritizeTimeOverSizeThresholds(true)
         .build()
+    /**
+     * 首帧后到「确认停下」之间的轻缓冲档（4s/8s）：只拉够即时播放 + 一点抗抖动，
+     * 不再像稳态 15s/30s 那样一口气吸 1.7MB，把弱网带宽留给邻集 512KB 首块。
+     * 用户在同一集稳定停留 [PlayerSession.AUX_STEADY_BUFFER_DELAY_MS] 后再切回稳态主档。
+     */
+    private val lite = DefaultLoadControl.Builder()
+        .setAllocator(allocator)
+        .setBufferDurationsMs(
+            PlaybackBufferPolicy.LITE_MIN_MS, PlaybackBufferPolicy.LITE_MAX_MS,
+            PlaybackBufferPolicy.LITE_PLAYBACK_MS, PlaybackBufferPolicy.LITE_REBUFFER_MS,
+        )
+        .setPrioritizeTimeOverSizeThresholds(true)
+        .build()
     private val steady = DefaultLoadControl.Builder()
         .setAllocator(allocator)
         .setBufferDurationsMs(
@@ -72,23 +100,57 @@ internal class FastStartLoadControl : LoadControl {
         )
         .setPrioritizeTimeOverSizeThresholds(true)
         .build()
+    /** 预渲染槽只保首帧：更小的缓冲上限，避免两路邻集提前拉走主路带宽。 */
+    private val aux = DefaultLoadControl.Builder()
+        .setAllocator(allocator)
+        .setBufferDurationsMs(
+            PlaybackBufferPolicy.AUX_MIN_MS, PlaybackBufferPolicy.AUX_MAX_MS,
+            PlaybackBufferPolicy.AUX_PLAYBACK_MS, PlaybackBufferPolicy.AUX_REBUFFER_MS,
+        )
+        .setPrioritizeTimeOverSizeThresholds(true)
+        .build()
 
     /** true=首帧优先小缓冲；false=稳定播放主缓冲。 */
     @Volatile
     var fastStart: Boolean = true
         private set
+    /** true=邻集预渲染槽极小缓冲（只到首帧）。 */
+    @Volatile
+    private var auxMode: Boolean = false
+    /** true=首帧后轻缓冲（4s/8s），防止连续快切时每集都拉满 30s 抢邻集带宽。 */
+    @Volatile
+    private var liteMode: Boolean = false
+    /** true=已播池留存冻结：暂停期间不再向网络要新数据，只保留已缓冲内容供回切 resume。 */
+    @Volatile
+    private var frozen: Boolean = false
 
-    fun beginFastStart() { fastStart = true }
-    fun endFastStart() { fastStart = false }
+    fun beginAux() { auxMode = true; fastStart = true; liteMode = false; frozen = false }
+    /** 主路冷起播/切集首帧前同样只等第 0 帧（0 起播阈值、100ms/400ms），出画后立即 beginLite。 */
+    fun beginFirstFrame() { auxMode = true; fastStart = false; liteMode = false; frozen = false }
+    fun beginFastStart() { auxMode = false; fastStart = true; liteMode = false; frozen = false }
+    /** 首帧出画后先进入轻缓冲档，等用户稳定停留再切稳态大缓冲。 */
+    fun beginLite() { auxMode = false; fastStart = false; liteMode = true; frozen = false }
+    fun endFastStart() { auxMode = false; fastStart = false; liteMode = false; frozen = false }
+    /** 冻结加载：切走后旧主仍在后台按 15s/30s 缓冲拉流，会把邻集 512KB 首块挤到秒级。 */
+    fun freeze() { frozen = true }
+    /** 回切已播池：解除冻结，继续正常缓冲。 */
+    fun thaw() { frozen = false }
 
-    private val active: DefaultLoadControl get() = if (fastStart) fast else steady
+    private val active: DefaultLoadControl
+        get() = if (auxMode) aux else if (fastStart) fast else if (liteMode) lite else steady
 
     override fun getAllocator(playerId: androidx.media3.exoplayer.analytics.PlayerId): Allocator =
         allocator
 
     override fun onPrepared(playerId: androidx.media3.exoplayer.analytics.PlayerId) {
+        // media3 1.11 的 DefaultLoadControl 按 playerId 维护 loadingStates，
+        // 任何一档没收到 onPrepared/onTracksSelected，切到那一档时 shouldContinueLoading
+        // 就会 checkNotNull 失败抛 NPE（首帧后必现 ERROR_CODE_UNSPECIFIED 循环）。
+        // lite 是后加的一档，之前漏了转发，正是这次 16:34 日志里首帧后 60ms 崩的原因。
         fast.onPrepared(playerId)
+        lite.onPrepared(playerId)
         steady.onPrepared(playerId)
+        aux.onPrepared(playerId)
     }
 
     override fun onTracksSelected(
@@ -97,17 +159,23 @@ internal class FastStartLoadControl : LoadControl {
         trackSelection: Array<out ExoTrackSelection?>,
     ) {
         fast.onTracksSelected(parameters, trackGroups, trackSelection)
+        lite.onTracksSelected(parameters, trackGroups, trackSelection)
         steady.onTracksSelected(parameters, trackGroups, trackSelection)
+        aux.onTracksSelected(parameters, trackGroups, trackSelection)
     }
 
     override fun onStopped(playerId: androidx.media3.exoplayer.analytics.PlayerId) {
         fast.onStopped(playerId)
+        lite.onStopped(playerId)
         steady.onStopped(playerId)
+        aux.onStopped(playerId)
     }
 
     override fun onReleased(playerId: androidx.media3.exoplayer.analytics.PlayerId) {
         fast.onReleased(playerId)
+        lite.onReleased(playerId)
         steady.onReleased(playerId)
+        aux.onReleased(playerId)
     }
 
     override fun getBackBufferDurationUs(playerId: androidx.media3.exoplayer.analytics.PlayerId): Long =
@@ -117,17 +185,17 @@ internal class FastStartLoadControl : LoadControl {
         active.retainBackBufferFromKeyframe(playerId)
 
     override fun shouldContinueLoading(parameters: LoadControl.Parameters): Boolean =
-        active.shouldContinueLoading(parameters)
+        if (frozen) false else active.shouldContinueLoading(parameters)
 
     override fun shouldContinuePreloading(
         playerId: androidx.media3.exoplayer.analytics.PlayerId,
         timeline: androidx.media3.common.Timeline,
         mediaPeriodId: androidx.media3.exoplayer.source.MediaSource.MediaPeriodId,
         loadPositionUs: Long,
-    ): Boolean = active.shouldContinuePreloading(playerId, timeline, mediaPeriodId, loadPositionUs)
+    ): Boolean = if (frozen) false else active.shouldContinuePreloading(playerId, timeline, mediaPeriodId, loadPositionUs)
 
     override fun shouldStartPlayback(parameters: LoadControl.Parameters): Boolean =
-        active.shouldStartPlayback(parameters)
+        if (auxMode) true else active.shouldStartPlayback(parameters)
 }
 
 /** Android 6- 或低内存机给解码器更长的释放窗口，避免旧实例还没让出 surface 时下一集起不来。 */
