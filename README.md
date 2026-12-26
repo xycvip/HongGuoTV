@@ -10,9 +10,9 @@
 
 <!-- OFFICIAL_RELEASE_LINKS_START -->
 <p>
-  <a href="https://github.com/xycvip/AppDownload/releases/download/hongguotv-v2.3.2/HongguoTV-2.3.2.apk">📥 下载正式版</a>
+  <a href="https://github.com/xycvip/AppDownload/releases/download/hongguotv-v2.3.3/HongguoTV-2.3.3.apk">📥 下载正式版</a>
   ·
-  <a href="https://github.com/xycvip/AppDownload/releases/tag/hongguotv-v2.3.2">查看更新说明</a>
+  <a href="https://github.com/xycvip/AppDownload/releases/tag/hongguotv-v2.3.3">查看更新说明</a>
   ·
   <a href="https://github.com/xycvip/HongGuoTV/issues">反馈问题</a>
 </p>
@@ -119,12 +119,12 @@
 ### 正式版
 
 <!-- OFFICIAL_RELEASE_INFO_START -->
-- **当前版本：2.3.2**（versionCode：2026122401）
+- **当前版本：2.3.3**（versionCode：2026122701）
 - **适用系统：Android 6.0 及以上**
 - **安装包：约 7.3 MB**
 - **包名：** `com.x.hongguotv`
-- [下载正式版 APK](https://github.com/xycvip/AppDownload/releases/download/hongguotv-v2.3.2/HongguoTV-2.3.2.apk)
-- [查看正式版 2.3.2 发布说明](https://github.com/xycvip/AppDownload/releases/tag/hongguotv-v2.3.2)
+- [下载正式版 APK](https://github.com/xycvip/AppDownload/releases/download/hongguotv-v2.3.3/HongguoTV-2.3.3.apk)
+- [查看正式版 2.3.3 发布说明](https://github.com/xycvip/AppDownload/releases/tag/hongguotv-v2.3.3)
 <!-- OFFICIAL_RELEASE_INFO_END -->
 
 ### 测试版
