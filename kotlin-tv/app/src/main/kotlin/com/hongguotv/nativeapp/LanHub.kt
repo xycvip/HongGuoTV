@@ -1178,7 +1178,9 @@ class LanHub private constructor(private val app: Context) {
             activeSyncTx = null
         }
         syncRetryAttempts = 0
-        sendSync(peer, manual)
+        // 自动同步开启时同样请对端回发：电视端无 autoSync 开关且默认关闭，
+        // 早期两端各自定时互推才是双向，改为「手机发 + 请求回发」以恢复等价双向同步。
+        sendSync(peer, manual, askReply = true)
     }
 
     private fun cancelSyncStatusTask() {
@@ -1282,14 +1284,16 @@ class LanHub private constructor(private val app: Context) {
             android.util.Log.i("LanHub", "sync split into ${outcome.totalParts} chunks")
         }
         clearSyncSendFailure()
-        // 手动点同步顺带请对端回发一份：否则只有本机 → 对端单向，
-        // 对端刚播的历史要等它自己也点一次或下一轮自动同步才回来。
+        // 无论手动还是自动同步都请对端回发一份：电视端无 autoSync 开关、不会主动推，
+        // 不请求回发就只能本机 → 对端单向，电视新增收藏/历史/每集进度无法回到手机。
         // 同时把本端「同步观看统计」意愿带给对端，电视端无开关入口也能按此回发统计。
         if (askReply) {
             node?.send(
                 peer.id,
                 LanProtocol.Type.SYNC_REQUEST,
-                JSONObject().put("watchStats", LanPrefs.syncWatchStats || LanPrefs.peerWatchStats),
+                JSONObject()
+                    .put("watchStats", LanPrefs.syncWatchStats || LanPrefs.peerWatchStats)
+                    .put("autoReply", !manual),
             )
         }
     }
@@ -1420,11 +1424,13 @@ class LanHub private constructor(private val app: Context) {
                     syncAssembler.abort(peer.id, data.optString("syncId"))
                 }
                 LanProtocol.Type.SYNC_REQUEST -> {
-                    // 对端点了「同步」：回发本机资料，但不再请求回发，避免来回打乒乓。
-                    // 即使本机 autoSync 关闭也响应，因为这是对端显式发起的一次同步。
-                    // 对端随请求携带其「同步观看统计」开关，回包沿用该意愿（手机开启即可拉回电视统计）。
+                    // 对端请求回发：回发本机资料但不再请求回发，避免来回打乒乓。
+                    // 即使本机 autoSync 关闭也响应；autoReply=true 表示这是自动同步触发的回包，
+                    // 静默合并不弹提示，只有用户手动点同步才提示结果。
+                    // 对端随请求携带其「同步观看统计」开关，回包沿用该意愿。
+                    val autoReply = data.optBoolean("autoReply")
                     LanPrefs.peerWatchStats = data.optBoolean("watchStats")
-                    sendSync(peer, manual = true, askReply = false)
+                    sendSync(peer, manual = !autoReply, askReply = false)
                 }
                 LanProtocol.Type.FILE_OFFER -> {
                     val offer = LanModels.FileOffer.fromJson(data) ?: return@post
@@ -1644,8 +1650,7 @@ class LanHub private constructor(private val app: Context) {
             Thread({
                 val summary = runCatching { hooks?.applySyncPayload(data) }.getOrDefault(null)
                 lastSyncAt = System.currentTimeMillis()
-                // 自动同步没有变化时 applySyncPayload 返回空，这里只在手动同步时提示结果；
-                // 自动同步即便有变化也静默合并，避免「隔一会儿就提示一下」。
+                // 自动同步静默合并；只有用户手动点同步才提示结果（含「资料已是最新」）。
                 if (manualSync) {
                     val text = summary?.takeIf { it.isNotBlank() } ?: "已与对端同步，资料已是最新"
                     main.post {
