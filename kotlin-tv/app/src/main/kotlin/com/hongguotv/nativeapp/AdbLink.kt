@@ -14,6 +14,7 @@ import com.flyfishxu.kadb.cert.KadbCert
 import com.flyfishxu.kadb.cert.KadbCertPolicy
 import com.flyfishxu.kadb.cert.OkioFilePrivateKeyStore
 import com.hongguotv.core.AdbProbe
+import com.hongguotv.core.AdbRetryPolicy
 import com.hongguotv.core.LanProtocol
 import com.hongguotv.core.LanSubnet
 import kotlinx.coroutines.Dispatchers
@@ -36,6 +37,7 @@ import okio.Source
 import okio.Timeout
 import okio.source
 import java.io.File
+import java.io.IOException
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -184,14 +186,22 @@ object AdbLink {
     /** 命令通道统一结果：退出码 + 标准输出与错误输出合并文本。 */
     data class ShellResult(val exitCode: Int, val text: String)
 
+    /** 非幂等操作结果未知：既不谎报成功，也不谎报失败。 */
+    internal class AdbOutcomeUnknownException(message: String) : IOException(message)
+
     /**
-     * 在共享 ADB 会话上执行一段短操作：自动串行化；传输层中断时重连并重试一次。
+     * 在共享 ADB 会话上执行一段短操作：自动串行化；仅 [AdbRetryPolicy.Idempotency.IDEMPOTENT]
+     * 在传输层中断时重连并重放一次。非幂等操作（删除/重命名/卸载/启停/改状态/任意终端命令）
+     * 断线后必须先重连并通过 [verify] 查询设备当前状态：能确认才返回真实结果，
+     * 无法确认则返回 [AdbOutcomeUnknownException]，绝不重复执行或伪装成功/失败。
      * 长时间阻塞命令（录屏）走 [shellLong]，避免占着互斥锁挡住遥控与终端。
      */
     internal suspend fun <T> bridge(
         fallback: String,
         silent: Boolean = false,
         lowPriority: Boolean = false,
+        retryClass: AdbRetryPolicy.Idempotency = AdbRetryPolicy.Idempotency.IDEMPOTENT,
+        verify: (suspend (Kadb) -> AdbRetryPolicy.Verification<T>)? = null,
         block: (Kadb) -> T,
     ): Result<T> = withContext(Dispatchers.IO) {
         // 低优先级任务（应用图标等后台拉取）让用户主动操作优先拿到 ADB 通道，
@@ -210,23 +220,47 @@ object AdbLink {
                 val first = runCatching { block(session) }
                 if (first.isSuccess) return@withLock first
                 val e = first.exceptionOrNull()!!
-                if (isTransportFailure(e) && reconnectLocked()) {
-                    val retry = runCatching { block(requireKadb()) }
-                    if (retry.isSuccess) return@withLock retry
-                    val retryError = retry.exceptionOrNull() ?: e
-                    if (isTransportFailure(retryError)) {
-                        markDisconnected("ADB 连接再次中断，请重新连接电视")
-                    } else if (!silent) {
-                        publish { it.copy(message = friendlyAdbError(retryError, fallback)) }
-                    }
-                    return@withLock retry
-                }
                 if (isTransportFailure(e)) {
-                    // reconnectLocked 可能已给出更具体的原因（如「电视已重启」），不要覆盖。
-                    if (_status.value.connected) markDisconnected("ADB 连接已断开，请重新连接电视")
-                } else if (!silent) {
-                    publish { it.copy(message = friendlyAdbError(e, fallback)) }
+                    if (!reconnectLocked()) {
+                        // reconnectLocked 可能已给出更具体的原因（如「电视已重启」），不要覆盖。
+                        if (_status.value.connected) markDisconnected("ADB 连接已断开，请重新连接电视")
+                        return@withLock first
+                    }
+                    // 非幂等操作绝不依据「重连成功」重放；决策统一走纯 JVM 策略便于单测。
+                    val checked = if (retryClass == AdbRetryPolicy.Idempotency.IDEMPOTENT) {
+                        null
+                    } else {
+                        runCatching { verify?.invoke(requireKadb()) }
+                            .getOrNull() ?: AdbRetryPolicy.Verification.Unknown
+                    }
+                    when (AdbRetryPolicy.decideAfterReconnect(retryClass, checked)) {
+                        is AdbRetryPolicy.Decision.RetryOnce -> {
+                            val retry = runCatching { block(requireKadb()) }
+                            if (retry.isSuccess) return@withLock retry
+                            val retryError = retry.exceptionOrNull() ?: e
+                            if (isTransportFailure(retryError)) {
+                                markDisconnected("ADB 连接再次中断，请重新连接电视")
+                            } else if (!silent) {
+                                publish { it.copy(message = friendlyAdbError(retryError, fallback)) }
+                            }
+                            return@withLock retry
+                        }
+                        is AdbRetryPolicy.Decision.ReturnVerified<*> -> {
+                            @Suppress("UNCHECKED_CAST")
+                            return@withLock Result.success(
+                                (checked as AdbRetryPolicy.Verification.Applied<T>).value,
+                            )
+                        }
+                        AdbRetryPolicy.Decision.ReportUnknown -> {
+                            val unknown = AdbOutcomeUnknownException(
+                                "$fallback：连接在操作过程中中断，无法确认电视端是否已生效；请先查看电视状态，不要直接重复该操作。",
+                            )
+                            if (!silent) publish { it.copy(message = unknown.message.orEmpty()) }
+                            return@withLock Result.failure(unknown)
+                        }
+                    }
                 }
+                if (!silent) publish { it.copy(message = friendlyAdbError(e, fallback)) }
                 first
             }
         } finally {
@@ -813,16 +847,14 @@ object AdbLink {
             if (first.isSuccess) return@withLock first
             val e = first.exceptionOrNull()!!
             if (e.message?.contains("尚未连接") == true) return@withLock first
-            if (isTransportFailure(e) && reconnectLocked()) {
-                val retry = dispatch()
-                if (retry.isSuccess) return@withLock retry
-                val retryError = retry.exceptionOrNull() ?: e
-                if (isTransportFailure(retryError)) {
-                    markDisconnected("ADB 连接再次中断，请重新连接电视")
-                } else {
-                    publish { it.copy(message = "遥控失败：${friendlyAdbError(retryError, "指令未送达，请检查 ADB 连接")}") }
-                }
-                return@withLock retry
+            if (isTransportFailure(e)) {
+                // 按键是非幂等操作：重连可恢复通道，但绝不重放同一次按键（如电源/音量键会重复生效）。
+                val reconnected = reconnectLocked()
+                val unknown = AdbOutcomeUnknownException(
+                    "遥控指令发送时连接中断，无法确认电视是否已收到该按键；请查看电视状态后再决定是否重按。",
+                )
+                publish { it.copy(message = unknown.message.orEmpty()) }
+                return@withLock if (reconnected) Result.failure(unknown) else first
             }
             if (isTransportFailure(e)) {
                 markDisconnected("ADB 连接已断开，请重新连接电视")

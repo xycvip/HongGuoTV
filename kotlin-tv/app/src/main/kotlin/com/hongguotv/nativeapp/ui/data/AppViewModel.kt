@@ -794,6 +794,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         get() = getApplication<Application>().packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
 
     init {
+        // 启动时检查上次 APK 替换失败留下的待恢复备份：能恢复自动恢复，不能恢复保留并提示用户。
+        viewModelScope.launch(Dispatchers.IO) {
+            AppUpdateInstaller.recoverPendingBackups(app)
+            AppUpdateInstaller.consumeRestoreNotice()?.let { notice ->
+                toast(notice, NoticeKind.ERROR)
+            }
+        }
         // 整部剧合并结果统一走全局通知通道（与其它提示同一队列/样式）。
         viewModelScope.launch {
             downloadManager.mergeEvents.collect { event ->

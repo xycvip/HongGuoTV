@@ -6,6 +6,8 @@ import org.junit.Assert.*
 import org.junit.Test
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -380,6 +382,141 @@ class LanNodeTest {
             // 回前台恢复快速发现真断联。
             phone.setPongTimeoutMs(LanProtocol.PONG_TIMEOUT_MS)
             assertEquals(listOf(foregroundTimeout.toInt()), phone.sessionSocketTimeouts())
+        } finally {
+            phone.close(); tv.close()
+        }
+    }
+
+    @Test fun handshakeRateLimitRejectsSingleIpFlood() {
+        val tv = LanNode(loopback,
+            LanProtocol.Device("tv-rate", "电视", LanProtocol.Role.TV, 0, "127.0.0.1"),
+            LanProtocol.Role.TV, { _, _, _ -> }, allowLoopback = true, port = 0)
+        try {
+            val start = 1_000L
+            repeat(LanNode.MAX_HANDSHAKES_PER_IP_PER_WINDOW) { i ->
+                assertTrue("窗口内第 ${i + 1} 次应允许", tv.allowHandshakeFrom("192.168.1.77", start + i))
+            }
+            assertFalse("超过单 IP 频率上限必须立即拒绝", tv.allowHandshakeFrom("192.168.1.77", start + 100))
+            assertTrue("其它来源 IP 不受影响", tv.allowHandshakeFrom("192.168.1.78", start + 100))
+            assertTrue("窗口过期后恢复允许",
+                tv.allowHandshakeFrom("192.168.1.77", start + LanNode.HANDSHAKE_RATE_WINDOW_MS + 1))
+        } finally {
+            tv.close()
+        }
+    }
+
+    @Test fun handshakeConcurrencyIsBoundedAndAcceptLoopStaysResponsive() {
+        val tv = LanNode(loopback,
+            LanProtocol.Device("tv-hs", "电视", LanProtocol.Role.TV, 0, "127.0.0.1"),
+            LanProtocol.Role.TV, { _, _, _ -> }, allowLoopback = true, port = 0)
+        val blocked = ArrayList<Socket>()
+        val phone = LanNode(loopback,
+            LanProtocol.Device("phone-hs", "手机", LanProtocol.Role.PHONE, 0, "127.0.0.1"),
+            LanProtocol.Role.PHONE, { _, _, _ -> }, allowLoopback = true, port = 0)
+        try {
+            // 占满握手槽位但暂不发 HELLO；数量小于单 IP 频率上限，以便随后验证正常配对。
+            repeat(LanNode.MAX_CONCURRENT_HANDSHAKES + 2) {
+                val s = Socket()
+                s.connect(InetSocketAddress(loopback, tv.tcpPort), 1_000)
+                blocked += s
+            }
+            val deadline = System.currentTimeMillis() + 2_000
+            while (System.currentTimeMillis() < deadline &&
+                tv.handshakeStats().second < LanNode.MAX_CONCURRENT_HANDSHAKES
+            ) {
+                Thread.sleep(20)
+            }
+            assertEquals("握手并发必须封顶，超出的连接立即关闭不排队",
+                LanNode.MAX_CONCURRENT_HANDSHAKES, tv.handshakeStats().second)
+            blocked.forEach { runCatching { it.close() } }
+            Thread.sleep(300)
+            val pin = tv.issuePin()
+            assertTrue("握手槽位释放后正常设备仍可配对",
+                phone.connectTo(LanProtocol.Device("tv-hs", "电视", LanProtocol.Role.TV, tv.tcpPort, "127.0.0.1"), pin = pin))
+            assertTrue(phone.send("tv-hs", LanProtocol.Type.NOTICE, JSONObject().put("text", "alive")))
+            assertTrue(tv.connectedPeers.isNotEmpty())
+        } finally {
+            blocked.forEach { runCatching { it.close() } }
+            phone.close(); tv.close()
+        }
+    }
+
+    @Test fun writeQueueBoundsBytesAndReleasesQuotaOnClose() {
+        val tv = LanNode(loopback,
+            LanProtocol.Device("tv-wq", "电视", LanProtocol.Role.TV, 0, "127.0.0.1"),
+            LanProtocol.Role.TV, { _, _, _ -> },
+            onFileChunk = { _, _ -> }, allowLoopback = true, port = 0)
+        val phone = LanNode(loopback,
+            LanProtocol.Device("phone-wq", "手机", LanProtocol.Role.PHONE, 0, "127.0.0.1"),
+            LanProtocol.Role.PHONE, { _, _, _ -> }, allowLoopback = true, port = 0)
+        try {
+            assertTrue(phone.connectTo(
+                LanProtocol.Device("tv-wq", "电视", LanProtocol.Role.TV, tv.tcpPort, "127.0.0.1"),
+                pin = tv.issuePin(),
+            ))
+            val chunks = 40
+            val size = 60 * 1024
+            val done = CountDownLatch(chunks)
+            val success = java.util.concurrent.atomic.AtomicInteger(0)
+            val sender = Thread({
+                repeat(chunks) { i ->
+                    if (phone.sendChunk("tv-wq", LanProtocol.FileChunk(7L, i, ByteArray(size) { i.toByte() }))) {
+                        success.incrementAndGet()
+                    }
+                    done.countDown()
+                }
+            }, "test-write-sender").apply { isDaemon = true; start() }
+            var peakFile = 0
+            var peakTotal = 0
+            val watchUntil = System.currentTimeMillis() + 8_000
+            while (done.count > 0 && System.currentTimeMillis() < watchUntil) {
+                val (control, file, queuedTasks) = phone.writeQueueStats()
+                peakFile = maxOf(peakFile, file)
+                peakTotal = maxOf(peakTotal, control + file)
+                assertTrue("有界任务队列不得超限", queuedTasks <= LanNode.MAX_WRITE_TASKS)
+                assertTrue("文件排队字节不得超文件额度", file <= LanNode.MAX_FILE_QUEUE_BYTES)
+                assertTrue("总排队字节不得超总额度", control + file <= LanNode.MAX_WRITE_QUEUE_BYTES)
+                Thread.sleep(5)
+            }
+            assertTrue("全部分片应在背压等待窗口内完成", done.await(8, TimeUnit.SECONDS))
+            assertEquals("背压等待不应静默丢包", chunks, success.get())
+            val drainUntil = System.currentTimeMillis() + 8_000
+            while (System.currentTimeMillis() < drainUntil && phone.writeQueueStats().let { it.first + it.second } > 0) {
+                Thread.sleep(10)
+            }
+            assertEquals("写完后控制额度必须归还", 0, phone.writeQueueStats().first)
+            assertEquals("写完后文件额度必须归还", 0, phone.writeQueueStats().second)
+            sender.join(2_000)
+            // 关闭时队列与线程释放，不得残留已占额度。
+            phone.close()
+            assertEquals(0, phone.writeQueueStats().first + phone.writeQueueStats().second)
+        } finally {
+            phone.close(); tv.close()
+        }
+    }
+
+    @Test fun closeDuringPendingWritesReleasesQuota() {
+        val tv = LanNode(loopback,
+            LanProtocol.Device("tv-close", "电视", LanProtocol.Role.TV, 0, "127.0.0.1"),
+            LanProtocol.Role.TV, { _, _, _ -> }, allowLoopback = true, port = 0)
+        val phone = LanNode(loopback,
+            LanProtocol.Device("phone-close", "手机", LanProtocol.Role.PHONE, 0, "127.0.0.1"),
+            LanProtocol.Role.PHONE, { _, _, _ -> }, allowLoopback = true, port = 0)
+        try {
+            assertTrue(phone.connectTo(
+                LanProtocol.Device("tv-close", "电视", LanProtocol.Role.TV, tv.tcpPort, "127.0.0.1"),
+                pin = tv.issuePin(),
+            ))
+            val sender = Thread({
+                repeat(120) { i ->
+                    phone.sendChunk("tv-close", LanProtocol.FileChunk(9L, i, ByteArray(48 * 1024) { i.toByte() }))
+                }
+            }, "test-close-sender").apply { isDaemon = true; start() }
+            Thread.sleep(20)
+            phone.close()
+            sender.join(3_000)
+            assertFalse("关闭后发送线程必须退出，不得永久等待背压", sender.isAlive)
+            assertEquals("关闭后必须归还全部队列字节额度", 0, phone.writeQueueStats().first + phone.writeQueueStats().second)
         } finally {
             phone.close(); tv.close()
         }

@@ -8,6 +8,7 @@ import android.graphics.Canvas
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.flyfishxu.kadb.Kadb
+import com.hongguotv.core.AdbRetryPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -34,7 +35,8 @@ import java.util.concurrent.ConcurrentLinkedQueue
 /**
  * ADB 调试台业务能力：健康采样、设备信息、终端命令、截屏/录屏归档、应用与文件管理。
  *
- * 所有设备访问都经 [AdbLink.bridge] 串行走同一条 ADB 会话，传输层断开时自动重连重试一次；
+ * 所有设备访问都经 [AdbLink.bridge] 串行走同一条 ADB 会话：只读/幂等操作断线后自动重连重试，
+ * 非幂等操作断线后只查询设备真实状态，无法确认则报告结果未知而不重复执行；
  * 录屏需要独占一条流运行数十秒，单独走 [AdbLink.shellLong]，不阻塞遥控与终端。
  */
 object AdbConsole {
@@ -350,7 +352,8 @@ object AdbConsole {
     suspend fun shell(command: String): Result<ShellOutput> {
         val cmd = command.trim()
         if (cmd.isEmpty()) return Result.failure(IllegalArgumentException("请输入要执行的命令"))
-        return AdbLink.bridge("命令执行失败") { session ->
+        return AdbLink.bridge("命令执行失败", retryClass = AdbRetryPolicy.Idempotency.NON_IDEMPOTENT) { session ->
+            // 终端命令可有任意副作用，断线后无法确认是否已执行，绝不自动重放。
             val res = session.shell(cmd)
             val text = buildString {
                 res.output.orEmpty().takeIf { it.isNotBlank() }?.let { append(it.trimEnd()) }
@@ -392,7 +395,11 @@ object AdbConsole {
         val stamp = stamp()
         val name = "截屏_$stamp.png"
         val remote = "/data/local/tmp/hongguo_shot_$stamp.png"
-        return AdbLink.bridge("截屏失败，请检查 ADB 连接") { session ->
+        return AdbLink.bridge(
+            "截屏失败，请检查 ADB 连接",
+            retryClass = AdbRetryPolicy.Idempotency.NON_IDEMPOTENT,
+        ) { session ->
+            // 截屏会写入并清理电视临时文件，断线后不自动重放整段流程。
             val res = session.shell("screencap -p ${AdbLink.shellQuote(remote)}")
             val out = listOfNotNull(res.output, res.errorOutput).joinToString("\n").trim()
             if (res.exitCode != 0 || out.contains("Error", ignoreCase = true) || out.contains("Exception", ignoreCase = true)) {
@@ -565,7 +572,10 @@ object AdbConsole {
             }
             // 录屏结束（尤其 SIGINT 手动停止或 180s 截断）后 mp4 可能仍在刷盘，先等写完再拉。
             if (!waitForRemoteFileSettled(remote)) error("录屏文件尚未写完或电视已重启，本次未保存")
-            val pulled = AdbLink.bridge("拉取录屏失败") { session ->
+            val pulled = AdbLink.bridge(
+                "拉取录屏失败",
+                retryClass = AdbRetryPolicy.Idempotency.NON_IDEMPOTENT,
+            ) { session ->
                 try {
                     tmp.delete()
                     if (app.cacheDir.usableSpace < 4L * 1024 * 1024) error("手机存储空间不足，无法保存录屏")
@@ -958,11 +968,24 @@ object AdbConsole {
         return last.ifBlank { "启动失败" }.take(120)
     }
 
-    suspend fun launchApp(pkg: String): Result<Unit> = AdbLink.bridge("启动应用失败") { session ->
+    suspend fun launchApp(pkg: String): Result<Unit> = AdbLink.bridge(
+        "启动应用失败",
+        retryClass = AdbRetryPolicy.Idempotency.NON_IDEMPOTENT,
+        verify = { s ->
+            // 启动动作可能已成功但回执丢失；只有确认进程已运行才报告成功，否则结果未知。
+            if (isRunning(s, pkg)) AdbRetryPolicy.Verification.Applied(Unit) else AdbRetryPolicy.Verification.Unknown
+        },
+    ) { session ->
         launchPackage(session, pkg)?.let { error("启动失败：$it") }
     }
 
-    suspend fun forceStop(pkg: String): Result<Unit> = AdbLink.bridge("强制停止失败") { session ->
+    suspend fun forceStop(pkg: String): Result<Unit> = AdbLink.bridge(
+        "强制停止失败",
+        retryClass = AdbRetryPolicy.Idempotency.NON_IDEMPOTENT,
+        verify = { s ->
+            if (!isRunning(s, pkg)) AdbRetryPolicy.Verification.Applied(Unit) else AdbRetryPolicy.Verification.Unknown
+        },
+    ) { session ->
         val res = session.shell("am force-stop ${AdbLink.shellQuote(pkg)}")
         val out = listOfNotNull(res.output, res.errorOutput).joinToString("\n").trim()
         if (res.exitCode != 0 || listOf("Error", "Exception", "not found").any { out.contains(it, ignoreCase = true) }) {
@@ -970,7 +993,16 @@ object AdbConsole {
         }
     }
 
-    suspend fun setEnabled(pkg: String, enabled: Boolean): Result<Unit> = AdbLink.bridge("切换应用状态失败") { session ->
+    suspend fun setEnabled(pkg: String, enabled: Boolean): Result<Unit> = AdbLink.bridge(
+        "切换应用状态失败",
+        retryClass = AdbRetryPolicy.Idempotency.NON_IDEMPOTENT,
+        verify = { s ->
+            // 查询禁用包列表确认目标状态；状态不符时不擅自重放，交用户确认。
+            val disabled = pmPackages(s, "-d").toHashSet()
+            val matches = if (enabled) pkg !in disabled else pkg in disabled
+            if (matches) AdbRetryPolicy.Verification.Applied(Unit) else AdbRetryPolicy.Verification.Unknown
+        },
+    ) { session ->
         val cmd = if (enabled) "pm enable ${AdbLink.shellQuote(pkg)}"
         else "pm disable-user --user 0 ${AdbLink.shellQuote(pkg)}"
         val res = session.shell(cmd)
@@ -980,7 +1012,13 @@ object AdbConsole {
         if (failed) error((if (enabled) "启用失败：" else "停用失败：") + out.ifBlank { "exit=${res.exitCode}" }.take(80))
     }
 
-    suspend fun uninstallApp(pkg: String): Result<Unit> = AdbLink.bridge("卸载应用失败") { session ->
+    suspend fun uninstallApp(pkg: String): Result<Unit> = AdbLink.bridge(
+        "卸载应用失败",
+        retryClass = AdbRetryPolicy.Idempotency.NON_IDEMPOTENT,
+        verify = { s ->
+            if (pkg !in pmPackages(s, "")) AdbRetryPolicy.Verification.Applied(Unit) else AdbRetryPolicy.Verification.Unknown
+        },
+    ) { session ->
         val res = session.shell("pm uninstall --user 0 ${AdbLink.shellQuote(pkg)}")
         val out = listOfNotNull(res.output, res.errorOutput).joinToString("\n").trim()
         if (res.exitCode != 0 || !out.contains("Success", ignoreCase = true)) {
@@ -1065,19 +1103,50 @@ object AdbConsole {
         target
     }
 
-    suspend fun renamePath(path: String, newName: String): Result<String> = AdbLink.bridge("重命名失败") { session ->
-        require(isSafeSharedPath(path)) { "仅支持重命名共享存储中的文件" }
-        val safeName = sanitizeName(newName)
-        val parent = path.trimEnd('/').substringBeforeLast('/')
-        val target = joinRemote(parent, safeName)
-        val res = session.shell("mv ${AdbLink.shellQuote(path)} ${AdbLink.shellQuote(target)}")
-        if (res.exitCode != 0) {
-            error("重命名失败：${res.errorOutput.orEmpty().ifBlank { res.output.orEmpty() }.trim().take(80)}")
+    private fun remoteExists(session: Kadb, path: String): Boolean =
+        session.shell("test -e ${AdbLink.shellQuote(path)} && echo 1 || echo 0")
+            .output.orEmpty().trim() == "1"
+
+    private fun remoteSize(session: Kadb, path: String): Long =
+        session.shell("stat -c %s ${AdbLink.shellQuote(path)} 2>/dev/null")
+            .output.orEmpty().trim().toLongOrNull() ?: -1L
+
+    suspend fun renamePath(path: String, newName: String): Result<String> {
+        val target = runCatching {
+            require(isSafeSharedPath(path)) { "仅支持重命名共享存储中的文件" }
+            val safeName = sanitizeName(newName)
+            val parent = path.trimEnd('/').substringBeforeLast('/')
+            joinRemote(parent, safeName)
+        }.getOrElse { return Result.failure(it) }
+        return AdbLink.bridge(
+            "重命名失败",
+            retryClass = AdbRetryPolicy.Idempotency.NON_IDEMPOTENT,
+            verify = { s ->
+                val src = remoteExists(s, path)
+                val dst = remoteExists(s, target)
+                when {
+                    !src && dst -> AdbRetryPolicy.Verification.Applied(target)
+                    src && !dst -> AdbRetryPolicy.Verification.NotApplied
+                    else -> AdbRetryPolicy.Verification.Unknown
+                }
+            },
+        ) { session ->
+            val res = session.shell("mv ${AdbLink.shellQuote(path)} ${AdbLink.shellQuote(target)}")
+            if (res.exitCode != 0) {
+                error("重命名失败：${res.errorOutput.orEmpty().ifBlank { res.output.orEmpty() }.trim().take(80)}")
+            }
+            target
         }
-        target
     }
 
-    suspend fun deletePath(path: String): Result<Unit> = AdbLink.bridge("删除失败") { session ->
+    suspend fun deletePath(path: String): Result<Unit> = AdbLink.bridge(
+        "删除失败",
+        retryClass = AdbRetryPolicy.Idempotency.NON_IDEMPOTENT,
+        verify = { s ->
+            // 路径已不存在即确认删除已生效；仍存在时不能判定是「未执行」还是「执行失败」，结果未知。
+            if (!remoteExists(s, path)) AdbRetryPolicy.Verification.Applied(Unit) else AdbRetryPolicy.Verification.Unknown
+        },
+    ) { session ->
         require(isSafeSharedPath(path)) { "仅支持删除共享存储 /sdcard 下的文件" }
         // 只允许逐条删文件：目录一律拒绝，避免 rm -rf 误删整个文件夹。
         val res = session.shell(
@@ -1113,10 +1182,21 @@ object AdbConsole {
 
     suspend fun pushFile(local: File, remoteDir: String): Result<String> {
         pauseIconLoadingForUser()
-        return AdbLink.bridge("上传文件失败") { session ->
+        val dir = normalizeRemoteDir(remoteDir)
+        val target = runCatching { joinRemote(dir, sanitizeName(local.name)) }
+            .getOrElse { return Result.failure(it) }
+        return AdbLink.bridge(
+            "上传文件失败",
+            retryClass = AdbRetryPolicy.Idempotency.NON_IDEMPOTENT,
+            verify = { s ->
+                when (remoteSize(s, target)) {
+                    local.length() -> AdbRetryPolicy.Verification.Applied(target)
+                    -1L -> AdbRetryPolicy.Verification.NotApplied
+                    else -> AdbRetryPolicy.Verification.Unknown
+                }
+            },
+        ) { session ->
             if (!local.isFile || local.length() <= 0L) error("文件不存在或为空")
-            val dir = normalizeRemoteDir(remoteDir)
-            val target = joinRemote(dir, sanitizeName(local.name))
             session.shell("mkdir -p ${AdbLink.shellQuote(dir)}")
             session.push(local, target, 420, lastModifiedMs = local.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis())
             target
