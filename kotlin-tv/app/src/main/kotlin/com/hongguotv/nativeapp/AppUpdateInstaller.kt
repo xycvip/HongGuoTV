@@ -51,8 +51,38 @@ internal object AppUpdateInstaller {
     private val stageLock = Any()
     /** 当前安装任务持有的临时/备份文件名（在 [stageLock] 下访问），清理时必须跳过。 */
     private val activeStageFiles = HashSet<String>()
-    /** 备份恢复失败但未能改名打标的旧备份名（在 [stageLock] 下访问），本进程内同样禁止临时清理。 */
+    /** 待恢复备份名（在 [stageLock] 下访问）；与 [pendingRestoreFile] 双向同步，跨进程/重启仍可识别。 */
     private val pendingRestoreNames = HashSet<String>()
+    private val pendingRestoreLoaded = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** 应用私有目录中的跨进程持久化待恢复清单：同 UID 多进程与重启后仍可读，不依赖内存集合。 */
+    private fun pendingRestoreFile(context: Context): File = File(context.filesDir, "pending_restore_names.txt")
+
+    /** 在 [stageLock] 内调用：首次访问时加载持久化清单。 */
+    private fun ensurePendingRestoreLoaded(context: Context) {
+        if (pendingRestoreLoaded.get()) return
+        runCatching {
+            pendingRestoreFile(context).readLines()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .forEach { pendingRestoreNames += it }
+        }
+        pendingRestoreLoaded.set(true)
+    }
+
+    /** 在 [stageLock] 内调用：把当前待恢复清单原子重写到持久化文件，供其它进程与下次启动读取。 */
+    private fun persistPendingRestore(context: Context) {
+        runCatching {
+            val file = pendingRestoreFile(context)
+            val tmp = File(file.parentFile, file.name + ".tmp")
+            tmp.writeText(pendingRestoreNames.sorted().joinToString("\n") + if (pendingRestoreNames.isEmpty()) "" else "\n")
+            if (!tmp.renameTo(file)) {
+                runCatching { file.delete() }
+                tmp.renameTo(file)
+            }
+        }
+    }
+
     /** 待恢复备份无法自动恢复时给用户的明确提示。 */
     @Volatile var lastRestoreNotice: String? = null
         private set
@@ -258,6 +288,7 @@ internal object AppUpdateInstaller {
     fun cleanupStalePublicCopies(context: Context) {
         val now = System.currentTimeMillis()
         synchronized(stageLock) {
+            ensurePendingRestoreLoaded(context)
             if (Build.VERSION.SDK_INT >= 29) {
                 val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
                 val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/$PUBLIC_SUBDIR/"
@@ -305,6 +336,7 @@ internal object AppUpdateInstaller {
     }
 
     private fun isPendingRestoreName(name: String): Boolean = ApkBackupPolicy.isPendingRestoreName(name)
+    private fun isBackupName(name: String): Boolean = ApkBackupPolicy.isBackupName(name)
 
     private fun pendingRestoreNotice(name: String): String =
         "旧安装包备份恢复失败，已保留在下载目录：$name；请确认后重试更新"
@@ -420,7 +452,7 @@ internal object AppUpdateInstaller {
         } finally {
             activeStageFiles -= backupName
             if (!committed) runCatching { resolver.delete(tempUri, null, null) }
-            // 恢复失败的备份保留在公共目录中，由 30 分钟 TTL 的过期清理兜底，不永久占用活跃集合。
+            // 恢复失败的备份已标记待恢复并由持久化清单保护，不进入普通 TTL 清理，下次启动/替换前重试。
         }
     }
 
@@ -477,38 +509,60 @@ internal object AppUpdateInstaller {
         }
     }.getOrNull()
 
-    /** 备份恢复失败时把 .old 标记为 .restore 待恢复；打标失败则记入内存保护集，两者都不被临时清理删除。 */
+    /**
+     * 备份恢复失败时把 .old 改名为 .restore；无论改名是否成功都写跨进程持久化清单，
+     * 文件改名失败时再写 sidecar .pending 标记。三重保护下普通清理永远不会删除该备份。
+     */
     private fun markBackupPendingRestore(context: Context, relativePath: String, oldName: String) {
-        val restoreName = ApkBackupPolicy.toPendingRestoreName(oldName)
-        val marked = if (Build.VERSION.SDK_INT >= 29) {
-            val resolver = context.contentResolver
-            val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            val uri = queryNamedMediaStoreUri(resolver, collection, relativePath, oldName)
-            uri != null && runCatching {
-                resolver.update(
-                    uri,
-                    ContentValues().apply { put(MediaStore.Downloads.DISPLAY_NAME, restoreName) },
-                    null,
-                    null,
-                ) == 1
-            }.getOrDefault(false)
-        } else {
-            val dir = runCatching { publicDownloadDir(context) }.getOrNull()
-            dir != null && runCatching { File(dir, oldName).renameTo(File(dir, restoreName)) }.getOrDefault(false)
+        synchronized(stageLock) {
+            ensurePendingRestoreLoaded(context)
+            val restoreName = ApkBackupPolicy.toPendingRestoreName(oldName)
+            val marked = if (Build.VERSION.SDK_INT >= 29) {
+                val resolver = context.contentResolver
+                val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                val uri = queryNamedMediaStoreUri(resolver, collection, relativePath, oldName)
+                uri != null && runCatching {
+                    resolver.update(
+                        uri,
+                        ContentValues().apply { put(MediaStore.Downloads.DISPLAY_NAME, restoreName) },
+                        null,
+                        null,
+                    ) == 1
+                }.getOrDefault(false)
+            } else {
+                val dir = runCatching { publicDownloadDir(context) }.getOrNull()
+                dir != null && runCatching { File(dir, oldName).renameTo(File(dir, restoreName)) }.getOrDefault(false)
+            }
+            val keptName = if (marked) restoreName else oldName
+            pendingRestoreNames += keptName
+            if (!marked) {
+                // 改名失败：写跨进程 sidecar 标记（API 24–28 公共目录），
+                // API 29+ 由 MediaStore 原名 + 私有持久化清单共同保护。
+                if (Build.VERSION.SDK_INT < 29) {
+                    runCatching {
+                        publicDownloadDir(context).let { dir ->
+                            File(dir, ApkBackupPolicy.toSidecarMarkerName(keptName)).writeText(keptName)
+                        }
+                    }
+                }
+            }
+            persistPendingRestore(context)
+            lastRestoreNotice = pendingRestoreNotice(keptName)
+            Log.w(TAG, "backup restore failed, marked pending: $keptName")
         }
-        val keptName = if (marked) restoreName else oldName
-        if (!marked) pendingRestoreNames += oldName
-        lastRestoreNotice = pendingRestoreNotice(keptName)
-        Log.w(TAG, "backup restore failed, marked pending: $keptName")
     }
 
     /**
      * 应用启动或下一次 APK 替换前检查待恢复备份：
-     * 正式副本缺失时自动恢复；正式副本已存在时清理旧备份；恢复失败则保留并给出明确提示。
+     * 恢复前验证备份有效性（非空 + APK/ZIP 头）；正式副本缺失且备份有效时自动恢复；
+     * 正式副本已存在时清理旧备份；恢复失败或备份无效时保留并给出明确提示，允许后续重试。
      * 必须在 [stageLock] 内调用；API 29+ 走 MediaStore，API 24–28 走文件路径。
      */
     fun recoverPendingBackups(context: Context) {
         synchronized(stageLock) {
+            ensurePendingRestoreLoaded(context)
+            var keptName: String? = null
+            var resolvedAny = false
             if (Build.VERSION.SDK_INT >= 29) {
                 val resolver = context.contentResolver
                 val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
@@ -516,66 +570,150 @@ internal object AppUpdateInstaller {
                 val formal = queryFormalMediaStoreUri(resolver, collection, relativePath)
                 val pending = queryPendingRestoreEntries(resolver, collection)
                 for ((name, uri) in pending) {
-                    if (formal != null) {
-                        // 新正式副本已就位：旧待恢复备份可以安全清理。
-                        runCatching { resolver.delete(uri, null, null) }
-                        pendingRestoreNames -= name
-                        continue
+                    if (isPendingRestoreName(name) && ApkBackupPolicy.isMarkerName(name)) continue
+                    val action = ApkBackupPolicy.recoveryAction(
+                        hasPending = true,
+                        hasFormalCopy = formal != null,
+                        restoreSucceeded = false,
+                        backupValid = mediaStoreBackupValid(resolver, uri),
+                    )
+                    when (action) {
+                        is ApkBackupPolicy.RecoveryAction.DeleteRedundantBackup -> {
+                            runCatching { resolver.delete(uri, null, null) }
+                            clearPendingRestoreName(context, name)
+                            resolvedAny = true
+                        }
+                        is ApkBackupPolicy.RecoveryAction.RestoreFormal -> {
+                            val restored = runCatching {
+                                resolver.update(
+                                    uri,
+                                    ContentValues().apply {
+                                        put(MediaStore.Downloads.DISPLAY_NAME, PUBLIC_APK_NAME)
+                                        put(MediaStore.Downloads.IS_PENDING, 0)
+                                    },
+                                    null,
+                                    null,
+                                ) == 1
+                            }.getOrDefault(false)
+                            if (restored) {
+                                clearPendingRestoreName(context, name)
+                                resolvedAny = true
+                                break
+                            }
+                            pendingRestoreNames += name
+                            persistPendingRestore(context)
+                            keptName = name
+                            Log.w(TAG, "pending restore backup kept: $name")
+                            break
+                        }
+                        else -> {
+                            pendingRestoreNames += name
+                            persistPendingRestore(context)
+                            keptName = name
+                            Log.w(TAG, "pending restore backup kept (invalid or unrecoverable): $name")
+                            break
+                        }
                     }
-                    val restored = runCatching {
-                        resolver.update(
-                            uri,
-                            ContentValues().apply {
-                                put(MediaStore.Downloads.DISPLAY_NAME, PUBLIC_APK_NAME)
-                                put(MediaStore.Downloads.IS_PENDING, 0)
-                            },
-                            null,
-                            null,
-                        ) == 1
-                    }.getOrDefault(false)
-                    if (restored) {
-                        pendingRestoreNames -= name
-                        lastRestoreNotice = null
-                    } else {
-                        pendingRestoreNames += name
-                        lastRestoreNotice = pendingRestoreNotice(name)
-                        Log.w(TAG, "pending restore backup kept: $name")
-                    }
-                    break
                 }
             } else {
                 val dir = runCatching { publicDownloadDir(context) }.getOrNull() ?: return
                 val target = File(dir, PUBLIC_APK_NAME)
                 val pending = dir.listFiles()
-                    ?.filter { it.isFile && (isPendingRestoreName(it.name) || it.name in pendingRestoreNames) }
+                    ?.filter {
+                        it.isFile && !ApkBackupPolicy.isMarkerName(it.name) &&
+                            (isPendingRestoreName(it.name) || isBackupName(it.name) || it.name in pendingRestoreNames)
+                    }
                     ?.sortedBy { it.lastModified() }.orEmpty()
+                // 所有 .pending sidecar 在待恢复备份结算后按清单状态清理。
+                val markers = dir.listFiles()?.filter { it.isFile && ApkBackupPolicy.isMarkerName(it.name) }.orEmpty()
                 for (file in pending) {
-                    if (target.exists()) {
-                        runCatching { file.delete() }
-                        pendingRestoreNames -= file.name
-                        continue
+                    val action = ApkBackupPolicy.recoveryAction(
+                        hasPending = true,
+                        hasFormalCopy = target.exists(),
+                        restoreSucceeded = false,
+                        backupValid = backupFileValid(file),
+                    )
+                    when (action) {
+                        is ApkBackupPolicy.RecoveryAction.DeleteRedundantBackup -> {
+                            runCatching { file.delete() }
+                            clearPendingRestoreName(context, file.name)
+                            resolvedAny = true
+                        }
+                        is ApkBackupPolicy.RecoveryAction.RestoreFormal -> {
+                            val restored = runCatching { file.renameTo(target) }.getOrDefault(false)
+                            if (restored) {
+                                clearPendingRestoreName(context, file.name)
+                                resolvedAny = true
+                                break
+                            }
+                            pendingRestoreNames += file.name
+                            persistPendingRestore(context)
+                            keptName = file.name
+                            Log.w(TAG, "pending restore backup kept: ${file.name}")
+                            break
+                        }
+                        else -> {
+                            pendingRestoreNames += file.name
+                            persistPendingRestore(context)
+                            keptName = file.name
+                            Log.w(TAG, "pending restore backup kept (invalid or unrecoverable): ${file.name}")
+                            break
+                        }
                     }
-                    val restored = runCatching { file.renameTo(target) }.getOrDefault(false)
-                    if (restored) {
-                        pendingRestoreNames -= file.name
-                        lastRestoreNotice = null
-                    } else {
-                        pendingRestoreNames += file.name
-                        lastRestoreNotice = pendingRestoreNotice(file.name)
-                        Log.w(TAG, "pending restore backup kept: ${file.name}")
-                    }
-                    break
+                }
+                // sidecar 只是标记：仅当对应备份已从清单解除时才删除；仍待恢复的保留。
+                markers.forEach { marker ->
+                    val backup = marker.name.removeSuffix(".pending")
+                    if (backup !in pendingRestoreNames) runCatching { marker.delete() }
                 }
             }
+            if (keptName != null) lastRestoreNotice = pendingRestoreNotice(keptName)
+            else if (resolvedAny) lastRestoreNotice = null
         }
     }
+
+    /** 从待恢复清单与 sidecar 标记中移除已结算的备份名，并同步持久化文件。 */
+    private fun clearPendingRestoreName(context: Context, name: String) {
+        pendingRestoreNames -= name
+        pendingRestoreNames -= ApkBackupPolicy.toPendingRestoreName(name)
+        runCatching {
+            val dir = publicDownloadDir(context)
+            runCatching { File(dir, ApkBackupPolicy.toSidecarMarkerName(name)).delete() }
+            runCatching { File(dir, ApkBackupPolicy.toSidecarMarkerName(ApkBackupPolicy.toPendingRestoreName(name))).delete() }
+        }
+        persistPendingRestore(context)
+    }
+
+    /** 文件路径备份有效性：非空且具备 APK/ZIP 文件头。 */
+    private fun backupFileValid(file: File): Boolean = runCatching {
+        if (!file.isFile || file.length() <= 0L) return@runCatching false
+        val head = ByteArray(4)
+        val read = file.inputStream().buffered().use { it.read(head) }
+        ApkBackupPolicy.isValidBackupHeader(if (read == 4) head else null)
+    }.getOrDefault(false)
+
+    /** API 29+ MediaStore 备份有效性：通过 dup() 读取文件头并校验大小，fd 全部关闭。 */
+    private fun mediaStoreBackupValid(resolver: ContentResolver, uri: Uri): Boolean = runCatching {
+        val pfd = resolver.openFileDescriptor(uri, "r") ?: return@runCatching false
+        pfd.use { descriptor ->
+            if (descriptor.statSize <= 0L) return@use false
+            descriptor.dup().use { dup ->
+                val head = ByteArray(4)
+                val read = java.io.FileInputStream(dup.fileDescriptor).use { it.read(head) }
+                ApkBackupPolicy.isValidBackupHeader(if (read == 4) head else null)
+            }
+        }
+    }.getOrDefault(false)
 
     private fun queryPendingRestoreEntries(
         resolver: ContentResolver,
         collection: Uri,
     ): List<Pair<String, Uri>> = runCatching {
-        val selection = "${MediaStore.Downloads.DISPLAY_NAME} LIKE ? OR ${MediaStore.Downloads.DISPLAY_NAME} LIKE ?"
-        val args = arrayOf("$PUBLIC_APK_NAME.%.restore", "$PUBLIC_APK_NAME.%.old")
+        val selection = "${MediaStore.Downloads.DISPLAY_NAME} LIKE ? OR ${MediaStore.Downloads.DISPLAY_NAME} LIKE ? " +
+            "OR ${MediaStore.Downloads.DISPLAY_NAME} LIKE ?"
+        val args = arrayOf(
+            "$PUBLIC_APK_NAME.%.restore", "$PUBLIC_APK_NAME.%.old", "$PUBLIC_APK_NAME.%.pending",
+        )
         resolver.query(
             collection,
             arrayOf(MediaStore.Downloads._ID, MediaStore.Downloads.DISPLAY_NAME),
@@ -589,7 +727,7 @@ internal object AppUpdateInstaller {
             if (idIdx >= 0 && nameIdx >= 0) {
                 while (cursor.moveToNext()) {
                     val name = cursor.getString(nameIdx).orEmpty()
-                    if (isPendingRestoreName(name) || name in pendingRestoreNames) {
+                    if (isPendingRestoreName(name) || isBackupName(name) || name in pendingRestoreNames) {
                         found += name to ContentUris.withAppendedId(collection, cursor.getLong(idIdx))
                     }
                 }

@@ -25,6 +25,7 @@ import com.hongguotv.core.LanModels
 import com.hongguotv.core.LanNode
 import com.hongguotv.core.LanProtocol
 import com.hongguotv.core.LanSyncAssembler
+import com.hongguotv.core.LanSyncRequestPolicy
 import com.hongguotv.core.LanSyncSender
 import com.hongguotv.core.PlaybackSpeed
 import com.hongguotv.nativeapp.ui.data.LanState
@@ -170,6 +171,19 @@ class LanHub private constructor(private val app: Context) {
     private val syncAssembler = LanSyncAssembler
     /** 本轮已发出、尚未结算的同步事务（peerId → syncId，仅主线程访问）；重试或手动重发前先中止旧事务。 */
     private var activeSyncTx: Pair<String, String>? = null
+    /** 等待对端确认的回发请求；把「本机资料发出」与「双向同步完成」严格区分。 */
+    private data class PendingSyncRequest(
+        val reqId: String,
+        val peerId: String,
+        val manual: Boolean,
+        var attemptsUsed: Int,
+        var accepted: Boolean,
+        val timeoutRunnable: Runnable,
+    )
+    /** 在途回发请求（仅主线程访问）。 */
+    @Volatile private var pendingSyncRequest: PendingSyncRequest? = null
+    /** 已响应过的回发请求 reqId（有界 LRU），防止重复请求与双端互相触发。 */
+    private val handledSyncRequests = LanSyncRequestPolicy.HandledRequestCache()
 
     /** 手机端已配对并信任的电视列表（按最近连接时间倒序）；删除某台后其 clientToken 轮换，须重新配对。 */
     private var trustedTvs: List<TrustedTv> = readTrustedTvs()
@@ -222,6 +236,9 @@ class LanHub private constructor(private val app: Context) {
         private const val SYNC_MIN_INTERVAL_MS = 3_000L
         /** 后台自动触发的全量同步最小间隔；手动点「同步」永远放行。 */
         private const val AUTO_SYNC_MIN_INTERVAL_MS = 30_000L
+        /** 双向同步仅部分完成时的明确提示（本机资料已发出，对端回发未确认）。 */
+        private const val SYNC_PARTIAL_STATUS = "本机资料已发出，但双向同步未完成，请稍后重试"
+        private const val SYNC_UNKNOWN_STATUS = "同步结果未知：未收到对端确认，请检查两端资料"
         /** 自动流转最近观看：同一台电视同一剧同一集在此时间窗内不因进度变化重复推；手动流转永远放行。 */
         private const val AUTO_FLOW_RECENT_COOLDOWN_MS = 10 * 60_000L
         /** 视频流转回执超时：旧端不回 ACK 时按此兜底，不长时间悬挂。 */
@@ -1021,6 +1038,7 @@ class LanHub private constructor(private val app: Context) {
         // 断连/换通道时清掉未组装完的同步半包与发送事务，避免重连后旧事务混入新数据。
         syncAssembler.clear()
         activeSyncTx = null
+        cancelPendingSyncRequest()
         cancelPairMessageTask()
         cancelSyncStatusTask()
         // 断连/换电视时必须连在途传输表与 .part 流一起清：否则 hasActiveTransfer 永久为 true，
@@ -1162,6 +1180,11 @@ class LanHub private constructor(private val app: Context) {
      * 自动触发仍保留 3 秒防双发 + 30 秒重连去抖。
      */
     fun syncNow(manual: Boolean = false) {
+        // 同步请求状态仅主线程访问；后台回调触发时统一切回主线程串行结算。
+        if (Looper.myLooper() != main.looper) {
+            main.post { syncNow(manual) }
+            return
+        }
         val peer = currentPeer ?: run {
             hooks?.toast("请先与另一台设备连接")
             return
@@ -1178,9 +1201,16 @@ class LanHub private constructor(private val app: Context) {
             activeSyncTx = null
         }
         syncRetryAttempts = 0
+        // 上一轮尚未确认的回发请求作废，避免旧 ACK 误结算本轮同步。
+        cancelPendingSyncRequest()
         // 自动同步开启时同样请对端回发：电视端无 autoSync 开关且默认关闭，
         // 早期两端各自定时互推才是双向，改为「手机发 + 请求回发」以恢复等价双向同步。
         sendSync(peer, manual, askReply = true)
+    }
+
+    private fun cancelPendingSyncRequest() {
+        pendingSyncRequest?.let { main.removeCallbacks(it.timeoutRunnable) }
+        pendingSyncRequest = null
     }
 
     private fun cancelSyncStatusTask() {
@@ -1231,12 +1261,13 @@ class LanHub private constructor(private val app: Context) {
         logLan("sync abort tx=${syncId.take(8)} peer=${peerId.take(8)}")
     }
 
-    private fun sendSync(peer: LanProtocol.Device, manual: Boolean, askReply: Boolean = manual) {
+    /** 本机资料发送是否成功；回发请求是否送达与对端是否回发由 [sendReplyRequest]/ACK 单独结算。 */
+    private fun sendSync(peer: LanProtocol.Device, manual: Boolean, askReply: Boolean = manual): Boolean {
         // 会话尚未完成加密握手或刚关闭时静默跳过，由重试/下一轮 tick 补发，
         // 不再把建连瞬间误判成「同步发送失败，请检查连接」。
         if (node?.hasReadyPeer(peer.id) != true) {
             scheduleSyncRetry(peer, manual, askReply)
-            return
+            return false
         }
         // Library 是异步加载的：冷启动期间连上电视时 index 可能为 null，
         // 此时直接构建同步包会抛 "Load the local library before accessing it" 杀主线程。
@@ -1248,7 +1279,7 @@ class LanHub private constructor(private val app: Context) {
                     sendSync(peer, manual, askReply)
                 }
             }
-            return
+            return false
         }
         // 单帧上限 512KB；收藏/历史/观看流水较多的设备整包会超限，必须按条目分片，
         // 否则连接成功后首次自动同步就会失败（旧实现还会把会话直接关掉）。
@@ -1278,7 +1309,7 @@ class LanHub private constructor(private val app: Context) {
             // 自动同步失败只退避重试，不持续挂提示；手动点击时仍给出明确失败文案。
             if (manual) setSyncStatus(SYNC_SEND_FAILED)
             scheduleSyncRetry(peer, manual, askReply)
-            return
+            return false
         }
         if (outcome.totalParts > 1) {
             android.util.Log.i("LanHub", "sync split into ${outcome.totalParts} chunks")
@@ -1286,16 +1317,86 @@ class LanHub private constructor(private val app: Context) {
         clearSyncSendFailure()
         // 无论手动还是自动同步都请对端回发一份：电视端无 autoSync 开关、不会主动推，
         // 不请求回发就只能本机 → 对端单向，电视新增收藏/历史/每集进度无法回到手机。
-        // 同时把本端「同步观看统计」意愿带给对端，电视端无开关入口也能按此回发统计。
-        if (askReply) {
+        // 请求发送结果、对端确认与超时由 sendReplyRequest 单独结算，绝不把「本机发出」当成「双向完成」。
+        if (askReply) sendReplyRequest(peer, manual)
+        return true
+    }
+
+    /** 发送带唯一 reqId 的回发请求，并对未送达/超时执行有限重试；自动同步全程静默。 */
+    private fun sendReplyRequest(peer: LanProtocol.Device, manual: Boolean, reuseReqId: String? = null) {
+        val existing = pendingSyncRequest?.takeIf { it.reqId == reuseReqId && it.peerId == peer.id }
+        if (reuseReqId != null) existing?.let { main.removeCallbacks(it.timeoutRunnable) }
+        val reqId = reuseReqId ?: UUID.randomUUID().toString()
+        val attemptsUsed = (existing?.attemptsUsed ?: 0) + 1
+        val timeout = Runnable {
+            if (pendingSyncRequest?.reqId == reqId) onSyncRequestTimeout(reqId, peer.id, manual)
+        }
+        val sent = runCatching {
             node?.send(
                 peer.id,
                 LanProtocol.Type.SYNC_REQUEST,
                 JSONObject()
                     .put("watchStats", LanPrefs.syncWatchStats || LanPrefs.peerWatchStats)
-                    .put("autoReply", !manual),
-            )
+                    .put("autoReply", !manual)
+                    .put("reqId", reqId),
+            ) == true
+        }.getOrDefault(false)
+        when (LanSyncRequestPolicy.onRequestSendResult(sent, attemptsUsed)) {
+            is LanSyncRequestPolicy.SendDecision.WaitForAck -> {
+                pendingSyncRequest = PendingSyncRequest(reqId, peer.id, manual, attemptsUsed, false, timeout)
+                main.postDelayed(timeout, LanSyncRequestPolicy.ACK_TIMEOUT_MS)
+            }
+            is LanSyncRequestPolicy.SendDecision.RetryRequest -> {
+                pendingSyncRequest = PendingSyncRequest(reqId, peer.id, manual, attemptsUsed, false, timeout)
+                val retry = Runnable {
+                    if (pendingSyncRequest?.reqId == reqId && currentPeer?.id == peer.id) {
+                        sendReplyRequest(peer, manual, reqId)
+                    }
+                }
+                main.postDelayed(retry, 1_500L * attemptsUsed)
+                logLan("sync reply request not sent, retry=$attemptsUsed req=${reqId.take(8)}")
+            }
+            is LanSyncRequestPolicy.SendDecision.ReportPartial -> {
+                cancelPendingSyncRequest()
+                if (manual) setSyncStatus(SYNC_PARTIAL_STATUS)
+                logLan("sync reply request failed after $attemptsUsed attempts")
+            }
         }
+    }
+
+    private fun onSyncRequestTimeout(reqId: String, peerId: String, manual: Boolean) {
+        val pending = pendingSyncRequest?.takeIf { it.reqId == reqId } ?: return
+        when (LanSyncRequestPolicy.onTimeout(pending.accepted, pending.attemptsUsed)) {
+            is LanSyncRequestPolicy.TimeoutOutcome.RetryRequest -> {
+                val alivePeer = currentPeer?.takeIf { it.id == peerId && node?.hasReadyPeer(peerId) == true }
+                if (alivePeer != null) {
+                    main.removeCallbacks(pending.timeoutRunnable)
+                    sendReplyRequest(alivePeer, pending.manual, reqId)
+                } else {
+                    cancelPendingSyncRequest()
+                    if (manual) setSyncStatus(SYNC_PARTIAL_STATUS)
+                }
+            }
+            is LanSyncRequestPolicy.TimeoutOutcome.Unknown -> {
+                cancelPendingSyncRequest()
+                if (manual) setSyncStatus(SYNC_UNKNOWN_STATUS)
+                logLan("sync reply timeout after accepted req=${reqId.take(8)}")
+            }
+            is LanSyncRequestPolicy.TimeoutOutcome.ReportPartial -> {
+                cancelPendingSyncRequest()
+                if (manual) setSyncStatus(SYNC_PARTIAL_STATUS)
+                logLan("sync reply request unacked req=${reqId.take(8)}")
+            }
+        }
+    }
+
+    private fun sendSyncAck(peer: LanProtocol.Device, reqId: String, stage: String, ok: Boolean) {
+        if (reqId.isBlank()) return
+        node?.send(
+            peer.id,
+            LanProtocol.Type.SYNC_ACK,
+            JSONObject().put("reqId", reqId).put("stage", stage).put("ok", ok),
+        )
     }
 
     /** 后台自动同步统一入口：频繁断联重连时不反复全量同步；用户手动点同步不走这里。 */
@@ -1427,10 +1528,44 @@ class LanHub private constructor(private val app: Context) {
                     // 对端请求回发：回发本机资料但不再请求回发，避免来回打乒乓。
                     // 即使本机 autoSync 关闭也响应；autoReply=true 表示这是自动同步触发的回包，
                     // 静默合并不弹提示，只有用户手动点同步才提示结果。
-                    // 对端随请求携带其「同步观看统计」开关，回包沿用该意愿。
+                    // reqId 去重：重复请求只回 ACK，不重复回发资料；先 accepted 再 done 明确确认状态。
+                    val reqId = data.optString("reqId")
                     val autoReply = data.optBoolean("autoReply")
                     LanPrefs.peerWatchStats = data.optBoolean("watchStats")
-                    sendSync(peer, manual = !autoReply, askReply = false)
+                    if (reqId.isNotBlank() && !handledSyncRequests.checkAndRemember(reqId)) {
+                        sendSyncAck(peer, reqId, LanSyncRequestPolicy.STAGE_DONE, ok = true)
+                        logLan("duplicate sync request ignored req=${reqId.take(8)}")
+                        return@post
+                    }
+                    if (reqId.isNotBlank()) sendSyncAck(peer, reqId, LanSyncRequestPolicy.STAGE_ACCEPTED, ok = true)
+                    val sent = sendSync(peer, manual = !autoReply, askReply = false)
+                    if (reqId.isNotBlank()) sendSyncAck(peer, reqId, LanSyncRequestPolicy.STAGE_DONE, ok = sent)
+                }
+                LanProtocol.Type.SYNC_ACK -> {
+                    val reqId = data.optString("reqId")
+                    val pending = pendingSyncRequest ?: return@post
+                    when (LanSyncRequestPolicy.onAck(
+                        reqId = reqId,
+                        pendingReqId = pending.reqId,
+                        stage = data.optString("stage"),
+                        ok = data.optBoolean("ok"),
+                    )) {
+                        is LanSyncRequestPolicy.AckOutcome.Waiting -> {
+                            if (data.optString("stage") == LanSyncRequestPolicy.STAGE_ACCEPTED) {
+                                pending.accepted = true
+                            }
+                        }
+                        is LanSyncRequestPolicy.AckOutcome.Complete -> {
+                            cancelPendingSyncRequest()
+                            logLan("sync bidirectional complete req=${reqId.take(8)}")
+                        }
+                        is LanSyncRequestPolicy.AckOutcome.PeerReplyFailed -> {
+                            cancelPendingSyncRequest()
+                            if (pending.manual) setSyncStatus(SYNC_PARTIAL_STATUS)
+                            logLan("sync peer reply failed req=${reqId.take(8)}")
+                        }
+                        is LanSyncRequestPolicy.AckOutcome.Ignore -> Unit
+                    }
                 }
                 LanProtocol.Type.FILE_OFFER -> {
                     val offer = LanModels.FileOffer.fromJson(data) ?: return@post

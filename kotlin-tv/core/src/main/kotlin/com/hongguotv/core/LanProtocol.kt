@@ -80,8 +80,10 @@ object LanProtocol {
         SYNC_DATA("sync_data"),
         /** 本轮分片同步中止：携带 syncId，让对端立刻丢弃该事务已收到的半包，避免重试时新旧分片混装。 */
         SYNC_ABORT("sync_abort"),
-        /** 手动点同步时顺带请求对端回发一份资料，让「点一次」就是真双向。 */
+        /** 请求对端回发一份资料（携带唯一 reqId），让一次同步就是真双向。 */
         SYNC_REQUEST("sync_request"),
+        /** 对端对 SYNC_REQUEST 的确认：accepted=已受理，done=回发已结算（ok 表示是否成功）。 */
+        SYNC_ACK("sync_ack"),
         FILE_OFFER("file_offer"), FILE_ACCEPT("file_accept"), FILE_REJECT("file_reject"),
         FILE_DONE("file_done"), FILE_ACK("file_ack"), FILE_ERROR("file_error"),
         NOTICE("notice"),

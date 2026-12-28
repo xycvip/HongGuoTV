@@ -10,6 +10,7 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class LanNodeTest {
     private val loopback = InetAddress.getByName("127.0.0.1") as Inet4Address
@@ -399,7 +400,8 @@ class LanNodeTest {
             assertFalse("超过单 IP 频率上限必须立即拒绝", tv.allowHandshakeFrom("192.168.1.77", start + 100))
             assertTrue("其它来源 IP 不受影响", tv.allowHandshakeFrom("192.168.1.78", start + 100))
             assertTrue("窗口过期后恢复允许",
-                tv.allowHandshakeFrom("192.168.1.77", start + LanNode.HANDSHAKE_RATE_WINDOW_MS + 1))
+                tv.allowHandshakeFrom("192.168.1.77",
+                    start + LanNode.HANDSHAKE_RATE_WINDOW_MS + LanNode.MAX_HANDSHAKES_PER_IP_PER_WINDOW + 1))
         } finally {
             tv.close()
         }
@@ -520,5 +522,88 @@ class LanNodeTest {
         } finally {
             phone.close(); tv.close()
         }
+    }
+
+    @Test fun interruptedAfterQuotaReservedReleasesQuotaAndRestoresInterruptFlag() {
+        val tv = LanNode(loopback,
+            LanProtocol.Device("tv-int", "电视", LanProtocol.Role.TV, 0, "127.0.0.1"),
+            LanProtocol.Role.TV, { _, _, _ -> }, allowLoopback = true, port = 0)
+        val phone = LanNode(loopback,
+            LanProtocol.Device("phone-int", "手机", LanProtocol.Role.PHONE, 0, "127.0.0.1"),
+            LanProtocol.Role.PHONE, { _, _, _ -> }, allowLoopback = true, port = 0)
+        val gate = CountDownLatch(1)
+        try {
+            assertTrue(phone.connectTo(
+                LanProtocol.Device("tv-int", "电视", LanProtocol.Role.TV, tv.tcpPort, "127.0.0.1"),
+                pin = tv.issuePin(),
+            ))
+            // 1 个任务占用写线程 + MAX_WRITE_TASKS 个填满 ArrayBlockingQueue：
+            // 此时字节额度仍很宽裕，下一个任务会先预留额度，再在等待队列空位时被中断。
+            val blockingTasks = LanNode.MAX_WRITE_TASKS + 1
+            repeat(blockingTasks) {
+                assertTrue(phone.enqueueWrite(control = true, bytes = 1, onFailure = {}) {
+                    gate.await(5, TimeUnit.SECONDS)
+                })
+            }
+            val accepted = AtomicBoolean(true)
+            val interrupted = AtomicBoolean(false)
+            val waiter = Thread({
+                accepted.set(phone.enqueueWrite(control = true, bytes = 1, onFailure = {}) {})
+                interrupted.set(Thread.currentThread().isInterrupted)
+            }, "test-interrupted-submit").apply { isDaemon = true; start() }
+            Thread.sleep(100)
+            waiter.interrupt()
+            waiter.join(3_000)
+            assertFalse("中断后不得提交成功", accepted.get())
+            assertTrue("必须恢复线程中断状态", interrupted.get())
+            assertEquals("已预留但提交失败的额度必须归还",
+                blockingTasks, phone.writeQueueStats().first)
+            gate.countDown()
+            val drainUntil = System.currentTimeMillis() + 5_000
+            while (System.currentTimeMillis() < drainUntil && phone.writeQueueStats().first > 0) {
+                Thread.sleep(10)
+            }
+            assertEquals("写线程执行完毕后额度必须归零", 0, phone.writeQueueStats().first)
+        } finally {
+            gate.countDown()
+            phone.close(); tv.close()
+        }
+    }
+
+    @Test fun handshakeRateEvictsInsteadOfClearingAndSupportsConcurrentAccess() {
+        val tv = LanNode(loopback,
+            LanProtocol.Device("tv-rate2", "电视", LanProtocol.Role.TV, 0, "127.0.0.1"),
+            LanProtocol.Role.TV, { _, _, _ -> }, allowLoopback = true, port = 0)
+        try {
+            val base = 10_000L
+            repeat(LanNode.MAX_HANDSHAKES_PER_IP_PER_WINDOW) { i ->
+                assertTrue(tv.allowHandshakeFrom("10.0.0.1", base + i))
+            }
+            repeat(LanNode.MAX_HANDSHAKE_RATE_IPS - 1) { i ->
+                assertTrue(tv.allowHandshakeFrom("10.0.1.$i", base + 100))
+            }
+            assertEquals(LanNode.MAX_HANDSHAKE_RATE_IPS, tv.handshakeStats().first)
+            assertTrue("容量满应淘汰 LRU 而非拒绝或清表", tv.allowHandshakeFrom("10.0.2.1", base + 200))
+            assertEquals(LanNode.MAX_HANDSHAKE_RATE_IPS, tv.handshakeStats().first)
+            assertEquals("持续连接来源的限流计数不得被清表绕过",
+                LanNode.MAX_HANDSHAKES_PER_IP_PER_WINDOW.toLong(), tv.handshakeAttemptsFrom("10.0.0.1"))
+            assertFalse("已达上限的来源仍须被限流", tv.allowHandshakeFrom("10.0.0.1", base + 201))
+            assertTrue("窗口过期的记录可被回收",
+                tv.allowHandshakeFrom("10.0.3.1", base + LanNode.HANDSHAKE_RATE_WINDOW_MS + 300))
+            val threads = (0 until 4).map { idx ->
+                Thread({
+                    repeat(200) { i ->
+                        tv.allowHandshakeFrom("10.1.$idx.${i % 20}", base + 300 + i)
+                        tv.handshakeStats()
+                    }
+                }, "test-rate-concurrent-$idx").apply { isDaemon = true }
+            }
+            threads.forEach { it.start() }
+            threads.forEach { it.join(3_000) }
+            threads.forEach { assertFalse("并发频率表读写线程必须结束", it.isAlive) }
+        } finally {
+            tv.close()
+        }
+        assertEquals("close 后频率表必须清空", 0, tv.handshakeStats().first)
     }
 }

@@ -108,26 +108,37 @@ class LanNode(
         { r -> Thread(r, "hongguotv-lan-handshake").apply { isDaemon = true } },
         ThreadPoolExecutor.AbortPolicy(),
     )
+    /** 握手频率表的所有读写统一由本锁保护，禁止不同锁保护同一 HashMap。 */
+    private val handshakeRateLock = Any()
     private val handshakeRate = HashMap<String, LongArray>()
 
     /** 单调时钟毫秒，仅用于握手频率窗口与背压计时，不参与任何协议判定。 */
     private fun monotonicMs(): Long = System.nanoTime() / 1_000_000L
 
-    /** 单个来源 IP 在频率窗口内允许的握手尝试次数；超限的新连接直接关闭。 */
-    @Synchronized
-    internal fun allowHandshakeFrom(ip: String, now: Long): Boolean {
-        if (handshakeRate.size >= 64) {
-            handshakeRate.entries.removeAll { now - it.value[1] > HANDSHAKE_RATE_WINDOW_MS }
-            if (handshakeRate.size >= 64) handshakeRate.clear()
-        }
+    /**
+     * 单个来源 IP 在频率窗口内允许的握手尝试次数；超限的新连接直接关闭。
+     * 容量满时先淘汰过期记录，再淘汰最久未使用且未达上限的记录；
+     * 绝不 clear 整张表，避免持续连接来源通过挤爆表来绕过自身限流。
+     */
+    internal fun allowHandshakeFrom(ip: String, now: Long): Boolean = synchronized(handshakeRateLock) {
+        handshakeRate.entries.removeAll { now - it.value[1] > HANDSHAKE_RATE_WINDOW_MS }
         val bucket = handshakeRate[ip]
-        if (bucket == null || now - bucket[1] > HANDSHAKE_RATE_WINDOW_MS) {
+        if (bucket == null) {
+            if (handshakeRate.size >= MAX_HANDSHAKE_RATE_IPS) {
+                // 只淘汰窗口内最久未使用且计数未满的条目；若全部是已满额活跃来源，则拒绝新来源。
+                val victim = handshakeRate.entries
+                    .filter { it.value[0] < MAX_HANDSHAKES_PER_IP_PER_WINDOW }
+                    .minByOrNull { it.value[1] }
+                    ?: return@synchronized false
+                handshakeRate.remove(victim.key)
+            }
             handshakeRate[ip] = longArrayOf(1L, now)
-            return true
+            return@synchronized true
         }
-        if (bucket[0] >= MAX_HANDSHAKES_PER_IP_PER_WINDOW) return false
+        if (bucket[0] >= MAX_HANDSHAKES_PER_IP_PER_WINDOW) return@synchronized false
         bucket[0] += 1
-        return true
+        bucket[1] = now
+        return@synchronized true
     }
 
     val tcpPort: Int get() = listener.localPort
@@ -423,27 +434,17 @@ class LanNode(
         runCatching { listener.close() }
         peers.values.forEach { it.close() }
         peers.clear()
-        synchronized(handshakeRate) { handshakeRate.clear() }
+        synchronized(handshakeRateLock) { handshakeRate.clear() }
         if (Thread.currentThread() != acceptThread) runCatching { acceptThread.join(500L) }
         if (Thread.currentThread() != tickThread) runCatching { tickThread.join(500L) }
     }
 
-    /** 单条写任务：无论执行成功、失败还是被 shutdownNow 取消，都保证归还字节额度。 */
-    private inner class WriteJob(
-        val control: Boolean,
-        val size: Int,
-        val onFailure: () -> Unit,
-        val block: () -> Unit,
-    ) : Runnable {
+    /**
+     * 单条写任务的字节额度：以可靠的一次性状态保证「预留后无论提交失败、中断、
+     * 任务取消、Socket 断开、发送异常还是 LanNode 关闭」都只归还一次。
+     */
+    private inner class WriteQuota(val control: Boolean, val size: Int) {
         private val released = AtomicBoolean(false)
-        override fun run() {
-            try {
-                if (!stopped.get()) runCatching(block).onFailure { onFailure() }
-            } finally {
-                release()
-            }
-        }
-
         fun release() {
             if (released.compareAndSet(false, true)) {
                 writeQueueLock.withLock {
@@ -454,11 +455,29 @@ class LanNode(
         }
     }
 
+    /** 单条写任务：无论执行成功、失败还是被 shutdownNow 取消，都保证归还字节额度。 */
+    private inner class WriteJob(
+        private val quota: WriteQuota,
+        val onFailure: () -> Unit,
+        val block: () -> Unit,
+    ) : Runnable {
+        override fun run() {
+            try {
+                if (!stopped.get()) runCatching(block).onFailure { onFailure() }
+            } finally {
+                quota.release()
+            }
+        }
+
+        fun release() = quota.release()
+    }
+
     /**
      * 有界写队列投递：控制消息有独立预留额度且不阻塞（避免主线程 ANR）；
      * 文件数据受总字节与文件字节双重上限约束，队列满时等待发送能力恢复而不是静默丢包。
+     * 任何等待点被中断时归还已预留但尚未提交任务的额度，并恢复线程中断标志。
      */
-    private fun enqueueWrite(
+    internal fun enqueueWrite(
         control: Boolean,
         bytes: Int,
         onFailure: () -> Unit,
@@ -466,52 +485,62 @@ class LanNode(
     ): Boolean {
         if (stopped.get()) return false
         val size = bytes.coerceAtLeast(1)
+        val quota = WriteQuota(control, size)
         val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(WRITE_BACKPRESSURE_WAIT_MS)
         var acquired = false
-        writeQueueLock.withLock {
-            while (!stopped.get()) {
-                val total = queuedControlBytes + queuedFileBytes
-                val accepted = if (control) {
-                    total + size <= MAX_WRITE_QUEUE_BYTES && queuedControlBytes + size <= MAX_CONTROL_QUEUE_BYTES
-                } else {
-                    total + size <= MAX_WRITE_QUEUE_BYTES && queuedFileBytes + size <= MAX_FILE_QUEUE_BYTES
-                }
-                if (accepted) {
-                    if (control) queuedControlBytes += size else queuedFileBytes += size
-                    acquired = true
-                    break
-                }
-                if (control) break
-                val remain = deadlineNs - System.nanoTime()
-                if (remain <= 0L) break
-                writeQueueCondition.awaitNanos(remain)
-            }
-        }
-        if (!acquired) return false
-        val job = WriteJob(control, size, onFailure, block)
-        // ArrayBlockingQueue 满时按有界时间等待队列腾出空位，不直接丢弃控制帧或文件分片；
-        // 控制帧只作极短等待，避免主线程被突发大文件队列拖住。
-        val submitDeadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(
-            if (control) CONTROL_TASK_WAIT_MS else WRITE_BACKPRESSURE_WAIT_MS,
-        )
-        while (true) {
-            try {
-                writer.execute(job)
-                return true
-            } catch (_: RejectedExecutionException) {
-                if (stopped.get()) {
-                    job.release()
-                    return false
-                }
-                val remain = submitDeadlineNs - System.nanoTime()
-                if (remain <= 0L) {
-                    job.release()
-                    return false
-                }
-                writeQueueLock.withLock {
-                    writeQueueCondition.awaitNanos(minOf(TimeUnit.MILLISECONDS.toNanos(20L), remain))
+        var submitted = false
+        try {
+            writeQueueLock.withLock {
+                while (!stopped.get()) {
+                    val total = queuedControlBytes + queuedFileBytes
+                    val accepted = if (control) {
+                        total + size <= MAX_WRITE_QUEUE_BYTES && queuedControlBytes + size <= MAX_CONTROL_QUEUE_BYTES
+                    } else {
+                        total + size <= MAX_WRITE_QUEUE_BYTES && queuedFileBytes + size <= MAX_FILE_QUEUE_BYTES
+                    }
+                    if (accepted) {
+                        if (control) queuedControlBytes += size else queuedFileBytes += size
+                        acquired = true
+                        break
+                    }
+                    if (control) break
+                    val remain = deadlineNs - System.nanoTime()
+                    if (remain <= 0L) break
+                    writeQueueCondition.awaitNanos(remain)
                 }
             }
+            if (!acquired) return false
+            val job = WriteJob(quota, onFailure, block)
+            // ArrayBlockingQueue 满时按有界时间等待队列腾出空位，不直接丢弃控制帧或文件分片；
+            // 控制帧只作极短等待，避免主线程被突发大文件队列拖住。
+            val submitDeadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(
+                if (control) CONTROL_TASK_WAIT_MS else WRITE_BACKPRESSURE_WAIT_MS,
+            )
+            while (true) {
+                try {
+                    writer.execute(job)
+                    submitted = true
+                    return true
+                } catch (_: RejectedExecutionException) {
+                    if (stopped.get()) {
+                        quota.release()
+                        return false
+                    }
+                    val remain = submitDeadlineNs - System.nanoTime()
+                    if (remain <= 0L) {
+                        quota.release()
+                        return false
+                    }
+                    writeQueueLock.withLock {
+                        writeQueueCondition.awaitNanos(minOf(TimeUnit.MILLISECONDS.toNanos(20L), remain))
+                    }
+                }
+            }
+        } catch (e: InterruptedException) {
+            // 额度已预留但任务尚未交给写线程：必须归还，否则后续发送会被残留额度永久背压。
+            if (acquired && !submitted) quota.release()
+            Thread.currentThread().interrupt()
+            return false
         }
     }
 
@@ -854,8 +883,13 @@ class LanNode(
     }
 
     /** 供单测/诊断读取握手频率窗口状态：(活跃来源数, 正在执行的握手数)。 */
-    internal fun handshakeStats(): Pair<Int, Int> = synchronized(handshakeRate) {
+    internal fun handshakeStats(): Pair<Int, Int> = synchronized(handshakeRateLock) {
         handshakeRate.size to handshakePool.activeCount
+    }
+
+    /** 供单测/诊断读取指定来源 IP 的窗口内握手次数。 */
+    internal fun handshakeAttemptsFrom(ip: String): Long = synchronized(handshakeRateLock) {
+        handshakeRate[ip]?.get(0) ?: 0L
     }
 
     companion object {
@@ -867,6 +901,8 @@ class LanNode(
         /** 单个来源 IP 在频率窗口内允许的握手尝试次数。 */
         const val MAX_HANDSHAKES_PER_IP_PER_WINDOW = 12
         const val HANDSHAKE_RATE_WINDOW_MS = 10_000L
+        /** 握手频率表最多保留的来源 IP 数量，超出时按过期/LRU 淘汰。 */
+        const val MAX_HANDSHAKE_RATE_IPS = 64
         /** 单写线程的有界任务队列长度。 */
         const val MAX_WRITE_TASKS = 64
         /** 待发送队列的总字节上限（防止大文件分片无限堆积 ByteArray）。 */
