@@ -18,8 +18,9 @@ import java.util.concurrent.atomic.AtomicLong
  *
  * 接收端历史状态有明确生命周期上限：设备条目、单设备已知 epoch 与被中止 syncId 均按
  * 容量上限淘汰，空闲设备按 [PEER_TX_IDLE_TTL_MS] 回收；全量 abort 会清理对应设备的 epoch 历史。
- * 由于旧协议没有 Epoch/单调序号，所有事务清理路径统一登记中止，并额外写入固定大小的
- * 有界防重放位图，即使精确中止集合淘汰后，旧协议迟到或重放分片也无法重建事务。
+ * 由于旧协议没有 Epoch/单调序号，所有事务清理路径统一登记中止，并额外写入固定容量的
+ * 有界精确防重放指纹集合，即使精确中止集合淘汰后，旧协议迟到或重放分片也无法重建事务；
+ * 该集合只服务旧协议、无假阳性，长期高频运行不会误拦全新事务。
  *
  * 时间概念严格分离：空闲回收与在途分片 TTL 只使用 [System.nanoTime] 派生的单调时钟（可注入用于单测），
  * 事务新旧判定只使用 Epoch + 单调序号，两者都不依赖系统墙钟；系统时间前跳或回拨都不影响生命周期回收。
@@ -113,12 +114,11 @@ object LanSyncAssembler {
     const val MAX_ABORTED_SYNC_IDS = 128
     /**
      * 旧协议无 Epoch/单调序号，仅靠 128 条精确中止集合在淘汰后会被重放。
-     * 用固定大小布隆过滤器记录所有「已结束事务」的 (peerId, syncId) 指纹：
-     * 内存有界（128 KB）、不保存 syncId 本身、无假阴性（已结束事务绝不会漏拦），
-     * 仅对全新 UUID 有极低概率假阳性（一次正常同步被拒，下轮重试即恢复）。
+     * 用固定容量的双 64 位指纹 LRU 记录「已结束旧协议事务」的 (peerId, syncId)：
+     * 内存有界（约 130 KB）、不保存 syncId 原文、**零假阳性**，长期运行不会误判全新事务；
+     * 新协议事务有 Epoch + 单调序号兜底，不占用该集合。
      */
-    private const val SEEN_BLOOM_BITS = 1 shl 20
-    private const val SEEN_BLOOM_HASHES = 4
+    const val MAX_SEEN_LEGACY_SYNCS = 4096
 
     sealed class Result {
         object Dropped : Result()
@@ -144,38 +144,38 @@ object LanSyncAssembler {
         val seqs = HashMap<String, Long>()
     }
 
-    /** 固定容量布隆过滤器：只保存位，不保存 syncId；对已登记事务无假阴性，防止旧协议无界重放。 */
-    private class SeenSyncFilter {
-        private val bits = LongArray(SEEN_BLOOM_BITS / Long.SIZE_BITS)
+    /** 固定容量精确指纹集合：零假阳性，避免长期运行后误丢正常新事务。 */
+    private class SeenSyncSet(private val maxEntries: Int = MAX_SEEN_LEGACY_SYNCS) {
+        private data class Fingerprint(val h1: Long, val h2: Long)
 
-        private fun fnv1a(input: String): Long {
-            var hash = 0xcbf29ce484222325UL.toLong()
+        private val entries = LinkedHashSet<Fingerprint>()
+
+        private fun fnv1a(input: String, seed: Long): Long {
+            var hash = seed
             for (i in input.indices) {
                 hash = (hash xor input[i].code.toLong()) * 0x100000001b3L
             }
             return hash
         }
 
+        private fun fingerprint(key: String): Fingerprint =
+            Fingerprint(fnv1a(key, 0xcbf29ce484222325UL.toLong()), fnv1a(key, 0x84222325cbf29ce4UL.toLong()))
+
         fun add(key: String) {
-            val h1 = fnv1a(key)
-            val h2 = fnv1a("$key#") or 1L
-            repeat(SEEN_BLOOM_HASHES) { i ->
-                val pos = (h1 + i * h2).toInt() and (SEEN_BLOOM_BITS - 1)
-                bits[pos ushr 6] = bits[pos ushr 6] or (1L shl (pos and 63))
+            if (entries.add(fingerprint(key))) {
+                while (entries.size > maxEntries) {
+                    val it = entries.iterator()
+                    it.next()
+                    it.remove()
+                }
             }
         }
 
-        fun mightContain(key: String): Boolean {
-            val h1 = fnv1a(key)
-            val h2 = fnv1a("$key#") or 1L
-            repeat(SEEN_BLOOM_HASHES) { i ->
-                val pos = (h1 + i * h2).toInt() and (SEEN_BLOOM_BITS - 1)
-                if (bits[pos ushr 6] and (1L shl (pos and 63)) == 0L) return false
-            }
-            return true
-        }
+        fun mightContain(key: String): Boolean = fingerprint(key) in entries
 
-        fun clear() = bits.fill(0L)
+        fun size(): Int = entries.size
+
+        fun clear() = entries.clear()
     }
 
     private val tasks = HashMap<String, IncomingSync>()
@@ -183,8 +183,8 @@ object LanSyncAssembler {
     private val peerTx = LinkedHashMap<String, PeerTxHistory>(16, 0.75f, true)
     /** 已中止事务的 "peerId|syncId" 有界集合，阻止迟到分片在被中止后复活。 */
     private val abortedSyncIds = LinkedHashSet<String>()
-    /** 已结束事务的有界防重放位图：精确集合淘汰后仍能封堵旧协议迟到与重放分片。 */
-    private val seenSyncs = SeenSyncFilter()
+    /** 已结束旧协议事务的有界精确防重放集合：精确中止集合淘汰后仍能封堵迟到与重放分片。 */
+    private val seenLegacySyncs = SeenSyncSet()
 
     /**
      * 单调时钟毫秒值：仅用于空闲回收与在途分片 TTL。
@@ -192,10 +192,11 @@ object LanSyncAssembler {
      */
     private fun monotonicNowMs(): Long = System.nanoTime() / 1_000_000L
 
-    private fun rememberAborted(peerId: String, syncId: String) {
+    /** [legacy] 为 true 时写入旧协议防重放集合；新协议由 Epoch + 序号独立防护，不消耗该集合容量。 */
+    private fun rememberAborted(peerId: String, syncId: String, legacy: Boolean) {
         if (syncId.isBlank()) return
         val key = "$peerId|${syncId.take(MAX_SYNC_ID_LENGTH)}"
-        seenSyncs.add(key)
+        if (legacy) seenLegacySyncs.add(key)
         abortedSyncIds.remove(key)
         abortedSyncIds.add(key)
         while (abortedSyncIds.size > MAX_ABORTED_SYNC_IDS) {
@@ -205,13 +206,13 @@ object LanSyncAssembler {
         }
     }
 
-    private fun isEndedSync(key: String): Boolean =
-        key in abortedSyncIds || seenSyncs.mightContain(key)
+    private fun isEndedSync(key: String, legacy: Boolean): Boolean =
+        key in abortedSyncIds || (legacy && seenLegacySyncs.mightContain(key))
 
     /** 统一移除在途事务：无论因超时、容量淘汰、新事务替换还是完成，都登记该 syncId 防迟到分片复活。 */
     private fun removeTask(key: String): IncomingSync? {
         val removed = tasks.remove(key) ?: return null
-        rememberAborted(removed.peerId, removed.syncId)
+        rememberAborted(removed.peerId, removed.syncId, legacy = !removed.sequenced)
         return removed
     }
 
@@ -293,7 +294,7 @@ object LanSyncAssembler {
 
         val key = "$peerId|$id"
         val peerPrefix = "$peerId|"
-        if (isEndedSync(key)) return Result.Dropped
+        if (isEndedSync(key, legacy = !sequenced)) return Result.Dropped
         val existing = tasks[key]
         if (sequenced) {
             val history = peerTx[peerId]
@@ -389,7 +390,8 @@ object LanSyncAssembler {
             peerTx.remove(peerId)
         } else {
             removeTask("$peerId|$id")
-            rememberAborted(peerId, id)
+            // SYNC_ABORT 不携带协议版本，保守按旧协议登记以防任何迟到分片复活。
+            rememberAborted(peerId, id, legacy = true)
         }
     }
 
@@ -399,7 +401,7 @@ object LanSyncAssembler {
         tasks.clear()
         peerTx.clear()
         abortedSyncIds.clear()
-        seenSyncs.clear()
+        seenLegacySyncs.clear()
     }
 
     /** 当前在途事务数（诊断/单测用）。 */
@@ -417,4 +419,8 @@ object LanSyncAssembler {
     /** 当前有界的中止事务记录数（诊断/单测用）。 */
     @Synchronized
     fun abortedSyncCount(): Int = abortedSyncIds.size
+
+    /** 当前有界的旧协议防重放指纹数（诊断/单测用）。 */
+    @Synchronized
+    fun seenLegacySyncCount(): Int = seenLegacySyncs.size()
 }

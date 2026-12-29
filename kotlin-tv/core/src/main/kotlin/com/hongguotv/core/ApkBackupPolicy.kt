@@ -76,15 +76,19 @@ object ApkBackupPolicy {
         u32(buf, off) or (u32(buf, off + 4) shl 32)
 
     /**
-     * 可靠的 APK 结构完整性校验（纯 JVM，可通过随机读取适配文件与 MediaStore fd）：
+     * 兼容性优先的 APK 结构完整性校验（纯 JVM，可通过随机读取适配文件与 MediaStore fd）：
      * - 校验 EOCD / 中央目录边界、条目数、文件名与本地文件头一致；
      * - 逐条目流式解压并校验 CRC32 与解压长度，发现截断、坏块、伪造头一律拒绝；
      * - 要求包含 AndroidManifest.xml 与 classes*.dex；
-     * - 明确拒绝 ZIP64 哨兵与 ZIP64 扩展字段（Android 6–9 与 PackageManager 支持不一致）；
-     * - 要求存在 v1 签名文件对（META-INF 目录下 .SF 与 .RSA/DSA/EC）或结构合法的
-     *   v2/v3 APK Signing Block（含首尾一致的 size 与已知签名 ID）；
+     * - 只拒绝 32 位字段无法解析的 ZIP64 哨兵（Android 6 无法安装的真正 ZIP64 包）；
+     *   对 32 位字段未溢出、仅附带 ZIP64 extra / locator 的常规 APK 保持兼容；
+     * - 要求存在 v1 签名文件对（META-INF 目录下 .SF 与 .RSA/DSA/EC，大小写不敏感）或
+     *   结构合法的 v2/v3 APK Signing Block（允许自定义 ID-value pair 出现在签名 pair 之前）；
      *   签名密码学真伪、证书链与包名一致性由 Android PackageManager 最终裁决（Android 6–9
      *   通过 GET_SIGNATURES / signingInfo.apkContentsSigners 读取证书）。
+     *
+     * 兼容原则：宁可把无法确定的包交给系统安装器/包名签名校验裁决，也不因自研结构推断
+     * 误拦截正常 APK（尤其是 Android 6 的公共目录 file:// 安装与备份恢复路径）。
      */
     fun isValidApkArchive(
         size: Long,
@@ -140,13 +144,10 @@ object ApkBackupPolicy {
         val cdSize = u32(tail, eocd + 12)
         val cdOffset = u32(tail, eocd + 16)
         if (entriesOnDisk == 0 || entriesOnDisk != totalEntries) return false
-        // ZIP64 明确拒绝：Android PackageManager 对 ZIP64 扩展支持不一致，
-        // 且本校验器按 32 位偏移/长度解析，遇到哨兵值必须保守拒绝而非误判为合法 APK。
+        // 仅拒绝 32 位字段无法解析的 ZIP64 哨兵：这类包必须依赖 64 位字段，Android 6 无法安装。
+        // 仅带 ZIP64 extra/locator 但 32 位字段未溢出的常规 APK 仍按标准 32 位偏移解析，不得误杀。
         if (entriesOnDisk == 0xFFFF || totalEntries == 0xFFFF ||
             cdSize == 0xFFFFFFFFL || cdOffset == 0xFFFFFFFFL
-        ) return false
-        if (eocdPos >= 20 && readFully(eocdPos - 20L, tail, 0, 20) &&
-            u32(tail, 0) == 0x07064b50L
         ) return false
         if (cdSize <= 0L || cdSize > MAX_CENTRAL_DIRECTORY_BYTES) return false
         if (cdOffset < 0L || cdOffset + cdSize != eocdPos) return false
@@ -181,19 +182,21 @@ object ApkBackupPolicy {
             if (!names.add(name)) return false
             if (name == "AndroidManifest.xml") hasManifest = true
             if (Regex("^classes(?:[0-9]+)?\\.dex$").matches(name)) hasDex = true
-            if (name.startsWith("META-INF/")) {
+            if (name.startsWith("META-INF/", ignoreCase = true)) {
                 val base = name.substringAfterLast('/')
-                val certExt = listOf(".RSA", ".DSA", ".EC").firstOrNull { base.endsWith(it) }
+                val upper = base.uppercase(java.util.Locale.ROOT)
+                val certExt = listOf(".RSA", ".DSA", ".EC").firstOrNull { upper.endsWith(it) }
                 if (certExt != null) {
-                    val sigName = "META-INF/" + base.removeSuffix(certExt) + ".SF"
-                    if (sigName in names || cd.containsSignatureFile(sigName, offset, totalEntries)) hasV1Signature = true
+                    val sigName = "META-INF/" + base.dropLast(certExt.length) + ".SF"
+                    if (names.any { it.equals(sigName, ignoreCase = true) } ||
+                        cd.containsSignatureFile(sigName, offset, totalEntries, ignoreCase = true)
+                    ) hasV1Signature = true
                 }
             }
             if (method != 0 && method != 8) return false
             if (method == 0 && compSize != uncompSize) return false
-            // ZIP64 扩展字段（extra 0x0001）或 32 位哨兵：拒绝而非错误解析。
+            // 仅拒绝必须依赖 64 位字段的哨兵；非溢出条目即使带 ZIP64 extra 也按 32 位值正常解析。
             if (compSize == 0xFFFFFFFFL || uncompSize == 0xFFFFFFFFL || localOffset == 0xFFFFFFFFL) return false
-            if (hasZip64Extra(cd, offset + 46L + nameLen, extraLen)) return false
             if (localOffset < 0L || localOffset + 30L > cdOffset) return false
             val localHead = ByteArray(30)
             if (!readFully(localOffset, localHead, 0, 30)) return false
@@ -266,12 +269,25 @@ object ApkBackupPolicy {
                     val blockStart = cdOffset - footerSize - 8L
                     val head = ByteArray(8)
                     if (readFully(blockStart, head, 0, 8) && u64(head, 0) == footerSize) {
-                        // 首个 ID-value pair 必须是 v2/v3/v3.1 签名块 ID，避免伪造空块绕过。
+                        // 遍历全部 ID-value pair：规范允许自定义/渠道 pair 出现在 v2/v3 签名 pair 之前，
+                        // 强制「首个 pair 必须是签名 ID」会误拦截正常商业渠道包。
                         // pair 结构：8 字节 pairLen（含 4 字节 ID）+ 4 字节 ID + value。
-                        val pairHead = ByteArray(16)
-                        hasV2OrV3Block = readFully(blockStart + 8L, pairHead, 0, 16) &&
-                            u64(pairHead, 0) in 4L..(footerSize - 24L) &&
-                            u32(pairHead, 8) in setOf(0x7109871aL, 0xf05368c0L, 0x1b93ad61L)
+                        var pairPos = blockStart + 8L
+                        // footerSize 不含开头 8 字节 size，但含尾部 8 字节 size + 16 字节 magic；
+                        // pairs 区从 blockStart + 8 起，结束位置 = blockStart + footerSize - 16。
+                        val pairsEnd = blockStart + footerSize - 16L
+                        val pairHead = ByteArray(12)
+                        while (pairPos + 12L <= pairsEnd) {
+                            if (!readFully(pairPos, pairHead, 0, 12)) break
+                            val pairLen = u64(pairHead, 0)
+                            // pairLen 不含开头的 8 字节长度字段，整体步进为 8 + pairLen。
+                            if (pairLen < 4L || pairPos + 8L + pairLen > pairsEnd) break
+                            if (u32(pairHead, 8) in SIGNING_BLOCK_IDS) {
+                                hasV2OrV3Block = true
+                                break
+                            }
+                            pairPos += 8L + pairLen
+                        }
                     }
                 }
             }
@@ -279,21 +295,19 @@ object ApkBackupPolicy {
         return hasV1Signature || hasV2OrV3Block
     }
 
-    /** 检查中央目录 extra 字段是否包含 ZIP64 扩展（ID 0x0001）。 */
-    private fun hasZip64Extra(cd: ByteArray, extraStart: Long, extraLen: Int): Boolean {
-        var off = extraStart.toInt()
-        val end = off + extraLen
-        while (off + 4 <= end) {
-            val id = u16(cd, off)
-            val len = u16(cd, off + 2)
-            if (id == 0x0001) return true
-            off += 4 + len
-        }
-        return false
-    }
+    private val SIGNING_BLOCK_IDS = setOf(
+        0x7109871aL, // APK Signature Scheme v2
+        0xf05368c0L, // APK Signature Scheme v3
+        0x1b93ad61L, // APK Signature Scheme v3.1
+    )
 
-    /** v1 签名 .SF 可能排在 .RSA 之后：在中央目录中按名称查找，避免条目顺序依赖。 */
-    private fun ByteArray.containsSignatureFile(target: String, currentOffset: Int, totalEntries: Int): Boolean {
+    /** v1 签名 .SF 可能排在 .RSA 之后：在中央目录中按名称查找，避免条目顺序依赖与大小写差异。 */
+    private fun ByteArray.containsSignatureFile(
+        target: String,
+        currentOffset: Int,
+        totalEntries: Int,
+        ignoreCase: Boolean,
+    ): Boolean {
         var off = 0
         var seen = 0
         while (seen < totalEntries && off + 46 <= size) {
@@ -302,8 +316,7 @@ object ApkBackupPolicy {
             val next = off + 46L + nameLen + u16(this, off + 30) + u16(this, off + 32)
             if (next > size) return false
             if (off != currentOffset &&
-                nameLen == target.length &&
-                String(this, off + 46, nameLen, Charsets.UTF_8) == target
+                String(this, off + 46, nameLen, Charsets.UTF_8).equals(target, ignoreCase = true)
             ) return true
             off = next.toInt()
             seen++

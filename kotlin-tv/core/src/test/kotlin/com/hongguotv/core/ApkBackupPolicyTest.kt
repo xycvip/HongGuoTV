@@ -307,4 +307,85 @@ class ApkBackupPolicyTest {
             ApkBackupPolicy.recoveryAction(false, hasFormalCopy = false, restoreSucceeded = false, backupValid = false))
         assertTrue(ApkBackupPolicy.isPendingRestoreName(backupName) || ApkBackupPolicy.isBackupName(backupName))
     }
+
+    private fun minimalApkWithSignatures(vararg names: String, zip64Extra: Boolean = false): ByteArray {
+        val out = ByteArrayOutputStream()
+        ZipOutputStream(out).use { zip ->
+            fun put(name: String, content: String, extra: ByteArray? = null) {
+                val entry = ZipEntry(name)
+                if (extra != null) entry.extra = extra
+                zip.putNextEntry(entry)
+                zip.write(content.toByteArray(Charsets.UTF_8))
+                zip.closeEntry()
+            }
+            put("AndroidManifest.xml", "manifest", if (zip64Extra) byteArrayOf(0x01, 0x00, 0x00, 0x00) else null)
+            put("classes.dex", "dex\n035\u0000")
+            names.forEach { put(it, "fake-signature-material") }
+        }
+        return out.toByteArray()
+    }
+
+    @Test fun lowercaseV1SignatureAndNonOverflowZip64ExtraDoNotRejectValidApk() {
+        assertTrue("v1 签名扩展名大小写不敏感（Android JarVerifier 亦如此）",
+            check(minimalApkWithSignatures("META-INF/cert.sf", "META-INF/cert.rsa")))
+        assertTrue("签名文件顺序不影响 v1 识别",
+            check(minimalApkWithSignatures("META-INF/CERT.RSA", "META-INF/CERT.SF")))
+        assertTrue("32 位字段未溢出的 ZIP64 extra 不应误杀正常 APK",
+            check(minimalApkWithSignatures("META-INF/CERT.SF", "META-INF/CERT.RSA", zip64Extra = true)))
+        val corrupted = minimalApkWithSignatures("META-INF/CERT.SF", "META-INF/CERT.RSA", zip64Extra = true)
+        corrupted[55] = (corrupted[55].toInt() xor 0xFF).toByte()
+        assertFalse("放宽 ZIP64 extra 兼容不得放松 CRC/解压损坏检查", check(corrupted))
+    }
+
+    @Test fun v2SigningBlockAllowsCustomPairsBeforeSignaturePair() {
+        val base = minimalApk(includeSignature = false)
+        var eocd = -1
+        for (i in base.size - 22 downTo 0) {
+            if (base[i] == 0x50.toByte() && base[i + 1] == 0x4B.toByte() &&
+                base[i + 2] == 0x05.toByte() && base[i + 3] == 0x06.toByte()) { eocd = i; break }
+        }
+        assertTrue(eocd > 0)
+        fun u32(buf: ByteArray, off: Int): Int =
+            (buf[off].toInt() and 0xFF) or ((buf[off + 1].toInt() and 0xFF) shl 8) or
+                ((buf[off + 2].toInt() and 0xFF) shl 16) or ((buf[off + 3].toInt() and 0xFF) shl 24)
+        fun putU32(buf: ByteArray, off: Int, value: Int) {
+            buf[off] = (value and 0xFF).toByte()
+            buf[off + 1] = ((value ushr 8) and 0xFF).toByte()
+            buf[off + 2] = ((value ushr 16) and 0xFF).toByte()
+            buf[off + 3] = ((value ushr 24) and 0xFF).toByte()
+        }
+        fun putU64(buf: ByteArray, off: Int, value: Long) {
+            putU32(buf, off, value.toInt())
+            putU32(buf, off + 4, (value ushr 32).toInt())
+        }
+        val cdOffset = u32(base, eocd + 16)
+
+        fun withPairs(vararg pairIds: Long): ByteArray {
+            val pairBytes = pairIds.flatMap { id ->
+                val value = ByteArray(8) { 0x22 }
+                val pair = ByteArray(12 + value.size)
+                putU64(pair, 0, (4L + value.size))
+                putU32(pair, 8, id.toInt())
+                value.copyInto(pair, 12)
+                pair.toList()
+            }.toByteArray()
+            val footerSize = 8L + pairBytes.size + 16L
+            val block = ByteArray(8 + pairBytes.size + 8 + 16)
+            putU64(block, 0, footerSize)
+            pairBytes.copyInto(block, 8)
+            putU64(block, 8 + pairBytes.size, footerSize)
+            "APK Sig Block 42".toByteArray(Charsets.US_ASCII).copyInto(block, 16 + pairBytes.size)
+            val out = base.copyOf(base.size + block.size)
+            System.arraycopy(base, cdOffset, out, cdOffset + block.size, base.size - cdOffset)
+            System.arraycopy(block, 0, out, cdOffset, block.size)
+            val newEocd = eocd + block.size
+            putU32(out, newEocd + 16, cdOffset + block.size)
+            return out
+        }
+
+        assertTrue("渠道自定义 pair 在签名 pair 之前的合法 v2 APK 不得被误拦",
+            check(withPairs(0x42726577L, 0x7109871aL)))
+        assertTrue("v3 签名 ID 应被识别", check(withPairs(0x42726577L, 0xf05368c0L)))
+        assertFalse("只有非签名 ID 的伪造块仍须拒绝", check(withPairs(0x42726577L, 0x6d617970L)))
+    }
 }

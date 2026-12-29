@@ -505,4 +505,51 @@ class LanSyncTransactionTest {
         assertTrue(LanSyncAssembler.accept("done-peer", "done-tx", 2, 1, chunk, now = 3_130L) is LanSyncAssembler.Result.Dropped)
         LanSyncAssembler.clear()
     }
+
+    @Test fun longRunningTrafficKeepsReplayFilterBoundedAndNeverFalsePositives() {
+        LanSyncAssembler.clear()
+        val chunk = JSONObject().put("favorites", JSONArray().put(JSONObject().put("id", "long-run")))
+        // 模拟长期高频旧协议同步，超过防重放集合容量以保证容量淘汰路径被真实执行。
+        val count = LanSyncAssembler.MAX_SEEN_LEGACY_SYNCS + 64
+        repeat(count) { i ->
+            val id = "long-legacy-$i"
+            assertTrue(LanSyncAssembler.accept("tv-long", id, 2, 0, chunk, now = 1_000L + i) is LanSyncAssembler.Result.Progress)
+            assertTrue(LanSyncAssembler.accept("tv-long", id, 2, 1, chunk, now = 1_000L + i) is LanSyncAssembler.Result.Complete)
+        }
+        assertEquals("长期运行后防重放集合必须严格有界",
+            LanSyncAssembler.MAX_SEEN_LEGACY_SYNCS, LanSyncAssembler.seenLegacySyncCount())
+        assertEquals(0, LanSyncAssembler.pendingCount())
+        // 精确指纹无假阳性：大量已完成事务后，全新 UUID 的旧协议事务仍须正常组装。
+        repeat(64) { i ->
+            val fresh = "fresh-${java.util.UUID.randomUUID()}"
+            assertTrue(LanSyncAssembler.accept("tv-long", fresh, 2, 0, chunk, now = 50_000L + i) is LanSyncAssembler.Result.Progress)
+            assertTrue(LanSyncAssembler.accept("tv-long", fresh, 2, 1, chunk, now = 50_000L + i) is LanSyncAssembler.Result.Complete)
+        }
+        // 刚结束的旧协议事务仍不得被重放。
+        assertTrue(LanSyncAssembler.accept("tv-long", "long-legacy-${count - 1}", 2, 0, chunk, now = 51_000L)
+            is LanSyncAssembler.Result.Dropped)
+        LanSyncAssembler.clear()
+        assertEquals(0, LanSyncAssembler.seenLegacySyncCount())
+    }
+
+    @Test fun sequencedTransactionsNeverConsumeLegacyReplayFilter() {
+        LanSyncAssembler.clear()
+        val chunk = JSONObject().put("favorites", JSONArray().put(JSONObject().put("id", "seq")))
+        repeat(128) { i ->
+            assertTrue(LanSyncAssembler.accept(
+                "tv-seq", "seq-$i", 2, 0, chunk,
+                now = 1_000L + i, txEpoch = "epoch-long", txSeq = 1L + i.toLong(),
+            ) is LanSyncAssembler.Result.Progress)
+            assertTrue(LanSyncAssembler.accept(
+                "tv-seq", "seq-$i", 2, 1, chunk,
+                now = 1_000L + i, txEpoch = "epoch-long", txSeq = 1L + i.toLong(),
+            ) is LanSyncAssembler.Result.Complete)
+        }
+        assertEquals("新协议由 Epoch + 序号独立防护，不应消耗旧协议防重放集合",
+            0, LanSyncAssembler.seenLegacySyncCount())
+        val legacy = "legacy-after-seq-${java.util.UUID.randomUUID()}"
+        assertTrue(LanSyncAssembler.accept("tv-seq", legacy, 2, 0, chunk, now = 2_000L) is LanSyncAssembler.Result.Progress)
+        assertTrue(LanSyncAssembler.accept("tv-seq", legacy, 2, 1, chunk, now = 2_010L) is LanSyncAssembler.Result.Complete)
+        LanSyncAssembler.clear()
+    }
 }
