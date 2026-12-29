@@ -115,6 +115,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.hongguotv.core.CommentFocusItem
 import com.hongguotv.core.DanmakuCandidatePolicy
 import com.hongguotv.core.DanmakuPrefs
 import com.hongguotv.core.LanModels
@@ -1356,11 +1357,12 @@ private fun LanSleepStepButton(label: String, desc: String, onStep: () -> Unit) 
 // 四、互动弹幕
 // ──────────────────────────────────────────────────────────────────────────────
 
-/** 候选来源：区分「此刻没显示」「此刻正常显示」与本地兜底，供分层展示与优先级调度。 */
+/** 候选来源：区分「此刻没显示」「此刻正常显示」、评论与本地兜底，供分层展示与优先级调度。 */
 internal enum class LanDanmakuSource {
     DROPPED_FOCUS,
     DROPPED_SCROLL,
     VISIBLE_OFFICIAL,
+    COMMENT,
     LOCAL,
 }
 
@@ -1368,7 +1370,7 @@ internal data class LanDanmakuCandidate(
     val tag: String,
     val text: String,
     val repeat: Int,
-    /** 官方弹幕在片中的时间点；本地兜底候选为 -1。 */
+    /** 官方弹幕在片中的时间点；评论与本地兜底候选为 -1。 */
     val offsetMs: Long = -1L,
     val source: LanDanmakuSource = LanDanmakuSource.LOCAL,
     /** 仅焦点官方弹幕携带其原始 ×N；选中时联动下方热度值，候选条目自身不单独显示热度。 */
@@ -1462,6 +1464,25 @@ internal fun lanDanmakuCandidates(
     }.filter { it.isNotEmpty() }
     return DanmakuCandidatePolicy.pickLayered(groups, 3)
 }
+
+/**
+ * 当前集评论 → 弹幕候选：按点赞降序剔除过长/无效评论并去重。
+ * 「热评」仅作展示标签，发送热度仍统一取卡片下方当前值。
+ */
+internal fun lanCommentCandidates(
+    items: List<CommentFocusItem>,
+    exclude: Set<String> = emptySet(),
+    limit: Int = 30,
+): List<LanDanmakuCandidate> =
+    DanmakuCandidatePolicy.filterCommentCandidates(items, exclude, limit)
+        .mapIndexed { index, item ->
+            LanDanmakuCandidate(
+                tag = if (item.likes >= 100 || index < 3) "热评" else "评论",
+                text = item.text,
+                repeat = 12,
+                source = LanDanmakuSource.COMMENT,
+            )
+        }
 
 @Composable
 internal fun LanDanmakuCard(

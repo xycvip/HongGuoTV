@@ -3,6 +3,7 @@ package com.hongguotv.core
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -47,5 +48,41 @@ class DanmakuCandidatePolicyTest {
             4,
         )
         assertEquals(listOf("A1", "B1", "A2", "B2"), four)
+    }
+
+    @Test fun commentSanitizingKeepsShortReadableTextAndRejectsLongOrEmpty() {
+        assertEquals("这波反转太戳心了", DanmakuCandidatePolicy.sanitizeComment("  这波\t反转\n太戳心了  "))
+        assertEquals("哈哈 好好笑", DanmakuCandidatePolicy.sanitizeComment("哈哈\u200B 好好笑\u001F"))
+        assertEquals(2, DanmakuCandidatePolicy.displayUnits("好"))
+        assertEquals(4, DanmakuCandidatePolicy.displayUnits("好呀"))
+        assertEquals(38, DanmakuCandidatePolicy.displayUnits("汉".repeat(19)))
+        // 超过单行卡片可完整显示的宽度直接剔除，不返回截断文本。
+        assertNull(DanmakuCandidatePolicy.sanitizeComment("汉".repeat(20)))
+        assertNull(DanmakuCandidatePolicy.sanitizeComment("啊"))
+        assertNull(DanmakuCandidatePolicy.sanitizeComment("！！！？？？"))
+        assertNull(DanmakuCandidatePolicy.sanitizeComment("   "))
+    }
+
+    @Test fun commentCandidatesAreSortedByLikesDeduplicatedAndRespectExclude() {
+        val raw = listOf(
+            CommentFocusItem("太好看了", 12),
+            CommentFocusItem("汉".repeat(20), 999),
+            CommentFocusItem("  这演技真绝  ", 80),
+            CommentFocusItem("太好看了", 50),
+            CommentFocusItem("打卡第一集", 30),
+            CommentFocusItem("哈哈哈", 5),
+        )
+        assertEquals(
+            listOf(
+                CommentFocusItem("这演技真绝", 80),
+                CommentFocusItem("太好看了", 50),
+                CommentFocusItem("打卡第一集", 30),
+            ),
+            DanmakuCandidatePolicy.filterCommentCandidates(raw, limit = 3),
+        )
+        assertEquals(
+            listOf(CommentFocusItem("打卡第一集", 30)),
+            DanmakuCandidatePolicy.filterCommentCandidates(raw, exclude = setOf("这演技真绝", "太好看了"), limit = 1),
+        )
     }
 }

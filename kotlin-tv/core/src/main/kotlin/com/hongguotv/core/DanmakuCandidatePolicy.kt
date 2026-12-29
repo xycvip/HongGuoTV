@@ -58,4 +58,55 @@ object DanmakuCandidatePolicy {
         }
         return out
     }
+
+    /**
+     * 评论转弹幕的显示宽度上限（半角单位）：全角/中日韩字符按 2、半角按 1。
+     * 手机候选卡片为单行 12.5sp、前面还带标签，约 19 个汉字可完整显示；
+     * 超长评论在候选生成阶段直接剔除，不靠省略号显示不全的内容。
+     */
+    const val MAX_COMMENT_UNITS = 38
+    /** 评论最短显示宽度，排除单字/单符号噪声。 */
+    const val MIN_COMMENT_UNITS = 2
+
+    /** 按全角 2、半角 1 估算显示宽度；增补平面字符（emoji 等）按全角 2。 */
+    fun displayUnits(text: String): Int = text.sumOf { ch ->
+        when {
+            ch.isHighSurrogate() -> 2
+            ch.isLowSurrogate() -> 0
+            ch.code >= 0x2E80 || ch in '\uFF01'..'\uFF60' || ch in '\uFFE0'..'\uFFE6' -> 2
+            else -> 1
+        }
+    }
+
+    /** 清洗空白与控制字符后按显示宽度与有效内容过滤；不合法返回 null。 */
+    fun sanitizeComment(raw: String): String? {
+        val clean = raw
+            .filter { ch ->
+                ch !in '\u0000'..'\u001F' && ch != '\u007F' &&
+                    ch !in '\u200B'..'\u200F' && ch != '\uFEFF'
+            }
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        val units = displayUnits(clean)
+        if (clean.count { !it.isWhitespace() } < 2 || units < MIN_COMMENT_UNITS || units > MAX_COMMENT_UNITS) return null
+        // 全角标点/符号不计为有效内容，排除「！！！？？？」这类纯符号噪声。
+        if (clean.none { it.isLetterOrDigit() }) return null
+        return clean
+    }
+
+    /** 按点赞降序筛选评论候选：清洗、剔除过长/纯符号、去重并排除已发送文本。 */
+    fun filterCommentCandidates(
+        items: List<CommentFocusItem>,
+        exclude: Set<String> = emptySet(),
+        limit: Int = 30,
+    ): List<CommentFocusItem> {
+        if (limit <= 0) return emptyList()
+        val seen = HashSet<String>(exclude)
+        return items
+            .sortedByDescending { it.likes }
+            .mapNotNull { item -> sanitizeComment(item.text)?.let { it to item.likes } }
+            .filter { (text, _) -> seen.add(text) }
+            .take(limit)
+            .map { (text, likes) -> CommentFocusItem(text, likes) }
+    }
 }

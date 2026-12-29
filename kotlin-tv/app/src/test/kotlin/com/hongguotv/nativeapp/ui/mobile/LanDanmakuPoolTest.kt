@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.hongguotv.nativeapp.ui.mobile
 
+import com.hongguotv.core.CommentFocusItem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -44,5 +45,25 @@ class LanDanmakuPoolTest {
         assertEquals(3, picked.size)
         assertTrue(picked.none { it.text in exclude })
         assertEquals(3, picked.map { it.tag }.toSet().size)
+    }
+
+    @Test
+    fun commentCandidatesFilterLongTextsAndMarkHotComments() {
+        val comments = listOf(
+            CommentFocusItem("笑死，这段太绝了", 320),
+            CommentFocusItem("汉".repeat(20), 999),
+            CommentFocusItem(" 这眼神谁顶得住 ", 40),
+            CommentFocusItem("打卡", 10),
+            CommentFocusItem("追到第 3 集了", 5),
+        )
+        val picked = lanCommentCandidates(comments)
+        assertEquals(listOf("笑死，这段太绝了", "这眼神谁顶得住", "打卡", "追到第 3 集了"), picked.map { it.text })
+        assertEquals(listOf("热评", "热评", "热评", "评论"), picked.map { it.tag })
+        assertTrue(picked.all { it.source == LanDanmakuSource.COMMENT && it.offsetMs == -1L })
+        assertTrue(picked.none { "汉".repeat(20) in it.text })
+        assertEquals(
+            listOf("这眼神谁顶得住", "打卡", "追到第 3 集了"),
+            lanCommentCandidates(comments, exclude = setOf("笑死，这段太绝了")).map { it.text },
+        )
     }
 }

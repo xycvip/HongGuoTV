@@ -180,7 +180,7 @@ private fun visibleOfficialCandidates(
     tagOf = { if (it.fromFocus) "此刻焦点" else "此刻官方" },
 )
 
-/** 按来源分层抽样 3 条，保证「焦点丢弃 / 滚动丢弃 / 此刻真实 / 本地兜底」各有机会露面。 */
+/** 按来源分层抽样 3 条，保证「焦点丢弃 / 滚动丢弃 / 此刻真实 / 评论 / 本地兜底」各有机会露面。 */
 private fun layeredCandidates(groups: List<List<LanDanmakuCandidate>>): List<LanDanmakuCandidate> =
     DanmakuCandidatePolicy.pickLayered(groups, 3).distinctBy { it.text }
 
@@ -248,6 +248,8 @@ fun MobileLanScreen(
     var danmakuBatch by remember { mutableIntStateOf(0) }
     var danmakuCandidates by remember { mutableStateOf(emptyList<LanDanmakuCandidate>()) }
     var danmakuQueue by remember { mutableStateOf(emptyList<LanDanmakuCandidate>()) }
+    /** 当前集评论候选池：按点赞降序、过滤过长评论；优先级在本地兜底池之前。 */
+    var danmakuComments by remember { mutableStateOf(emptyList<LanDanmakuCandidate>()) }
     var danmakuSentTexts by remember { mutableStateOf(emptyList<String>()) }
     var danmakuSelected by remember { mutableIntStateOf(-1) }
 
@@ -283,6 +285,7 @@ fun MobileLanScreen(
             rhythmExpanded = 0
             danmakuCandidates = emptyList()
             danmakuQueue = emptyList()
+            danmakuComments = emptyList()
             danmakuSentTexts = emptyList()
             danmakuSelected = -1
             danmakuBatch = 0
@@ -292,6 +295,7 @@ fun MobileLanScreen(
             speedSentAt = 0L
             danmakuCandidates = emptyList()
             danmakuQueue = emptyList()
+            danmakuComments = emptyList()
             danmakuSentTexts = emptyList()
             danmakuSelected = -1
             danmakuText = ""
@@ -311,9 +315,28 @@ fun MobileLanScreen(
         if (playback != null) {
             danmakuCandidates = emptyList()
             danmakuQueue = emptyList()
+            danmakuComments = emptyList()
             danmakuSentTexts = emptyList()
             danmakuSelected = -1
             danmakuBatch = 0
+        }
+    }
+
+    // 当前集评论只在换剧/换集/换电视时取一次，不随每次点击「一键生成」重复启动 JS Runtime。
+    LaunchedEffect(connectedId, playback?.seriesId, playback?.episodeId) {
+        val key = Triple(connectedId, playback?.seriesId, playback?.episodeId)
+        val seriesId = key.second
+        val episodeId = key.third
+        if (key.first == null || seriesId.isNullOrBlank() || episodeId.isNullOrBlank()) {
+            danmakuComments = emptyList()
+            return@LaunchedEffect
+        }
+        val loaded = lanCommentCandidates(vm.loadCommentFocusItems(seriesId, episodeId))
+        // 切集/断连后若加载被取消但底层吞掉取消异常，迟到结果不得污染新集。
+        if (key != Triple(connectedId, playback?.seriesId, playback?.episodeId)) return@LaunchedEffect
+        danmakuComments = loaded
+        if (danmakuCandidates.isEmpty()) {
+            danmakuCandidates = layeredCandidates(listOf(loaded))
         }
     }
 
@@ -333,8 +356,10 @@ fun MobileLanScreen(
         val ep = (pb?.episodeIndex ?: 0) + 1
         val nowPos = pb?.positionMs ?: 0L
         // 队列里过期的真实官方候选直接淘汰；换集/大幅拖动后不再当「此刻」发。
+        // 评论与本地兜底没有时间点，不受窗口影响。
         danmakuQueue = danmakuQueue.filterNot { item ->
-            item.source != LanDanmakuSource.LOCAL && item.offsetMs >= 0L &&
+            item.source != LanDanmakuSource.LOCAL && item.source != LanDanmakuSource.COMMENT &&
+                item.offsetMs >= 0L &&
                 !DanmakuCandidatePolicy.inWindow(
                     item.offsetMs,
                     nowPos,
@@ -348,7 +373,7 @@ fun MobileLanScreen(
         val dropped = droppedDanmakuCandidates(pb, exclude, nowPos)
         val visible = visibleOfficialCandidates(pb, exclude, nowPos)
         // 优先级：此刻刚丢弃（焦点 → 滚动）> 队列里真实官方 > 此刻正常显示的真实官方 >
-        // 其余队列/候选 > 本地兜底池；绝不让旧通用候选把此刻真实弹幕堵在后面。
+        // 评论 > 本地兜底池；绝不让旧通用候选把此刻真实弹幕或评论堵在后面。
         val ordered = buildList {
             addAll(dropped.filter { it.source == LanDanmakuSource.DROPPED_FOCUS })
             addAll(dropped.filter { it.source == LanDanmakuSource.DROPPED_SCROLL })
@@ -356,20 +381,29 @@ fun MobileLanScreen(
                 it.source == LanDanmakuSource.DROPPED_SCROLL })
             addAll(visible)
             addAll(danmakuQueue.filter { it.source == LanDanmakuSource.VISIBLE_OFFICIAL })
+            addAll(danmakuQueue.filter { it.source == LanDanmakuSource.COMMENT })
+            addAll(danmakuComments.filter { it.text !in danmakuSentTexts })
             addAll(danmakuQueue.filter { it.source == LanDanmakuSource.LOCAL })
             addAll(danmakuCandidates.filter { it.text !in danmakuSentTexts })
         }.distinctBy { it.text }.filter { it.text !in danmakuSentTexts }
 
         var picked = ordered.firstOrNull()
         if (picked == null) {
-            // 本地兜底池用尽：重置已发记录再抽新一批。
+            // 评论与本地兜底池用尽：重置已发记录再抽新一批。
             danmakuSentTexts = emptyList()
+            val showing = (danmakuCandidates.map { it.text } + danmakuQueue.map { it.text }).toSet()
+            val freshComments = danmakuComments.filter { it.text !in showing }
             val fresh = lanDanmakuCandidates(danmakuBatch, ep, exclude)
             danmakuBatch++
-            picked = fresh.firstOrNull()
+            picked = (freshComments + fresh).firstOrNull()
             if (picked != null) {
-                danmakuQueue = fresh.drop(1).take(16)
-                danmakuCandidates = fresh.drop(1).take(3)
+                danmakuQueue = (freshComments.drop(1) + fresh.drop(1)).take(16)
+                danmakuCandidates = layeredCandidates(
+                    listOf(
+                        freshComments.drop(1).filter { it.source == LanDanmakuSource.COMMENT },
+                        fresh.drop(1).filter { it.source == LanDanmakuSource.LOCAL },
+                    ),
+                )
             }
         } else {
             val rest = ordered.drop(1)
@@ -379,6 +413,7 @@ fun MobileLanScreen(
                     rest.filter { it.source == LanDanmakuSource.DROPPED_FOCUS },
                     rest.filter { it.source == LanDanmakuSource.DROPPED_SCROLL },
                     rest.filter { it.source == LanDanmakuSource.VISIBLE_OFFICIAL },
+                    rest.filter { it.source == LanDanmakuSource.COMMENT },
                     rest.filter { it.source == LanDanmakuSource.LOCAL },
                 ),
             )
@@ -396,7 +431,7 @@ fun MobileLanScreen(
         val nowPos = pb?.positionMs ?: 0L
         fun stillFresh(item: LanDanmakuCandidate): Boolean =
             item.text !in danmakuSentTexts &&
-                (item.source == LanDanmakuSource.LOCAL ||
+                (item.source == LanDanmakuSource.LOCAL || item.source == LanDanmakuSource.COMMENT ||
                     (item.offsetMs >= 0L &&
                         DanmakuCandidatePolicy.inWindow(
                             item.offsetMs,
@@ -409,10 +444,14 @@ fun MobileLanScreen(
         val exclude = (danmakuSentTexts + retained.map { it.text }).toSet()
         val dropped = droppedDanmakuCandidates(pb, exclude, nowPos)
         val visible = visibleOfficialCandidates(pb, exclude, nowPos)
+        val availableComments = danmakuComments.filter { it.text !in exclude }
+        val commentShift = if (availableComments.isEmpty()) 0 else
+            ((danmakuBatch % availableComments.size) + availableComments.size) % availableComments.size
+        val comments = availableComments.drop(commentShift) + availableComments.take(commentShift)
         var local = lanDanmakuCandidates(
             batch = danmakuBatch,
             episode = ep,
-            exclude = exclude + dropped.map { it.text } + visible.map { it.text },
+            exclude = exclude + dropped.map { it.text } + visible.map { it.text } + comments.map { it.text },
         )
         danmakuBatch++
         if (local.isEmpty()) {
@@ -431,6 +470,7 @@ fun MobileLanScreen(
                 dropped.filter { it.source == LanDanmakuSource.DROPPED_SCROLL } +
                     retained.filter { it.source == LanDanmakuSource.DROPPED_SCROLL },
                 visible + retained.filter { it.source == LanDanmakuSource.VISIBLE_OFFICIAL },
+                comments + retained.filter { it.source == LanDanmakuSource.COMMENT },
                 local + retained.filter { it.source == LanDanmakuSource.LOCAL },
             ),
         )
@@ -469,6 +509,7 @@ fun MobileLanScreen(
                 dropped.filter { it.source == LanDanmakuSource.DROPPED_FOCUS },
                 dropped.filter { it.source == LanDanmakuSource.DROPPED_SCROLL },
                 visible,
+                danmakuComments.filter { it.text !in exclude },
             ),
         )
         if (pool.isNotEmpty()) danmakuCandidates = pool
