@@ -24,6 +24,7 @@ class AdbLinkWatchdogTest {
                     timeoutMs = 200L,
                     recover = false,
                     onTimeout = { "timeout" },
+                    onLockWaitTimeout = { "lock-timeout" },
                 ) {
                     entered.countDown()
                     // 模拟 Kadb 同步阻塞读永不返回
@@ -36,7 +37,12 @@ class AdbLinkWatchdogTest {
 
                 // 旧阻塞线程尚未退出时，新操作也必须立即拿到锁
                 val second = withContext(Dispatchers.IO) {
-                    mutex.withAdbLock(timeoutMs = 1_000L, recover = false, onTimeout = { "timeout" }) { "ok" }
+                    mutex.withAdbLock(
+                        timeoutMs = 1_000L,
+                        recover = false,
+                        onTimeout = { "timeout" },
+                        onLockWaitTimeout = { "lock-timeout" },
+                    ) { "ok" }
                 }
                 assertEquals("ok", second)
             } finally {
@@ -49,11 +55,19 @@ class AdbLinkWatchdogTest {
     fun `正常结果与异常原样透传`() = runBlocking {
         with(AdbLink) {
             val mutex = Mutex()
-            val ok = mutex.withAdbLock(recover = false, onTimeout = { "timeout" }) { "value" }
+            val ok = mutex.withAdbLock(
+                recover = false,
+                onTimeout = { "timeout" },
+                onLockWaitTimeout = { "lock-timeout" },
+            ) { "value" }
             assertEquals("value", ok)
 
             val error = runCatching {
-                mutex.withAdbLock(recover = false, onTimeout = { "timeout" }) { error("boom") }
+                mutex.withAdbLock(
+                    recover = false,
+                    onTimeout = { "timeout" },
+                    onLockWaitTimeout = { "lock-timeout" },
+                ) { error("boom") }
             }.exceptionOrNull()
             assertEquals("boom", error?.message)
             assertTrue(mutex.isLocked.not())

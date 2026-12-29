@@ -12,8 +12,8 @@ import com.hongguotv.core.AdbRetryPolicy
 import com.hongguotv.core.AdbUploadPolicy
 import com.hongguotv.core.LanProtocol
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -622,16 +622,21 @@ object AdbConsole {
     // ---------------------------------------------------------------- 应用图标 / 本地安装
 
     private val iconScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val iconJobs = ConcurrentHashMap<String, Job>()
+    /** 全局唯一的图标传输队列：同一时间只有一个图标任务能进入 ADB 通道，可见行优先。 */
+    internal val iconQueue = AdbIconQueue()
     private val iconRetryAt = ConcurrentHashMap<String, Long>()
     private val iconAttempts = ConcurrentHashMap<String, Int>()
     /** listApps 时批量获取的包名 → APK 路径，省掉每个图标单独 pm path 的一次 shell。 */
     private val iconApkPaths = ConcurrentHashMap<String, String>()
     /** 正在真正执行拉取（已拿到 ADB 锁）的包名；滚动取消时跳过它，避免打断已开始的传输。 */
     @Volatile private var iconRunningPkg: String = ""
-    /** 用户主动下载/上传/安装期间暂停图标队列，避免后台大 APK 拉取抢占同一条 ADB 通道。 */
+    /** 用户主动下载/上传/安装/文件列表期间暂停图标队列，避免后台 APK 拉取抢占同一条 ADB 通道。 */
     @Volatile private var iconPauseUntil: Long = 0L
-    private var iconPauseResumeJob: Job? = null
+    /** 与 iconQueue 在同一把锁下交接，保证入队/清空与 worker 挂起之间不会丢唤醒信号。 */
+    private var iconSignal: CompletableDeferred<Unit>? = null
+    @Volatile private var iconStaleCleaned = false
+    /** 队列任务复用同一个 applicationContext，避免队列持有 Activity 上下文。 */
+    @Volatile private var iconAppContext: Context? = null
     private var iconRetryJob: Job? = null
     private val _iconRevision = MutableStateFlow(0L)
     /** 每次有图标写入缓存就 +1，列表里的字母图标据此重新读取本地缓存。 */
@@ -639,6 +644,96 @@ object AdbConsole {
     private val _iconBusy = MutableStateFlow(false)
     /** 当前是否还有图标在后台拉取/解析，供列表头部显示进度提示。 */
     val iconBusy: StateFlow<Boolean> = _iconBusy.asStateFlow()
+
+    private sealed class IconWorkerAction {
+        data class Run(val request: AdbIconQueue.Request) : IconWorkerAction()
+        data class Pause(val remainingMs: Long) : IconWorkerAction()
+        data class Wait(val signal: CompletableDeferred<Unit>) : IconWorkerAction()
+    }
+
+    init {
+        iconScope.launch { iconWorkerLoop() }
+    }
+
+    /** 进程上次被杀时可能留下未删完的临时 APK，首次请求图标时清理一次。 */
+    private fun cleanStaleIconApksOnce(app: Context) {
+        if (iconStaleCleaned) return
+        iconStaleCleaned = true
+        iconScope.launch {
+            File(app.cacheDir, "adb-icons").listFiles { f ->
+                f.name.startsWith("tmp-") && f.name.endsWith(".apk")
+            }?.forEach { runCatching { it.delete() } }
+        }
+    }
+
+    private fun signalIconWorker() {
+        val signal = synchronized(iconQueue) {
+            iconSignal?.let { pending ->
+                iconSignal = null
+                pending
+            }
+        }
+        signal?.complete(Unit)
+    }
+
+    private fun updateIconBusy() {
+        val busy = synchronized(iconQueue) { iconRunningPkg.isNotEmpty() || !iconQueue.isEmpty() }
+        _iconBusy.value = busy
+    }
+
+    /** 唯一图标 worker：串行执行；用户主动操作期间只等待，不占用 ADB 通道；空闲时挂起等信号。 */
+    private suspend fun iconWorkerLoop() {
+        while (true) {
+            val action: IconWorkerAction = synchronized(iconQueue) {
+                val pauseLeft = iconPauseUntil - System.currentTimeMillis()
+                if (pauseLeft > 0L) {
+                    IconWorkerAction.Pause(pauseLeft)
+                } else {
+                    // 单次 poll 判空：队列清空与 worker 持锁不是同一把锁，不能用 isEmpty + poll()!!。
+                    val next = iconQueue.poll()
+                    if (next != null) IconWorkerAction.Run(next)
+                    else IconWorkerAction.Wait(CompletableDeferred<Unit>().also { iconSignal = it })
+                }
+            }
+            when (action) {
+                is IconWorkerAction.Wait -> action.signal.await()
+                is IconWorkerAction.Pause -> {
+                    delay(action.remainingMs)
+                    // 暂停结束触发一次 UI 刷新，让主动操作前未排上队的可见行继续补齐图标。
+                    if (iconPauseUntil <= System.currentTimeMillis()) _iconRevision.update { it + 1 }
+                }
+                is IconWorkerAction.Run -> runIconRequest(action.request)
+            }
+        }
+    }
+
+    private suspend fun runIconRequest(request: AdbIconQueue.Request) {
+        val pkg = request.pkg
+        val app = iconAppContext ?: return
+        try {
+            val now = System.currentTimeMillis()
+            if (cachedAppIcon(app, pkg) != null) return
+            if (now < (iconRetryAt[pkg] ?: 0L) || (iconAttempts[pkg] ?: 0) >= ICON_MAX_ATTEMPTS) return
+            iconRunningPkg = pkg
+            updateIconBusy()
+            val file = loadAppIconInternal(app, pkg)
+            if (file != null) {
+                iconRetryAt.remove(pkg)
+                iconAttempts.remove(pkg)
+                _iconRevision.update { it + 1 }
+            } else {
+                registerIconFailure(pkg)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            registerIconFailure(pkg)
+        } finally {
+            // 无论成功、失败、取消或 ADB 超时都复位，防止队列永久停在「有任务执行中」。
+            if (iconRunningPkg == pkg) iconRunningPkg = ""
+            updateIconBusy()
+        }
+    }
 
     /** 已缓存的应用图标文件；命中时 UI 可立即显示，无需等待 ADB。 */
     fun cachedAppIcon(context: Context, pkg: String): File? {
@@ -649,71 +744,40 @@ object AdbConsole {
     private fun iconKey(pkg: String): String = pkg.replace(Regex("[^A-Za-z0-9._-]"), "_")
 
     /**
-     * 后台排队拉取应用图标（与 Compose 行生命周期解耦：列表滚动/重组不会取消或误记失败）。
-     * 同一包名去重；失败后短暂冷却再允许重试，成功后写入缓存并通知 UI 刷新。
+     * 后台排队拉取应用图标（与 Compose 行生命周期解耦：列表滚动/重组不会误记失败）。
+     * 全局单 worker 串行；同一包名去重；失败后进入冷却，成功后写入缓存并通知 UI 刷新。
      */
-    fun requestAppIcon(context: Context, pkg: String) {
+    fun requestAppIcon(context: Context, pkg: String, visible: Boolean = true) {
         if (pkg.isBlank()) return
         val app = context.applicationContext
+        iconAppContext = app
         if (cachedAppIcon(app, pkg) != null) return
         val now = System.currentTimeMillis()
-        if (now < iconPauseUntil) return
         if (now < (iconRetryAt[pkg] ?: 0L)) return
-        if (iconJobs.containsKey(pkg)) return
         if ((iconAttempts[pkg] ?: 0) >= ICON_MAX_ATTEMPTS) return
-        var self: Job? = null
-        val job = iconScope.launch(start = CoroutineStart.LAZY) {
-            try {
-                if (System.currentTimeMillis() < iconPauseUntil) return@launch
-                val file = loadAppIconInternal(app, pkg)
-                if (file != null) {
-                    iconRetryAt.remove(pkg)
-                    iconAttempts.remove(pkg)
-                    _iconRevision.update { it + 1 }
-                } else {
-                    registerIconFailure(pkg)
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Throwable) {
-                registerIconFailure(pkg)
-            } finally {
-                self?.let { finished -> if (iconJobs[pkg] === finished) iconJobs.remove(pkg) }
-                _iconBusy.value = iconJobs.isNotEmpty()
-            }
+        if (iconRunningPkg == pkg) return
+        cleanStaleIconApksOnce(app)
+        if (iconQueue.enqueue(pkg, visible)) {
+            updateIconBusy()
+            signalIconWorker()
         }
-        self = job
-        if (iconJobs.putIfAbsent(pkg, job) != null) {
-            job.cancel()
-            return
-        }
-        _iconBusy.value = true
-        job.start()
     }
 
-    /** 某一行滚出屏幕时取消它还在排队的图标请求，避免几十个旧请求堵住当前可见应用的图标。 */
+    /** 某一行滚出屏幕时取消它还在排队的图标请求，让当前可见应用的图标优先加载。 */
     fun cancelIconRequest(pkg: String) {
         if (pkg.isBlank() || iconRunningPkg == pkg) return
-        iconJobs.remove(pkg)?.cancel()
+        if (iconQueue.remove(pkg)) updateIconBusy()
     }
 
     /**
-     * 用户主动发起下载/上传/安装等传输时调用：取消尚未开始的图标排队并暂停图标拉取数秒，
-     * 让用户操作独占 ADB 通道；暂停结束后自动触发一次刷新，未加载的图标继续补齐。
+     * 用户主动发起下载/上传/安装/卸载/文件列表等操作时调用：清空尚未开始的图标排队并暂停数秒，
+     * 让用户操作优先使用 ADB 通道；已在传输中的那一个不强制打断，避免破坏 ADB 会话。
      */
     fun pauseIconLoadingForUser(pauseMs: Long = 4_000L) {
-        val now = System.currentTimeMillis()
-        iconPauseUntil = maxOf(iconPauseUntil, now + pauseMs)
-        iconJobs.forEach { (pkg, job) ->
-            if (pkg != iconRunningPkg && iconJobs.remove(pkg, job)) job.cancel()
-        }
-        _iconBusy.value = iconJobs.isNotEmpty()
-        if (iconPauseResumeJob?.isActive == true) return
-        iconPauseResumeJob = iconScope.launch {
-            while (System.currentTimeMillis() < iconPauseUntil) delay(250L)
-            iconPauseUntil = 0L
-            _iconRevision.update { it + 1 }
-        }
+        iconPauseUntil = maxOf(iconPauseUntil, System.currentTimeMillis() + pauseMs)
+        iconQueue.clear()
+        updateIconBusy()
+        signalIconWorker()
     }
 
     private fun registerIconFailure(pkg: String) {
@@ -733,15 +797,13 @@ object AdbConsole {
         }
     }
 
-    /** 离开应用管理页时取消尚未开始的图标拉取，避免占着 ADB 锁继续跑。 */
+    /** 离开应用管理页时清空队列，避免后台继续无意义拉取；已在传输中的那一个完成后自动结束。 */
     fun cancelPendingIcons() {
-        val jobs = iconJobs.values.toList()
-        iconJobs.clear()
+        iconQueue.clear()
         // 重新进入应用管理页时允许之前失败的应用再试一轮，避免一次临时失败被永久判定无图标。
         iconAttempts.clear()
         iconRetryAt.clear()
-        _iconBusy.value = false
-        jobs.forEach { it.cancel() }
+        updateIconBusy()
     }
 
     private const val ICON_RETRY_COOLDOWN_MS = 20_000L
@@ -764,7 +826,6 @@ object AdbConsole {
                 lowPriority = true,
                 timeoutMs = 90_000L,
             ) { session ->
-                iconRunningPkg = pkg
                 var remote = iconApkPaths[pkg].orEmpty()
                 if (remote.isBlank()) {
                     val paths = session.shell("pm path ${AdbLink.shellQuote(pkg)}").output.orEmpty()
@@ -1025,17 +1086,20 @@ object AdbConsole {
         if (failed) error((if (enabled) "启用失败：" else "停用失败：") + out.ifBlank { "exit=${res.exitCode}" }.take(80))
     }
 
-    suspend fun uninstallApp(pkg: String): Result<Unit> = AdbLink.bridge(
-        "卸载应用失败",
-        retryClass = AdbRetryPolicy.Idempotency.NON_IDEMPOTENT,
-        verify = { s ->
-            if (pkg !in pmPackages(s, "")) AdbRetryPolicy.Verification.Applied(Unit) else AdbRetryPolicy.Verification.Unknown
-        },
-    ) { session ->
-        val res = session.shell("pm uninstall --user 0 ${AdbLink.shellQuote(pkg)}")
-        val out = listOfNotNull(res.output, res.errorOutput).joinToString("\n").trim()
-        if (res.exitCode != 0 || !out.contains("Success", ignoreCase = true)) {
-            error("卸载失败：${out.ifBlank { "exit=${res.exitCode}" }.take(80)}")
+    suspend fun uninstallApp(pkg: String): Result<Unit> {
+        pauseIconLoadingForUser()
+        return AdbLink.bridge(
+            "卸载应用失败",
+            retryClass = AdbRetryPolicy.Idempotency.NON_IDEMPOTENT,
+            verify = { s ->
+                if (pkg !in pmPackages(s, "")) AdbRetryPolicy.Verification.Applied(Unit) else AdbRetryPolicy.Verification.Unknown
+            },
+        ) { session ->
+            val res = session.shell("pm uninstall --user 0 ${AdbLink.shellQuote(pkg)}")
+            val out = listOfNotNull(res.output, res.errorOutput).joinToString("\n").trim()
+            if (res.exitCode != 0 || !out.contains("Success", ignoreCase = true)) {
+                error("卸载失败：${out.ifBlank { "exit=${res.exitCode}" }.take(80)}")
+            }
         }
     }
 
@@ -1074,38 +1138,48 @@ object AdbConsole {
         parseDfK(session.shell("df -k ${AdbLink.shellQuote(normalizeRemoteDir(path))}").output.orEmpty())
     }
 
-    suspend fun listFiles(path: String): Result<List<FileEntry>> = AdbLink.bridge("读取电视文件失败", timeoutMs = 45_000L) { session ->
-        val dir = normalizeRemoteDir(path)
-        // toybox `stat -c` 一次取齐 类型/大小/修改时间，避免依赖 ls 的英文日期格式。
-        val dirArg = AdbLink.shellQuote(dir)
-        val script = "if [ ! -d $dirArg ]; then echo missing >&2; exit 2; fi; " +
-            "cd $dirArg || exit 3; " +
-            "for f in * .[!.]*; do [ -e \"\$f\" ] || continue; " +
-            "if [ -d \"\$f\" ]; then echo \"d|0|0|\$f\"; " +
-            // 一次 stat 同时取大小与修改时间，目录文件多时少一半 fork；卡在异常挂载时仍由看门狗兜底。
-            "else info=\$(stat -c '%s %Y' \"\$f\" 2>/dev/null || echo '0 0'); " +
-            "echo \"f|\${info% *}|\${info#* }|\$f\"; fi; done"
-        val res = session.shell(script)
-        if (res.exitCode != 0) {
+    suspend fun listFiles(path: String): Result<List<FileEntry>> {
+        // 进入文件夹属于用户主动操作：立即清掉尚未开始的图标排队，避免它们排在文件列表前面。
+        pauseIconLoadingForUser()
+        return AdbLink.bridge("读取电视文件失败", timeoutMs = 45_000L) { session ->
+            val dir = normalizeRemoteDir(path)
+            val dirArg = AdbLink.shellQuote(dir)
+            // 一次 stat 批量取齐类型/大小/修改时间：整目录只 fork 一次，不再逐文件 [ -e ] / stat。
+            // stat 默认不跟随符号链接，%A 只接受 d/-，跳过链接、FIFO、设备节点等异常条目；
+            // 个别条目 stat 失败只写 stderr（屏蔽），不会拖垮其余条目的输出。
+            // 统一加 ./ 前缀，避免以 '-' 开头的文件名被当作 stat 选项。
+            val script = "if [ ! -d $dirArg ]; then echo missing >&2; exit 2; fi; " +
+                "cd $dirArg || exit 3; " +
+                "stat -c '%A|%s|%Y|%n' ./* ./.[!.]* 2>/dev/null"
+            val res = session.shell(script)
+            // 空目录或通配符无匹配会让 stat 返回非 0，只把「目录不存在 / 无法进入」当失败。
             if (res.exitCode == 2) error("目录不存在或已被移除")
-            error("无法读取目录：${res.errorOutput.orEmpty().trim().ifBlank { "权限不足" }.take(80)}")
+            if (res.exitCode == 3) error("无法进入目录：${res.errorOutput.orEmpty().trim().ifBlank { "权限不足" }.take(80)}")
+            parseFileEntries(dir, res.output.orEmpty())
         }
-        res.output.orEmpty().lineSequence().filter { it.isNotBlank() }.mapNotNull { line ->
+    }
+
+    /** 解析单次批量 stat 的输出；畸形行、符号链接与特殊文件直接跳过，不影响其余条目。 */
+    internal fun parseFileEntries(dir: String, output: String): List<FileEntry> =
+        output.lineSequence().mapNotNull { line ->
             val parts = line.split("|", limit = 4)
             if (parts.size < 4) return@mapNotNull null
-            val name = parts[3]
+            val kind = parts[0].firstOrNull() ?: return@mapNotNull null
+            if (kind != 'd' && kind != '-') return@mapNotNull null
+            val size = parts[1].toLongOrNull() ?: return@mapNotNull null
+            val modified = parts[2].toLongOrNull() ?: return@mapNotNull null
+            val name = parts[3].removePrefix("./")
             if (name.isBlank() || name == "." || name == "..") return@mapNotNull null
             FileEntry(
                 name = name,
                 path = joinRemote(dir, name),
-                isDir = parts[0] == "d",
-                sizeBytes = parts[1].toLongOrNull() ?: 0L,
-                modifiedAtSec = parts[2].toLongOrNull() ?: 0L,
+                isDir = kind == 'd',
+                sizeBytes = size,
+                modifiedAtSec = modified,
             )
         }.sortedWith(
             compareByDescending<FileEntry> { it.isDir }.thenBy { it.name.lowercase(Locale.US) },
         ).toList()
-    }
 
     suspend fun createFolder(parent: String, name: String): Result<String> = AdbLink.bridge("新建文件夹失败") { session ->
         val safeName = sanitizeName(name)
@@ -1293,5 +1367,51 @@ object AdbConsole {
                 runCatching { tmp.delete() }
             }
         }
+    }
+}
+
+/**
+ * 应用图标串行传输队列：同一包名去重；当前屏幕可见的请求优先，
+ * 同优先级按入队顺序 FIFO，保证滚动时先补齐眼前的应用图标。
+ */
+internal class AdbIconQueue {
+    data class Request(val pkg: String, val visible: Boolean, val seq: Long)
+
+    private val lock = Any()
+    private val requests = ArrayList<Request>()
+    private var nextSeq = 0L
+
+    fun enqueue(pkg: String, visible: Boolean): Boolean = synchronized(lock) {
+        if (requests.any { it.pkg == pkg }) return@synchronized false
+        requests.add(Request(pkg, visible, ++nextSeq))
+        true
+    }
+
+    fun remove(pkg: String): Boolean = synchronized(lock) {
+        requests.removeAll { it.pkg == pkg }
+    }
+
+    fun clear(): List<Request> = synchronized(lock) {
+        val removed = requests.toList()
+        requests.clear()
+        removed
+    }
+
+    fun contains(pkg: String): Boolean = synchronized(lock) { requests.any { it.pkg == pkg } }
+
+    fun isEmpty(): Boolean = synchronized(lock) { requests.isEmpty() }
+
+    fun snapshot(): List<Request> = synchronized(lock) { requests.toList() }
+
+    fun poll(): Request? = synchronized(lock) {
+        if (requests.isEmpty()) return@synchronized null
+        var best = 0
+        for (i in 1 until requests.size) {
+            val cur = requests[i]
+            val top = requests[best]
+            val better = if (cur.visible == top.visible) cur.seq < top.seq else cur.visible
+            if (better) best = i
+        }
+        requests.removeAt(best)
     }
 }

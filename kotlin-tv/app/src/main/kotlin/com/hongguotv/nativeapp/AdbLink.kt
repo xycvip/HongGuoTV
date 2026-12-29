@@ -25,6 +25,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -134,6 +135,10 @@ object AdbLink {
     private const val ADB_OP_TIMEOUT_MS = 25_000L
     /** 传输/安装等长操作看门狗上限。 */
     private const val ADB_LONG_OP_TIMEOUT_MS = 180_000L
+    /** 排队等待 ADB 锁的上限：不打断持锁者的合法长传输，只让排队操作有界失败。 */
+    private const val ADB_LOCK_WAIT_TIMEOUT_MS = 60_000L
+    /** 摘除僵死会话时等待 close 的上限，确保解锁前旧会话已停用。 */
+    private const val ADB_CHANNEL_DETACH_TIMEOUT_MS = 2_000L
     /** 自动重连握手（带读超时的短会话）看门狗上限。 */
     private const val ADB_RECONNECT_TIMEOUT_MS = 30_000L
     /** 独占长命令（录屏最长 180s）看门狗上限，留 30s 收尾余量。 */
@@ -142,7 +147,7 @@ object AdbLink {
     private val mutex = Mutex()
     /** 看门狗专用协程作用域：阻塞 IO 独立于调用方协程，超时后由会话回收让线程退出。 */
     private val watchdogScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var kadb: Kadb? = null
+    @Volatile private var kadb: Kadb? = null
     /** 本次 ADB 会话建立时电视的 boot_id，用于识别电视重启（重启后旧会话必须重新连接）。 */
     @Volatile private var sessionBootId: String = ""
     /** 录屏等独占长命令期间暂停周期探活，避免探活与长命令抢流或误判超时断联。 */
@@ -193,22 +198,48 @@ object AdbLink {
     }
 
     /**
+     * 有界等待互斥锁：用 tryLock 轮询避免 withTimeout 取消锁等待时与加锁成功竞态导致漏解锁；
+     * 只约束「排队等待」，绝不影响已持锁协程的合法长传输。
+     */
+    private suspend fun Mutex.waitForLock(timeoutMs: Long): Boolean {
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+        while (true) {
+            if (tryLock()) return true
+            val remainMs = (deadline - System.nanoTime()) / 1_000_000L
+            if (remainMs <= 0) return false
+            delay(minOf(remainMs, 20L))
+        }
+    }
+
+    private suspend fun <T> Mutex.withLockOrNull(timeoutMs: Long, block: () -> T): T? {
+        if (!waitForLock(timeoutMs)) return null
+        try {
+            return block()
+        } finally {
+            unlock()
+        }
+    }
+
+    /**
      * 持锁 ADB 操作看门狗：常驻会话没有读超时（录屏与传输需要），一旦某条 shell/pull 卡在
      * 半开连接或异常挂载上（例如文件管理点进某个目录后 stat 不返回），[mutex] 会被永久
      * 占住，遥控/终端/健康采样全部排队，只能清后台杀进程恢复。
      *
-     * 等待锁本身不设超时：合法长传输期间其他操作排队属正常，若被排队操作回收会话反而会
-     * 打断正在进行的传输；真正卡死的持锁者由自己的看门狗释放锁并回收会话。
+     * 锁等待与持锁执行各有明确超时边界：排队超时只让该次操作有界失败，不回收会话、不清
+     * 传输状态，不打断持锁者的合法长传输；持锁执行超时则在解锁前先摘除并关闭僵死会话，
+     * 保证新操作绝不会拿到旧会话，再在锁外尝试有界重连。
      * withTimeout 只能打断协程挂起点、无法中断 Kadb 的同步阻塞读，因此持锁后的 IO 放在
-     * 独立协程执行；超时后先解锁，再在锁外关闭僵死会话让读线程退出并尝试有界重连。
+     * 独立协程执行，靠关闭旧会话让底层读线程退出。
      */
     internal suspend fun <T> Mutex.withAdbLock(
         timeoutMs: Long = ADB_OP_TIMEOUT_MS,
+        lockWaitTimeoutMs: Long = ADB_LOCK_WAIT_TIMEOUT_MS,
         recover: Boolean = true,
         onTimeout: suspend () -> T,
+        onLockWaitTimeout: suspend () -> T,
         block: suspend () -> T,
     ): T {
-        lock()
+        if (!waitForLock(lockWaitTimeoutMs)) return onLockWaitTimeout()
         var timedOut = false
         try {
             val task = watchdogScope.async { block() }
@@ -222,15 +253,15 @@ object AdbLink {
             timedOut = true
             task.cancel()
         } finally {
+            // 顺序关键：先在锁内摘除+关闭僵死会话，再解锁，避免新操作抢到旧会话。
+            if (timedOut) detachStalledChannel()
             unlock()
-            if (timedOut) {
-                withContext(NonCancellable) { resetStalledChannel(recover) }
-            }
+            if (timedOut) withContext(NonCancellable) { finishStalledChannelRecovery(recover) }
         }
         return onTimeout()
     }
 
-    /** 不持互斥锁的独占长命令（shellLong）看门狗：超时后同样回收僵死会话。 */
+    /** 不持互斥锁的独占长命令（shellLong）看门狗：超时后同样摘除僵死会话并尝试恢复。 */
     private suspend fun <T> withShellWatchdog(
         timeoutMs: Long,
         onTimeout: suspend () -> T,
@@ -241,7 +272,10 @@ object AdbLink {
             val result = withTimeoutOrNull(timeoutMs) { runCatching { task.await() } }
             if (result != null) return result.getOrThrow()
             task.cancel()
-            withContext(NonCancellable) { resetStalledChannel(recover = true) }
+            withContext(NonCancellable) {
+                detachStalledChannel()
+                finishStalledChannelRecovery(recover = true)
+            }
             return onTimeout()
         } catch (e: CancellationException) {
             task.cancel()
@@ -249,13 +283,17 @@ object AdbLink {
         }
     }
 
-    /** 锁外调用：关闭卡死会话让阻塞 IO 退出，按需要尝试有界重连自愈。 */
-    private suspend fun resetStalledChannel(recover: Boolean) = withContext(Dispatchers.IO) {
+    /** 锁内调用：摘除并关闭卡死会话，让同步阻塞读退出；先于 unlock 执行。 */
+    private suspend fun detachStalledChannel() = withContext(NonCancellable + Dispatchers.IO) {
         val dead = kadb
         kadb = null
         sessionBootId = ""
         probeFailCount = 0
-        runCatching { dead?.close() }
+        withTimeoutOrNull(ADB_CHANNEL_DETACH_TIMEOUT_MS) { runCatching { dead?.close() } }
+    }
+
+    /** 锁外调用：按需要尝试一次有界重连自愈。 */
+    private suspend fun finishStalledChannelRecovery(recover: Boolean) = withContext(Dispatchers.IO) {
         if (recover) {
             recoverStalledChannel("ADB 长时间无响应，已自动重置，请重新连接电视")
         } else {
@@ -263,10 +301,10 @@ object AdbLink {
         }
     }
 
-    /** 锁外调用：尝试一次有界重连；失败则落回断开态供一键重连。 */
+    /** 锁外调用：尝试一次有界重连；失败则直接落回断开态供一键重连，不允许页面永久转圈。 */
     private suspend fun recoverStalledChannel(disconnectedMessage: String) = withContext(Dispatchers.IO) {
         val recovered = withTimeoutOrNull(ADB_RECONNECT_TIMEOUT_MS) {
-            mutex.withLock {
+            mutex.withLockOrNull(timeoutMs = 2_000L) {
                 val ok = reconnectLocked()
                 if (ok) {
                     publish {
@@ -281,14 +319,8 @@ object AdbLink {
             }
         } == true
         if (!recovered) {
-            withTimeoutOrNull(2_000L) {
-                mutex.withLock {
-                    if (!_status.value.connected) return@withLock
-                    runCatching { kadb?.close() }
-                    kadb = null
-                    markDisconnected(disconnectedMessage)
-                }
-            }
+            // 旧会话已摘除，无需再抢锁；直接明确标记断开。
+            markDisconnected(disconnectedMessage)
         }
         notifyKeepAliveChanged()
     }
@@ -332,14 +364,19 @@ object AdbLink {
         // 低优先级任务（应用图标等后台拉取）让用户主动操作优先拿到 ADB 通道，
         // 避免打开应用管理后几十个大 APK 的图标拉取把下载/上传/命令堵在后面。
         if (lowPriority) {
-            while (foregroundOps.get() > 0) kotlinx.coroutines.delay(50L)
+            while (foregroundOps.get() > 0) delay(50L)
         } else {
             foregroundOps.incrementAndGet()
         }
         try {
             mutex.withAdbLock(
                 timeoutMs = timeoutMs,
-                onTimeout = { Result.failure(IOException("$fallback：操作超时（${timeoutMs / 1000} 秒），已自动重置连接，请重试")) },
+                onTimeout = {
+                    clearBusyState()
+                    Result.failure(IOException("$fallback：操作超时（${timeoutMs / 1000} 秒），已自动重置连接，请重试"))
+                },
+                // 排队超时不重置会话、不清传输状态，避免打断正在进行的合法长传输。
+                onLockWaitTimeout = { Result.failure(IOException("$fallback：等待 ADB 通道超时，请稍后重试")) },
             ) {
                 val session = runCatching { requireKadb() }.getOrElse { e ->
                     if (!silent) publish { it.copy(message = friendlyAdbError(e, "ADB 未连接，请先连接电视")) }
@@ -763,11 +800,17 @@ object AdbLink {
     ): Result<Status> = withContext(Dispatchers.IO) {
         mutex.withAdbLock(
             timeoutMs = 60_000L,
+            lockWaitTimeoutMs = 15_000L,
             recover = false,
             onTimeout = {
                 clearBusyState()
                 publish { it.copy(message = "连接电视超时，请检查网络后重试") }
                 Result.failure(IOException("连接电视超时，请检查网络后重试"))
+            },
+            onLockWaitTimeout = {
+                clearBusyState()
+                publish { it.copy(message = "ADB 通道繁忙，请稍后重试连接") }
+                Result.failure(IOException("ADB 通道繁忙，请稍后重试连接"))
             },
         ) {
             val target = runCatching {
@@ -976,7 +1019,10 @@ object AdbLink {
 
     /** 发送 Android 按键码（方向、确定、返回、主页、音量等）。断线自动重连并重试一次。 */
     suspend fun sendKey(keyCode: Int): Result<Unit> = withContext(Dispatchers.IO) {
-        mutex.withAdbLock(onTimeout = { Result.failure(IOException("遥控指令超时，已自动重置连接，请重试")) }) {
+        mutex.withAdbLock(
+            onTimeout = { Result.failure(IOException("遥控指令超时，已自动重置连接，请重试")) },
+            onLockWaitTimeout = { Result.failure(IOException("ADB 通道繁忙，遥控指令未发送，请稍后重试")) },
+        ) {
             fun dispatch(): Result<Unit> = runCatching {
                 val res = requireKadb().shell("input keyevent $keyCode")
                 if (res.exitCode != 0) throw IllegalStateException("遥控指令失败 exit=${res.exitCode}")
@@ -1014,6 +1060,7 @@ object AdbLink {
                 clearBusyState()
                 Result.failure(IOException("安装超时，已自动重置连接，请重试"))
             },
+            onLockWaitTimeout = { Result.failure(IOException("ADB 通道繁忙，请稍候再安装")) },
         ) {
             val session = runCatching { requireKadb() }.getOrElse { e ->
                 publish { it.copy(message = friendlyAdbError(e, "ADB 未连接，请先连接电视")) }
@@ -1165,6 +1212,7 @@ object AdbLink {
                 clearBusyState()
                 Result.failure(IOException("安装超时，已自动重置连接，请重试"))
             },
+            onLockWaitTimeout = { Result.failure(IOException("ADB 通道繁忙，请稍候再安装")) },
         ) {
             val session = runCatching { requireKadb() }.getOrElse { return@withAdbLock Result.failure(it) }
             val localVersion = runCatching {
@@ -1332,7 +1380,10 @@ object AdbLink {
      * 适合首次拦截后安装界面被遥控器误关、或电视端完成「允许未知来源」后重试。
      */
     suspend fun openInstallerOnTv(): Result<Unit> = withContext(Dispatchers.IO) {
-        mutex.withAdbLock(onTimeout = { Result.failure(IOException("唤起安装器超时，请重试")) }) {
+        mutex.withAdbLock(
+            onTimeout = { Result.failure(IOException("唤起安装器超时，请重试")) },
+            onLockWaitTimeout = { Result.failure(IOException("ADB 通道繁忙，请稍后重试")) },
+        ) {
             val session = runCatching { requireKadb() }.getOrElse { e ->
                 publish { it.copy(message = friendlyAdbError(e, "ADB 未连接，请先连接电视")) }
                 return@withAdbLock Result.failure(e)
@@ -1445,7 +1496,10 @@ object AdbLink {
 
     /** 启动电视上已安装的红果TV。 */
     suspend fun launchApp(): Result<Unit> = withContext(Dispatchers.IO) {
-        mutex.withAdbLock(onTimeout = { Result.failure(IOException("启动应用超时，请重试")) }) {
+        mutex.withAdbLock(
+            onTimeout = { Result.failure(IOException("启动应用超时，请重试")) },
+            onLockWaitTimeout = { Result.failure(IOException("ADB 通道繁忙，请稍后重试")) },
+        ) {
             val session = runCatching { requireKadb() }.getOrElse { e ->
                 publish { it.copy(message = friendlyAdbError(e, "ADB 未连接，请先连接电视")) }
                 return@withAdbLock Result.failure(e)
@@ -1516,7 +1570,10 @@ object AdbLink {
 
     /** 用户在电视上完成本地安装后刷新安装状态；断线重连后自动重试一次。 */
     suspend fun refresh(): Result<Unit> = withContext(Dispatchers.IO) {
-        mutex.withAdbLock(onTimeout = { Result.failure(IOException("刷新状态超时，请重试")) }) {
+        mutex.withAdbLock(
+            onTimeout = { Result.failure(IOException("刷新状态超时，请重试")) },
+            onLockWaitTimeout = { Result.failure(IOException("ADB 通道繁忙，请稍后重试")) },
+        ) {
             fun probe(): Result<Unit> = runCatching {
                 val session = requireKadb()
                 val installed = session.shell("pm path ${pkg()}").let { it.exitCode == 0 && it.output.isNotBlank() }
@@ -1585,42 +1642,42 @@ object AdbLink {
         if (!tcpAlive) {
             // 探测器期间用户可能刚开始操作：有在途操作就不下结论，交给操作自身的结果。
             if (!canProbeNow()) return@withContext true
-            return@withContext mutex.withLock {
-                if (!_status.value.connected) return@withLock false
-                if (!canProbeNow(insideLock = true)) return@withLock true
+            return@withContext mutex.withLockOrNull(timeoutMs = 3_000L) {
+                if (!_status.value.connected) return@withLockOrNull false
+                if (!canProbeNow(insideLock = true)) return@withLockOrNull true
                 // 端口确实不通：给一次无感重连机会（路由切换/旧会话失效可自愈），
                 // 重连成功会校验 boot_id 识别电视重启；失败按连续次数判断是否落回断开态。
                 if (reconnectLocked()) {
                     probeFailCount = 0
-                    return@withLock true
+                    return@withLockOrNull true
                 }
                 onProbeFailed("ADB 连接已断开，请重新连接电视")
-            }
+            } ?: true
         }
         if (!canProbeNow()) return@withContext true
-        mutex.withLock {
-            if (!_status.value.connected) return@withLock false
-            if (!canProbeNow(insideLock = true)) return@withLock true
+        mutex.withLockOrNull(timeoutMs = 3_000L) {
+            if (!_status.value.connected) return@withLockOrNull false
+            if (!canProbeNow(insideLock = true)) return@withLockOrNull true
             val session = kadb ?: run {
                 if (reconnectLocked()) {
                     probeFailCount = 0
-                    return@withLock true
+                    return@withLockOrNull true
                 }
-                return@withLock onProbeFailed("ADB 连接已断开，请重新连接电视")
+                return@withLockOrNull onProbeFailed("ADB 连接已断开，请重新连接电视")
             }
             val echo = shellOutputWithTimeout(session, "echo hongguo_adb", 5_000)
             if (echo != null && echo.contains("hongguo_adb")) {
                 probeFailCount = 0
-                return@withLock true
+                return@withLockOrNull true
             }
             // echo 超时/失败：先用新会话无感重连（顺带校验 boot_id），旧会话卡住也能自愈；
             // 仍失败按连续次数判断，避免电视短暂繁忙被误判为断联。
             if (reconnectLocked()) {
                 probeFailCount = 0
-                return@withLock true
+                return@withLockOrNull true
             }
             onProbeFailed("ADB 连接已断开，请重新连接电视")
-        }
+        } ?: true
     }
 
     /** 探活前置条件：用户操作/长命令/持久操作正占用通道时直接跳过。 */

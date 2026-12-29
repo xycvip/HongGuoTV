@@ -852,26 +852,34 @@ internal fun AdbFilesPage() {
         }
     }
 
+    // 存储容量与当前目录无关，仅在进入页面时查询一次，避免每进一个子目录都重复执行 df。
+    LaunchedEffect(Unit) {
+        AdbConsole.storage("/sdcard").onSuccess { storage = it }
+    }
+
     LaunchedEffect(path, reloadTick) {
         val target = path
+        val tick = reloadTick
         files = null
         loading = true
         error = ""
-        AdbConsole.listFiles(target)
-            .onSuccess {
-                if (path == target) {
-                    files = it
-                    error = ""
+        try {
+            AdbConsole.listFiles(target)
+                .onSuccess {
+                    if (path == target && reloadTick == tick) {
+                        files = it
+                        error = ""
+                    }
                 }
-            }
-            .onFailure { e ->
-                if (path == target) {
-                    files = emptyList()
-                    error = e.message?.takeIf { it.isNotBlank() } ?: "读取电视文件失败"
+                .onFailure { e ->
+                    if (path == target && reloadTick == tick) {
+                        files = emptyList()
+                        error = e.message?.takeIf { it.isNotBlank() } ?: "读取电视文件失败"
+                    }
                 }
-            }
-        loading = false
-        AdbConsole.storage(target).onSuccess { if (path == target) storage = it }
+        } finally {
+            if (path == target && reloadTick == tick) loading = false
+        }
     }
 
     Box(Modifier.fillMaxSize()) {
