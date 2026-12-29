@@ -801,6 +801,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var noticeJob: Job? = null
     /** init 中会同步调用 startBoot()，该标志也必须在 init 前就绪，否则会被后续初始化器重置。 */
     private var bootStarted = false
+    /** init 会把 LAN 钩子注册到进程单例，后台线程可能立即回调 acceptHandoff() 使用该序号。 */
+    private val lanOpenSeq = java.util.concurrent.atomic.AtomicLong(0L)
 
     init {
         // 启动时检查上次 APK 替换失败留下的待恢复备份：能恢复自动恢复，不能恢复保留并提示用户。
@@ -3512,9 +3514,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun consumeLanOpen() {
         _state.update { it.copy(lanOpen = null) }
     }
-
-    /** 每次局域网流转开播自增，用于同剧再次流转时强制重建播放会话。 */
-    private val lanOpenSeq = java.util.concurrent.atomic.AtomicLong(0L)
 
     /**
      * 已在播放页且同剧同集时直接复用现有会话，按对端进度 seek 并起播：

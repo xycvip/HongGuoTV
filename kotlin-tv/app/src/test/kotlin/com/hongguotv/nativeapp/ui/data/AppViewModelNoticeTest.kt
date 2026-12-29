@@ -180,6 +180,38 @@ class AppViewModelNoticeTest {
     }
 
     @Test
+    fun `LAN钩子可立即处理投播且开播序号已初始化`() {
+        val vm = createVm()
+        val hooks = checkNotNull(LanHub.get(app).hooks)
+        val failure = AtomicReference<Throwable?>()
+        val thread = Thread {
+            try {
+                hooks.acceptHandoff(
+                    com.hongguotv.core.LanModels.Playback(
+                        seriesId = "series-init-order",
+                        title = "初始化顺序回归",
+                        episodeId = "ep-2",
+                        episodeIndex = 1,
+                        episodeCount = 2,
+                        positionMs = 12_345L,
+                        episodes = listOf("ep-1", "ep-2"),
+                    ),
+                )
+            } catch (t: Throwable) {
+                failure.compareAndSet(null, t)
+            }
+        }
+        thread.start()
+        thread.join(5_000L)
+        assertNull(failure.get())
+        val open = checkNotNull(vm.state.value.lanOpen)
+        assertEquals("series-init-order", open.series.id)
+        assertEquals(1, open.episodeIndex)
+        assertEquals(12_345L, open.positionMs)
+        assertTrue("开播序号应已初始化并递增", open.nonce > 0L)
+    }
+
+    @Test
     fun `销毁只解绑本实例安装的LAN钩子不覆盖新实例`() {
         val first = createVm()
         val firstHooks = LanHub.get(app).hooks
