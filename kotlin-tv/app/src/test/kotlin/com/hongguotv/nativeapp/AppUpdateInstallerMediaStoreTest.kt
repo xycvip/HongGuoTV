@@ -50,8 +50,12 @@ class AppUpdateInstallerMediaStoreTest {
         manifest = File(base.filesDir, "pending_restore_names.txt")
         runCatching { manifest.delete() }
         runCatching { File(base.filesDir, "pending_restore_names.txt.tmp").deleteRecursively() }
-        // Robolectric 的 PackageManager 不解析复制后的临时 APK 路径；此处注入结构校验代替身份解析。
-        AppUpdateInstaller.candidateIdentityCheck = { _, path -> ApkBackupPolicy.isValidApkFile(File(path)) }
+        // Robolectric 的 PackageManager 不解析复制后的临时 APK 路径；此处用 JDK ZipFile 作为测试替身模拟系统解析成败。
+        AppUpdateInstaller.candidateIdentityCheck = { _, path ->
+            runCatching {
+                java.util.zip.ZipFile(path).use { it.getEntry("AndroidManifest.xml") != null }
+            }.getOrDefault(false)
+        }
         fun field(name: String): java.lang.reflect.Field =
             AppUpdateInstaller.javaClass.getDeclaredField(name).apply { isAccessible = true }
         @Suppress("UNCHECKED_CAST")

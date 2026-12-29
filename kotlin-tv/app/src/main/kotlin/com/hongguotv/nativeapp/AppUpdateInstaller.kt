@@ -189,12 +189,11 @@ internal object AppUpdateInstaller {
     private fun matchesCandidateIdentity(context: Context, path: String): Boolean =
         candidateIdentityCheck?.invoke(context, path) ?: candidateMatchesApp(context, path)
 
-    /** 文件路径候选副本：ZIP 结构完整 + 包名/签名匹配，二者缺一不可。 */
+    /** 文件路径候选副本：基础文件检查 + PackageManager 包名/签名/版本身份核对，不做自研 ZIP 审查。 */
     private fun verifyCandidateFile(context: Context, file: File): Boolean =
-        file.isFile && file.length() in 1L..ApkBackupPolicy.MAX_APK_BYTES &&
-            ApkBackupPolicy.isValidApkFile(file) && matchesCandidateIdentity(context, file.path)
+        ApkBackupPolicy.isValidBackupFile(file) && matchesCandidateIdentity(context, file.path)
 
-    /** MediaStore 候选副本：随机读取校验 ZIP/CRC 与签名材料，再复制私有临时文件校验包名/签名，fd 全部关闭。 */
+    /** MediaStore 候选副本：复制到私有临时文件后由 PackageManager 核对包名/签名/版本，fd 全部关闭。 */
     private fun verifyCandidateMediaStore(context: Context, uri: Uri): Boolean {
         val pfd = runCatching { context.contentResolver.openFileDescriptor(uri, "r") }.getOrNull() ?: return false
         return pfd.use { descriptor ->
@@ -202,19 +201,13 @@ internal object AppUpdateInstaller {
             if (size <= 0L || size > ApkBackupPolicy.MAX_APK_BYTES) return@use false
             val tmp = File.createTempFile("apk-ident-", ".apk", context.cacheDir)
             try {
-                // 单次 dup + 单次输入流：先按位置随机读校验 ZIP/CRC，再重置通道位置复制私有副本。
-                // 避免重复 dup/重复打开底层 fd 造成 fd 提前关闭或泄漏。
+                // 单次 dup + 单次输入流，避免重复打开底层 fd 造成 fd 提前关闭或泄漏。
                 descriptor.dup().use { dup ->
                     java.io.FileInputStream(dup.fileDescriptor).use { input ->
-                        val structureOk = ApkBackupPolicy.isValidApkArchive(size) { position, buf, offset, length ->
-                            input.channel.read(java.nio.ByteBuffer.wrap(buf, offset, length), position)
-                        }
-                        if (!structureOk) return@use false
-                        input.channel.position(0L)
                         tmp.outputStream().use { input.copyTo(it) }
-                        matchesCandidateIdentity(context, tmp.path)
                     }
                 }
+                ApkBackupPolicy.isValidBackupFile(tmp) && matchesCandidateIdentity(context, tmp.path)
             } catch (_: Exception) {
                 false
             } finally {
@@ -446,8 +439,6 @@ internal object AppUpdateInstaller {
         val expectedLength = apk.length()
         val expectedSha = LanProtocol.sha256Hex(apk)
         if (expectedLength <= 0L || expectedSha.isBlank()) return null
-        // 仅凭 SHA-256 一致不足以认定是有效 APK：结构/签名材料核验不过直接拒绝暂存。
-        if (!ApkBackupPolicy.isValidApkFile(apk)) return null
         val tempName = "$PUBLIC_APK_NAME.${UUID.randomUUID()}.tmp"
         return synchronized(stageLock) {
             activeStageFiles += tempName
@@ -706,7 +697,7 @@ internal object AppUpdateInstaller {
 
     /**
      * 应用启动或下一次 APK 替换前检查待恢复备份：
-     * 正式副本与备份均须通过 ZIP/CRC 结构完整性 + 包名/签名一致性校验才算有效；
+     * 正式副本与备份均须通过基础文件检查与 PackageManager 包名/签名/版本解析才算有效；
      * 正式副本损坏或缺失时，只有确认有效备份才允许恢复；恢复或清单落盘失败一律保留备份并提示。
      * 必须在 [stageLock] 内调用；API 29+ 走 MediaStore，API 24–28 走文件路径。
      */
@@ -781,7 +772,7 @@ internal object AppUpdateInstaller {
                             settle(name, formalValid = true, backupValid = backupValid, actionApplied = deleted)
                         }
                         is ApkBackupPolicy.RecoveryAction.RestoreFormal -> {
-                            // 仅当正式副本已确认无效、且备份通过完整结构与包名签名校验后才允许恢复。
+                            // 仅当正式副本已确认无效、且备份通过 PackageManager 包名/签名身份校验后才允许恢复。
                             val restored = !formalValid && restoreFormalMediaStoreUri(
                                 resolver = resolver,
                                 backupUri = uri,

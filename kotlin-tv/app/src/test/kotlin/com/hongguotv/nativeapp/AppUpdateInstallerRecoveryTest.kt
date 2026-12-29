@@ -72,7 +72,7 @@ class AppUpdateInstallerRecoveryTest {
         assertTrue(ApkBackupPolicy.writePendingRestoreManifest(manifest, names.toSet()))
     }
 
-    /** 构造通过 ZIP/CRC 与签名材料结构校验的最小 APK，并让 PackageManager 视其为本应用有效安装包。 */
+    /** 构造最小合法 APK，并让 PackageManager 视其为本应用有效安装包。 */
     private fun validApk(name: String, versionCode: Int = 101): File {
         val out = ByteArrayOutputStream()
         ZipOutputStream(out).use { zip ->
@@ -100,13 +100,18 @@ class AppUpdateInstallerRecoveryTest {
     }
 
     /** 真实 Android 按内容解析 APK；Robolectric 按路径匹配，故恢复目标路径也需预注册身份。 */
-    private fun registerArchiveIdentity(file: File, versionCode: Int = 101) {
+    private fun registerArchiveIdentity(
+        file: File,
+        versionCode: Int = 101,
+        packageName: String = base.packageName,
+        signatures: Array<Signature> = installedSignatures,
+    ) {
         shadowOf(base.packageManager).setPackageArchiveInfo(file.path, PackageInfo().apply {
-            packageName = base.packageName
+            this.packageName = packageName
             @Suppress("DEPRECATION")
             this.versionCode = versionCode
             @Suppress("DEPRECATION")
-            signatures = installedSignatures
+            this.signatures = signatures
         })
     }
 
@@ -136,54 +141,73 @@ class AppUpdateInstallerRecoveryTest {
     @Test
     fun formalInvalidWithValidBackupRestoresAndSurvivesRepeatedRecovery() {
         val broken = brokenApk("HongGuoTV-update.apk")
-        registerArchiveIdentity(broken)
         val brokenBytes = broken.readBytes()
         val backup = validApk("HongGuoTV-update.apk.100.restore")
         val backupBytes = backup.readBytes()
         setManifest(backup.name)
+        // Robolectric 按路径缓存 PackageArchiveInfo，无法像真实系统那样随内容变化更新解析结果；
+        // 此处仅针对本用例用 JDK ZipFile 代替系统解析，验证恢复闭环。
+        AppUpdateInstaller.candidateIdentityCheck = { _, path ->
+            runCatching {
+                java.util.zip.ZipFile(path).use { it.getEntry("AndroidManifest.xml") != null }
+            }.getOrDefault(false)
+        }
+        try {
+            AppUpdateInstaller.recoverPendingBackups(base)
+            val restored = File(mediaDir, "HongGuoTV-update.apk")
+            assertTrue("有效备份应恢复为正式副本", restored.exists())
+            assertFalse("损坏正式内容应被替换", restored.readBytes().contentEquals(brokenBytes))
+            assertTrue(restored.readBytes().contentEquals(backupBytes))
+            assertEquals(ApkBackupPolicy.ManifestRead.Ok(emptySet()), ApkBackupPolicy.readPendingRestoreManifest(manifest))
+            assertEquals(null, AppUpdateInstaller.consumeRestoreNotice())
 
-        AppUpdateInstaller.recoverPendingBackups(base)
-        val restored = File(mediaDir, "HongGuoTV-update.apk")
-        assertTrue("有效备份应恢复为正式副本", restored.exists())
-        assertFalse("损坏正式内容应被替换", restored.readBytes().contentEquals(brokenBytes))
-        assertTrue(restored.readBytes().contentEquals(backupBytes))
-        assertEquals(ApkBackupPolicy.ManifestRead.Ok(emptySet()), ApkBackupPolicy.readPendingRestoreManifest(manifest))
-        assertEquals(null, AppUpdateInstaller.consumeRestoreNotice())
-
-        // 重复恢复：正式副本已有效，不得反复覆盖
-        val contentAfterFirst = restored.readBytes()
-        AppUpdateInstaller.recoverPendingBackups(base)
-        assertTrue(restored.readBytes().contentEquals(contentAfterFirst))
-        assertEquals(null, AppUpdateInstaller.consumeRestoreNotice())
+            // 重复恢复：正式副本已有效，不得反复覆盖
+            val contentAfterFirst = restored.readBytes()
+            AppUpdateInstaller.recoverPendingBackups(base)
+            assertTrue(restored.readBytes().contentEquals(contentAfterFirst))
+            assertEquals(null, AppUpdateInstaller.consumeRestoreNotice())
+        } finally {
+            AppUpdateInstaller.candidateIdentityCheck = null
+        }
     }
 
     @Test
     fun manifestWriteFailureAfterRestorePreventsFormalOverwriteOnNextStartup() {
         val broken = brokenApk("HongGuoTV-update.apk")
-        registerArchiveIdentity(broken)
         val backup = validApk("HongGuoTV-update.apk.100.old")
+        val backupBytes = backup.readBytes()
         setManifest(backup.name)
         // 临时文件占位为目录：读取清单正常，但原子写入必然失败，模拟清单删除/落盘失败。
         File(base.filesDir, "pending_restore_names.txt.tmp").apply {
             assertTrue(mkdirs())
             File(this, "blocker").writeText("occupied")
         }
+        // 同上一用例：Robolectric 按路径缓存解析结果，用 JDK ZipFile 模拟内容解析成败。
+        AppUpdateInstaller.candidateIdentityCheck = { _, path ->
+            runCatching {
+                java.util.zip.ZipFile(path).use { it.getEntry("AndroidManifest.xml") != null }
+            }.getOrDefault(false)
+        }
+        try {
+            AppUpdateInstaller.recoverPendingBackups(base)
+            val restored = File(mediaDir, "HongGuoTV-update.apk")
+            assertTrue("恢复已生效", restored.exists())
+            val restoredBytes = restored.readBytes()
+            assertTrue("正式副本应已被有效备份替换", restoredBytes.contentEquals(backupBytes))
+            assertNotNull("清单落盘失败必须给出提示", AppUpdateInstaller.consumeRestoreNotice())
+            assertEquals(
+                "清单必须保持旧保护记录",
+                ApkBackupPolicy.ManifestRead.Ok(setOf(backup.name)),
+                ApkBackupPolicy.readPendingRestoreManifest(manifest),
+            )
 
-        AppUpdateInstaller.recoverPendingBackups(base)
-        val restored = File(mediaDir, "HongGuoTV-update.apk")
-        assertTrue("恢复已生效", restored.exists())
-        val restoredBytes = restored.readBytes()
-        assertNotNull("清单落盘失败必须给出提示", AppUpdateInstaller.consumeRestoreNotice())
-        assertEquals(
-            "清单必须保持旧保护记录",
-            ApkBackupPolicy.ManifestRead.Ok(setOf(backup.name)),
-            ApkBackupPolicy.readPendingRestoreManifest(manifest),
-        )
-
-        // 连续启动后正式文件有效，不得因清单未结算而重复覆盖正式文件
-        AppUpdateInstaller.recoverPendingBackups(base)
-        assertTrue(restored.readBytes().contentEquals(restoredBytes))
-        assertNotNull(AppUpdateInstaller.consumeRestoreNotice())
+            // 连续启动后正式文件有效，不得因清单未结算而重复覆盖正式文件
+            AppUpdateInstaller.recoverPendingBackups(base)
+            assertTrue(restored.readBytes().contentEquals(restoredBytes))
+            assertNotNull(AppUpdateInstaller.consumeRestoreNotice())
+        } finally {
+            AppUpdateInstaller.candidateIdentityCheck = null
+        }
     }
 
     @Test
@@ -208,6 +232,66 @@ class AppUpdateInstallerRecoveryTest {
         AppUpdateInstaller.recoverPendingBackups(base)
         assertTrue("无效备份必须保留", backup.exists())
         assertFalse("不得生成正式文件", File(mediaDir, "HongGuoTV-update.apk").exists())
+        assertNotNull("必须提示待恢复备份", AppUpdateInstaller.consumeRestoreNotice())
+        assertEquals(
+            ApkBackupPolicy.ManifestRead.Ok(setOf(backup.name)),
+            ApkBackupPolicy.readPendingRestoreManifest(manifest),
+        )
+    }
+
+    @Test
+    fun truncatedBackupCannotBeRestoredAndKeepsOriginalBackup() {
+        val source = validApk("source.apk.ignored")
+        val truncated = File(mediaDir, "HongGuoTV-update.apk.100.restore").apply {
+            writeBytes(source.readBytes().copyOf(source.length().toInt() / 2))
+        }
+        val bytes = truncated.readBytes()
+        setManifest(truncated.name)
+
+        AppUpdateInstaller.recoverPendingBackups(base)
+        assertTrue("截断备份必须保留", truncated.exists())
+        assertTrue("截断备份内容不得改动", truncated.readBytes().contentEquals(bytes))
+        assertFalse("PackageManager 无法解析的 APK 不得恢复", File(mediaDir, "HongGuoTV-update.apk").exists())
+        assertNotNull("必须提示待恢复备份", AppUpdateInstaller.consumeRestoreNotice())
+        assertEquals(
+            ApkBackupPolicy.ManifestRead.Ok(setOf(truncated.name)),
+            ApkBackupPolicy.readPendingRestoreManifest(manifest),
+        )
+    }
+
+    @Test
+    fun mismatchedPackageNameBackupCannotBeRestoredAndKeepsOriginalBackup() {
+        val backup = validApk("HongGuoTV-update.apk.100.restore")
+        registerArchiveIdentity(backup, packageName = "com.other.app")
+        val bytes = backup.readBytes()
+        setManifest(backup.name)
+
+        AppUpdateInstaller.recoverPendingBackups(base)
+        assertTrue("包名不一致的备份必须保留", backup.exists())
+        assertTrue("备份内容不得改动", backup.readBytes().contentEquals(bytes))
+        assertFalse("包名不一致的 APK 不得恢复", File(mediaDir, "HongGuoTV-update.apk").exists())
+        assertNotNull("必须提示待恢复备份", AppUpdateInstaller.consumeRestoreNotice())
+        assertEquals(
+            ApkBackupPolicy.ManifestRead.Ok(setOf(backup.name)),
+            ApkBackupPolicy.readPendingRestoreManifest(manifest),
+        )
+    }
+
+    @Test
+    fun mismatchedSignatureBackupCannotBeRestoredAndKeepsOriginalBackup() {
+        val backup = validApk("HongGuoTV-update.apk.100.restore")
+        @Suppress("DEPRECATION")
+        registerArchiveIdentity(
+            backup,
+            signatures = arrayOf(Signature(byteArrayOf(0x99.toByte(), 0x88.toByte(), 0x77.toByte()))),
+        )
+        val bytes = backup.readBytes()
+        setManifest(backup.name)
+
+        AppUpdateInstaller.recoverPendingBackups(base)
+        assertTrue("签名不一致的备份必须保留", backup.exists())
+        assertTrue("备份内容不得改动", backup.readBytes().contentEquals(bytes))
+        assertFalse("签名不一致的 APK 不得恢复", File(mediaDir, "HongGuoTV-update.apk").exists())
         assertNotNull("必须提示待恢复备份", AppUpdateInstaller.consumeRestoreNotice())
         assertEquals(
             ApkBackupPolicy.ManifestRead.Ok(setOf(backup.name)),
