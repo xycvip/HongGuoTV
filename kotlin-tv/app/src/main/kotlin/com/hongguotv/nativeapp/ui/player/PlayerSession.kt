@@ -389,22 +389,25 @@ class PlayerSession(
     }
 
     private fun firstFrameObserverFor(owner: ExoPlayer): Player.Listener = object : Player.Listener {
-        override fun onPlayerError(error: PlaybackException) {
+        override fun onPlayerError(playerError: PlaybackException) {
             if (released || owner === player) return
             val slot = auxSlots.firstOrNull { it.exo === owner } ?: return
             // 邻槽解码器初始化/解码失败：TV 端硬解并发吃紧时可能是槽位抢走主路解码器，
             // 立刻关闭本次会话的预渲染池并回收槽位，退回单播放器预载，绝不再反复重建去抢。
-            val decoderFailure = error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
-                error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
-                error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
-                error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES
+            val decoderFailure = playerError.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+                playerError.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
+                playerError.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
+                playerError.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES
             if (!isTvDevice() || !decoderFailure) return
             PlaybackDiagnostics.event("AUX_DISABLED", "aux decoder error on tv, disable aux pool", mapOf(
                 "episodeIndex" to index,
                 "targetIndex" to slot.episodeIndex,
-                "errorCode" to error.errorCode,
+                "errorCode" to playerError.errorCode,
             ))
             tvAuxSlotLimitCache = 0
+            // 关掉第二层开关，后续 queueNextEpisode 才会走单播放器 playlist 预载，
+            // 而不是把预载流转交回已禁用的邻集缓存；含会话级错误时不触发，避免随意跳集。
+            auxPreloadEnabled = false
             clearAllAuxSlots()
             clearAuxPreparedCache()
             clearSharePool()
