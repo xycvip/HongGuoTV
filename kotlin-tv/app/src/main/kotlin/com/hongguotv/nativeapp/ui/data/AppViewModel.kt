@@ -252,6 +252,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var installedJs: HongguoJs? = null
     private var installedContentGateway: HongguoJsContent? = null
     private var installedAccountGateway: HongguoJsAccount? = null
+    private var installedLanHooks: com.hongguotv.nativeapp.LanHub.Hooks? = null
 
     private val _state = MutableStateFlow(AppState(uiScale = library.uiScale))
     val state: StateFlow<AppState> = _state.asStateFlow()
@@ -793,10 +794,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val isTelevision: Boolean
         get() = getApplication<Application>().packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
 
+    // 必须在 init 前初始化：后台协程启动后可能立即调用 toast()，
+    // 若锁还在构造器末尾才创建，会对 null 执行 monitor-enter 并导致进程崩溃。
+    private val noticeQueue = ArrayDeque<Pair<String, NoticeKind>>()
+    private val noticeLock = Any()
+    private var noticeJob: Job? = null
+    /** init 中会同步调用 startBoot()，该标志也必须在 init 前就绪，否则会被后续初始化器重置。 */
+    private var bootStarted = false
+
     init {
         // 启动时检查上次 APK 替换失败留下的待恢复备份：能恢复自动恢复，不能恢复保留并提示用户。
         viewModelScope.launch(Dispatchers.IO) {
             AppUpdateInstaller.recoverPendingBackups(app)
+            // 恢复是阻塞调用，期间 ViewModel 可能已销毁：不要把提示消费在已失效的实例上。
+            if (!isActive) return@launch
             AppUpdateInstaller.consumeRestoreNotice()?.let { notice ->
                 toast(notice, NoticeKind.ERROR)
             }
@@ -865,8 +876,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             lastError = scriptUpdater.lastError().ifBlank { null },
         )
     }
-
-    private var bootStarted = false
 
     private fun startBoot() {
         if (bootStarted) return
@@ -3525,7 +3534,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun installLanHooks() {
-        lan.hooks = object : com.hongguotv.nativeapp.LanHub.Hooks {
+        val hooks = object : com.hongguotv.nativeapp.LanHub.Hooks {
             override fun currentPlayback(): com.hongguotv.core.LanModels.Playback? = playbackOf(livePlayer())
 
             override fun explicitPlayback(): com.hongguotv.core.LanModels.Playback? =
@@ -3954,6 +3963,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
             override fun toast(message: String) = this@AppViewModel.toast(message)
         }
+        installedLanHooks = hooks
+        lan.hooks = hooks
     }
 
     // ---------------------------------------------------------------- 本机 → 云端（落盘队列 + 重试）
@@ -9784,10 +9795,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 文案自动区分信息/成功/失败（也可显式传 [kind]）。界面只按 state.toast / toastKind 渲染，
      * 不再各自计时或 clearToast，避免「东一个提示、西一个提示」。
      */
-    private val noticeQueue = ArrayDeque<Pair<String, NoticeKind>>()
-    private val noticeLock = Any()
-    private var noticeJob: Job? = null
-
     fun toast(message: String, kind: NoticeKind? = null) {
         val clean = message.trim()
         if (clean.isEmpty()) return
@@ -9908,6 +9915,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         ).forEach { it.cancel() }
         castServer?.close()
         castServer = null
+
+        // LanHub 是进程单例：只解绑本实例安装的钩子，不覆盖后来新实例已注册的钩子。
+        if (lan.hooks === installedLanHooks) lan.hooks = null
+        installedLanHooks = null
 
         // Do not leave process-global gateways pointing at a cleared ViewModel.
         // Identity checks protect a replacement ViewModel that has already installed new ones.
