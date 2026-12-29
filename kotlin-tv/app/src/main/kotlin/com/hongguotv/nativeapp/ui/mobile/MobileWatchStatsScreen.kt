@@ -34,6 +34,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.input.pointer.pointerInput
@@ -74,7 +75,7 @@ import java.time.temporal.TemporalAdjusters
  *  - 每天：24 小时分布，一根柱一小时，X 轴 0:00/6:00/12:00/18:00/24:00 均匀铺开，
  *    可水平滑动看近 7 天，非今天时右上「显示今天」；Y 轴固定 0/15/30/45/60 分钟；
  *  - 每周：本周 7 天，一根柱一天（周一~周日），Y 轴按峰值在 4/8/12/16/24 小时档位自适应；
- *  - 每月：近 6 个月，一根柱一月，Y 轴按峰值在 80/160/360/480/720 小时档位自适应。
+ *  - 每月：账本保留窗口（90 天）覆盖的自然月，一根柱一月，Y 轴按峰值在 80/160/360/480/720 小时档位自适应。
  *
  * 数据全部来自 [WatchTimeStore]（按天+剧+剧种+小时累计的真实观看秒数），与观看历史解耦。
  */
@@ -893,10 +894,10 @@ private fun SeriesTimeRow(entry: WatchTimeStore.SeriesTime, index: Int, onClick:
 
 /**
  * 堆叠柱状图：每根柱按剧种从下到上堆叠（真人/漫剧/AI）。
- *  - 5 条刻度虚线（顶 / 1/4 / 1/2 / 3/4 / 底）横贯整个绘图区，**叠在柱子之上**，
- *    所以柱子内部同样能看到虚线分段，更直观；
+ *  - 上方 4 条刻度虚线（顶 / 1/4 / 1/2 / 3/4）横贯整个绘图区，**叠在柱子之上**；
+ *  - 最底部不再画长虚线，改为在每个显示时间对应柱子的正下方各画一条短横线；
  *  - [yLabels] 是固定的 5 档刻度文本（从大到小），紧贴柱子右侧、左对齐；
- *  - [xLabels] 独立成行、均匀铺开（SpaceBetween），不再挤在窄柱下方，避免显示不全；
+ *  - [xLabels] 独立成行、均匀铺开（SpaceBetween），位置保持不变；
  *  - [dense]=true 时柱子很细（24 小时），间距收窄。
  */
 @Composable
@@ -959,26 +960,40 @@ private fun StackedBarChart(
                     }
                 }
             }
-            // ── 虚线层（后画，在上）：贯穿整块绘图区，柱子内部可见 ──────
+            // ── 虚线层（后画，在上）：上 4 条横贯绘图区，最底一条改为刻度短横线 ──
             Column(
                 Modifier.fillMaxWidth().height(plotH).padding(top = topPad),
                 verticalArrangement = Arrangement.SpaceBetween,
             ) {
-                ticks.forEach {
+                ticks.forEachIndexed { index, _ ->
                     Box(
                         Modifier.fillMaxWidth().height(1.dp).drawBehind {
-                            drawLine(
-                                color = dashColor,
-                                start = androidx.compose.ui.geometry.Offset(0f, size.height / 2),
-                                end = androidx.compose.ui.geometry.Offset(size.width, size.height / 2),
-                                strokeWidth = 1.dp.toPx(),
-                                pathEffect = PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 5.dp.toPx())),
-                            )
+                            if (index == ticks.lastIndex) {
+                                val gapPx = barGap.toPx()
+                                val half = 5.dp.toPx()
+                                val y = size.height / 2
+                                xAxisAnchors(bars.size, xLabels.size, size.width, gapPx).forEach { ax ->
+                                    drawLine(
+                                        color = dashColor,
+                                        start = Offset((ax - half).coerceAtLeast(0f), y),
+                                        end = Offset((ax + half).coerceAtMost(size.width), y),
+                                        strokeWidth = 1.dp.toPx(),
+                                    )
+                                }
+                            } else {
+                                drawLine(
+                                    color = dashColor,
+                                    start = Offset(0f, size.height / 2),
+                                    end = Offset(size.width, size.height / 2),
+                                    strokeWidth = 1.dp.toPx(),
+                                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 5.dp.toPx())),
+                                )
+                            }
                         },
                     )
                 }
             }
-            // ── X 轴时间标签：独立成行、均匀铺开，避免显示不全 ─────────
+            // ── X 轴时间标签：保持原有独立成行、均匀铺开位置不变 ─────────
             Row(
                 Modifier
                     .fillMaxWidth()
@@ -1003,6 +1018,25 @@ private fun StackedBarChart(
             }
         }
     }
+}
+
+/**
+ * 底部刻度短横线的锚点（px），与柱子层共用 barGap/barWidth 几何：
+ * 每个显示的时间/标签对应到所属柱子的正下方中心（每天 0/6/12/18 点 → 第 0/6/12/18 柱，
+ * 24:00 → 最后一根柱；每周 7 天、每月各月 → 每根柱）。
+ */
+private fun xAxisAnchors(barCount: Int, labelCount: Int, widthPx: Float, gapPx: Float): List<Float> {
+    if (barCount <= 0 || labelCount <= 0) return emptyList()
+    val barW = (widthPx - gapPx * (barCount - 1)) / barCount
+    val barIndices = if (labelCount == barCount) {
+        (0 until barCount).toList()
+    } else {
+        val step = barCount / (labelCount - 1)
+        (0 until labelCount).map { i ->
+            if (i == labelCount - 1) barCount - 1 else (i * step).coerceAtMost(barCount - 1)
+        }
+    }
+    return barIndices.map { idx -> idx * (barW + gapPx) + barW / 2f }
 }
 
 // ── 聚合与格式化 ─────────────────────────────────────────────────────────────
@@ -1102,17 +1136,22 @@ private fun buildSnapshot(
             headlineSeconds = total / 7
         }
         else -> {
-            // 每月：近 6 个月。大数字 = 本月日均。
+            // 每月：只画账本保留窗口（90 天）实际覆盖的自然月（本月及往前 2~3 个月），
+            // 不再固定画 6 个月导致前几个月必然为空。大数字 = 本月日均。
             val ms = start
-            bars = (5 downTo 0).map { i ->
-                val s = ms.minusMonths(i.toLong()).withDayOfMonth(1)
-                val e = s.with(TemporalAdjusters.lastDayOfMonth())
-                Bar(store.rangeTypeTotals(s, minOf(e, today)), isCurrent = i == 0)
+            val firstMonth = today.minusDays(WatchTimeStore.RETENTION_DAYS.toLong()).withDayOfMonth(1)
+            val months = buildList {
+                var m = firstMonth
+                while (!m.isAfter(ms)) {
+                    add(m)
+                    m = m.plusMonths(1)
+                }
             }
-            xLabels = (0..5).map { idx ->
-                val s = ms.minusMonths((5 - idx).toLong()).withDayOfMonth(1)
-                "${s.monthValue}月"
+            bars = months.map { m ->
+                val e = m.with(TemporalAdjusters.lastDayOfMonth())
+                Bar(store.rangeTypeTotals(m, minOf(e, today)), isCurrent = m == ms)
             }
+            xLabels = months.map { "${it.monthValue}月" }
             val peak = bars.maxOfOrNull { it.byType.values.sum() } ?: 0L
             val (axisMax, axisLabels) = dynamicScale(peak, listOf(80L, 160L, 360L, 480L, 720L))
             yLabels = axisLabels

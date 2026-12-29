@@ -483,8 +483,8 @@ class WatchTimeStore(context: Context) {
         val hours: HashMap<Int, Long> = HashMap(),
     )
 
-    /** 清理 90 天前的账本，避免无限膨胀。启动时调用一次。 */
-    fun prune(retentionDays: Int = 90, now: LocalDate = LocalDate.now(zone)) {
+    /** 清理保留期之前的账本，避免无限膨胀。启动时调用一次。 */
+    fun prune(retentionDays: Int = RETENTION_DAYS, now: LocalDate = LocalDate.now(zone)) {
         synchronized(lock) {
             load()
             val cutoff = now.minusDays(retentionDays.toLong())
@@ -530,13 +530,16 @@ class WatchTimeStore(context: Context) {
         val seconds: Long,
     )
 
-    private companion object {
-        const val KEY = "watchTime-v1"
+    companion object {
+        /** 账本保留天数：超过该窗口的按天记录与会话流水会被 [prune] 清掉。 */
+        const val RETENTION_DAYS = 90
+
+        private const val KEY = "watchTime-v1"
         /** 会话流水独立 key，与按天聚合的 [KEY] 分开，互不干扰。 */
-        const val SESSIONS_KEY = "watchTime-sessions-v1"
+        private const val SESSIONS_KEY = "watchTime-sessions-v1"
         /** 心跳累加上，距上次落盘至少间隔这么久才写一次盘（30 秒）。结算路径强制落盘不受此限。 */
-        const val SAVE_INTERVAL_MS = 30_000L
+        private const val SAVE_INTERVAL_MS = 30_000L
         /** 会话流水条数上限：即便每天高频播放，也把全量序列化成本钉死在上限内。 */
-        const val MAX_SESSIONS = 5_000
+        private const val MAX_SESSIONS = 5_000
     }
 }
