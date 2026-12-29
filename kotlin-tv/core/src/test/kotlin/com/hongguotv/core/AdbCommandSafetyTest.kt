@@ -93,4 +93,58 @@ class AdbCommandSafetyTest {
             "dumpsys package com.x.hongguotv",
         ).forEach { assertNull("不应误拦正常命令：$it", AdbCommandSafety.riskyReason(it)) }
     }
+
+    @Test fun busyboxAndToyboxWrappedShellScriptsAreRecursivelyAnalyzed() {
+        listOf(
+            "busybox sh -c 'rm -rf /sdcard/Download'",
+            "toybox sh -c 'truncate -s 0 /data/local/tmp/a'",
+            "busybox ash -c \"pm clear com.x.hongguotv\"",
+            "/system/bin/toybox sh -c 'find /sdcard -delete'",
+            "busybox timeout 5 sh -c 'dd if=/dev/zero of=/dev/block/mmcblk0'",
+            "toybox env VAR=1 sh -c 'chmod 777 /system/bin/app_process'",
+            "busybox sh -c 'echo ok; sh -c \"rm -rf /\"'",
+            "busybox sh /sdcard/install.sh",
+        ).forEach { assertTrue("包装器内危险命令必须识别：$it", AdbCommandSafety.riskyReason(it) != null) }
+    }
+
+    @Test fun envCommandTimeoutNiceNohupWrappersAreUnwrapped() {
+        listOf(
+            "env sh -c 'rm -rf /sdcard'",
+            "env -i VAR=1 sh -c 'truncate -s 0 /sdcard/a'",
+            "command sh -c 'pm uninstall com.demo'",
+            "timeout 10 rm -rf /sdcard/Download",
+            "timeout -k 2 10 busybox sh -c 'rm -f /data/local/tmp/x'",
+            "nice -n 10 nohup rm -rf /sdcard/tmp",
+            "nohup setsid sh -c 'dd if=/dev/zero of=/dev/block/mmcblk0'",
+            "su 0 rm -rf /data/data/com.demo",
+            "su -c 'rm -rf /sdcard'",
+            "echo ok && timeout 3 sh -c 'find /sdcard -delete'",
+        ).forEach { assertTrue("包装器绕过必须识别：$it", AdbCommandSafety.riskyReason(it) != null) }
+    }
+
+    @Test fun dynamicAndVariableObfuscationThroughWrappersRequiresConfirmation() {
+        listOf(
+            "env \$CMD -rf /sdcard",
+            "timeout 5 \${RM} -rf /sdcard",
+            "busybox sh -c \"\$CMD -rf /sdcard\"",
+            "toybox sh -c 'echo \$(rm -rf /sdcard)'",
+            "env sh -c 'x=rm; \$x -rf /sdcard'",
+            "sh -c 'busybox sh -c \"truncate -s 0 /sdcard/a\"'",
+            "timeout 5 sh -c 'unclosed quote; rm -rf /'",
+        ).forEach { assertTrue("动态混淆必须保守二次确认：$it", AdbCommandSafety.riskyReason(it) != null) }
+    }
+
+    @Test fun readOnlyQueriesThroughWrappersAreNotFalsePositives() {
+        listOf(
+            "timeout 10 getprop ro.build.version.release",
+            "nice -n 5 dumpsys activity activities",
+            "busybox cat /sdcard/Download/a.txt",
+            "toybox ls -l /sdcard/Download",
+            "env",
+            "command -v pm",
+            "nohup logcat -d -t 20",
+            "busybox sh -c 'getprop ro.build.version.release'",
+            "timeout 3 sh -c 'echo hello && pm list packages -3'",
+        ).forEach { assertNull("不应误拦包装后的只读查询：$it", AdbCommandSafety.riskyReason(it)) }
+    }
 }

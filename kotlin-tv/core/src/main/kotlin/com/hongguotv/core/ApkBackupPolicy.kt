@@ -72,13 +72,19 @@ object ApkBackupPolicy {
             ((buf[off + 2].toLong() and 0xFFL) shl 16) or
             ((buf[off + 3].toLong() and 0xFFL) shl 24)
 
+    private fun u64(buf: ByteArray, off: Int): Long =
+        u32(buf, off) or (u32(buf, off + 4) shl 32)
+
     /**
      * 可靠的 APK 结构完整性校验（纯 JVM，可通过随机读取适配文件与 MediaStore fd）：
      * - 校验 EOCD / 中央目录边界、条目数、文件名与本地文件头一致；
      * - 逐条目流式解压并校验 CRC32 与解压长度，发现截断、坏块、伪造头一律拒绝；
      * - 要求包含 AndroidManifest.xml 与 classes*.dex；
-     * - 要求存在 v1 签名文件对（META-INF 目录下 .SF 与 .RSA/DSA/EC）或 v2/v3 APK Signing Block；
-     *   签名证书是否属于本应用仍须由 Android PackageManager 进一步核验。
+     * - 明确拒绝 ZIP64 哨兵与 ZIP64 扩展字段（Android 6–9 与 PackageManager 支持不一致）；
+     * - 要求存在 v1 签名文件对（META-INF 目录下 .SF 与 .RSA/DSA/EC）或结构合法的
+     *   v2/v3 APK Signing Block（含首尾一致的 size 与已知签名 ID）；
+     *   签名密码学真伪、证书链与包名一致性由 Android PackageManager 最终裁决（Android 6–9
+     *   通过 GET_SIGNATURES / signingInfo.apkContentsSigners 读取证书）。
      */
     fun isValidApkArchive(
         size: Long,
@@ -134,6 +140,14 @@ object ApkBackupPolicy {
         val cdSize = u32(tail, eocd + 12)
         val cdOffset = u32(tail, eocd + 16)
         if (entriesOnDisk == 0 || entriesOnDisk != totalEntries) return false
+        // ZIP64 明确拒绝：Android PackageManager 对 ZIP64 扩展支持不一致，
+        // 且本校验器按 32 位偏移/长度解析，遇到哨兵值必须保守拒绝而非误判为合法 APK。
+        if (entriesOnDisk == 0xFFFF || totalEntries == 0xFFFF ||
+            cdSize == 0xFFFFFFFFL || cdOffset == 0xFFFFFFFFL
+        ) return false
+        if (eocdPos >= 20 && readFully(eocdPos - 20L, tail, 0, 20) &&
+            u32(tail, 0) == 0x07064b50L
+        ) return false
         if (cdSize <= 0L || cdSize > MAX_CENTRAL_DIRECTORY_BYTES) return false
         if (cdOffset < 0L || cdOffset + cdSize != eocdPos) return false
 
@@ -177,6 +191,9 @@ object ApkBackupPolicy {
             }
             if (method != 0 && method != 8) return false
             if (method == 0 && compSize != uncompSize) return false
+            // ZIP64 扩展字段（extra 0x0001）或 32 位哨兵：拒绝而非错误解析。
+            if (compSize == 0xFFFFFFFFL || uncompSize == 0xFFFFFFFFL || localOffset == 0xFFFFFFFFL) return false
+            if (hasZip64Extra(cd, offset + 46L + nameLen, extraLen)) return false
             if (localOffset < 0L || localOffset + 30L > cdOffset) return false
             val localHead = ByteArray(30)
             if (!readFully(localOffset, localHead, 0, 30)) return false
@@ -234,21 +251,45 @@ object ApkBackupPolicy {
         }
         if (offset != cd.size || !hasManifest || !hasDex) return false
 
-        // 3) v2/v3 APK Signing Block 校验（签名证书真伪由 PackageManager 最终判定）。
+        // 3) v2/v3 APK Signing Block 结构校验（仅确认块与签名 ID 存在；
+        //    证书链/签名密码学真伪与是否与本应用一致，由 Android PackageManager 最终裁决）。
+        //    官方格式：8 字节 size（不含本字段）| ID-value pairs | 8 字节同值 size | 16 字节 magic，
+        //    因此块起点 = cdOffset - footerSize - 8。
         var hasV2OrV3Block = false
-        if (cdOffset >= 32L) {
+        if (cdOffset >= 40L) {
             val tailBlock = ByteArray(24)
             if (readFully(cdOffset - 24L, tailBlock, 0, 24) &&
                 APK_SIGNING_BLOCK_MAGIC.contentEquals(tailBlock.copyOfRange(8, 24))
             ) {
-                val blockSize = u32(tailBlock, 0)
-                if (blockSize in 32L..cdOffset) {
+                val footerSize = u64(tailBlock, 0)
+                if (footerSize in 32L..(cdOffset - 8L)) {
+                    val blockStart = cdOffset - footerSize - 8L
                     val head = ByteArray(8)
-                    hasV2OrV3Block = readFully(cdOffset - blockSize, head, 0, 8) && u32(head, 0) == blockSize
+                    if (readFully(blockStart, head, 0, 8) && u64(head, 0) == footerSize) {
+                        // 首个 ID-value pair 必须是 v2/v3/v3.1 签名块 ID，避免伪造空块绕过。
+                        // pair 结构：8 字节 pairLen（含 4 字节 ID）+ 4 字节 ID + value。
+                        val pairHead = ByteArray(16)
+                        hasV2OrV3Block = readFully(blockStart + 8L, pairHead, 0, 16) &&
+                            u64(pairHead, 0) in 4L..(footerSize - 24L) &&
+                            u32(pairHead, 8) in setOf(0x7109871aL, 0xf05368c0L, 0x1b93ad61L)
+                    }
                 }
             }
         }
         return hasV1Signature || hasV2OrV3Block
+    }
+
+    /** 检查中央目录 extra 字段是否包含 ZIP64 扩展（ID 0x0001）。 */
+    private fun hasZip64Extra(cd: ByteArray, extraStart: Long, extraLen: Int): Boolean {
+        var off = extraStart.toInt()
+        val end = off + extraLen
+        while (off + 4 <= end) {
+            val id = u16(cd, off)
+            val len = u16(cd, off + 2)
+            if (id == 0x0001) return true
+            off += 4 + len
+        }
+        return false
     }
 
     /** v1 签名 .SF 可能排在 .RSA 之后：在中央目录中按名称查找，避免条目顺序依赖。 */
@@ -283,7 +324,7 @@ object ApkBackupPolicy {
         }.getOrDefault(false)
     }
 
-    /** 解析跨进程待恢复清单；过滤空白与非法文件名，避免被篡改的清单污染保护集合。 */
+    /** 兼容旧版纯文本清单的宽松解析；过滤空白与非法文件名，避免被篡改的清单污染保护集合。 */
     fun parsePendingRestoreNames(text: String): Set<String> =
         text.lineSequence()
             .map { it.trim() }
@@ -291,26 +332,83 @@ object ApkBackupPolicy {
             .toSet()
 
     private val FILE_NAME_SAFE = Regex("^[A-Za-z0-9._\\-\\u4e00-\\u9fff]+$")
+    private const val MANIFEST_HEADER = "#HongGuoTV-pending-restore-v2:"
+    /** 清单写入时的同目录临时文件名；断电残留只影响本文件，绝不影响已落盘旧清单。 */
+    fun isManifestTempName(name: String): Boolean = name == "pending_restore_names.txt.tmp"
+
+    /** 严格读取结果：清单损坏/截断/校验不符时不得视作空清单，必须维持全部备份的保护状态。 */
+    sealed class ManifestRead {
+        data class Ok(val names: Set<String>) : ManifestRead()
+        object Missing : ManifestRead()
+        object Corrupt : ManifestRead()
+    }
+
+    /** 严格校验并读取跨进程清单：支持带 CRC 的 v2 格式与兼容旧版纯文本格式。 */
+    fun readPendingRestoreManifest(file: File): ManifestRead = try {
+        if (!file.exists()) ManifestRead.Missing
+        else if (!file.isFile) ManifestRead.Corrupt
+        else {
+            val text = file.readText(Charsets.UTF_8)
+            when {
+                text.isEmpty() -> ManifestRead.Ok(emptySet())
+                text.startsWith(MANIFEST_HEADER) -> {
+                    val nl = text.indexOf('\n')
+                    if (nl < 0) ManifestRead.Corrupt
+                    else {
+                        val header = text.substring(0, nl)
+                        val body = text.substring(nl + 1)
+                        val expected = header.removePrefix(MANIFEST_HEADER).toLongOrNull()
+                        val bodyBytes = body.toByteArray(Charsets.UTF_8)
+                        val actual = CRC32().apply { update(bodyBytes) }.value
+                        val lines = body.lineSequence().toList()
+                        if (expected == null || expected != actual ||
+                            (body.isNotEmpty() && !body.endsWith("\n")) ||
+                            lines.any { it.isNotEmpty() && !FILE_NAME_SAFE.matches(it) }
+                        ) ManifestRead.Corrupt
+                        else ManifestRead.Ok(lines.filter { it.isNotEmpty() }.toSet())
+                    }
+                }
+                else -> {
+                    // 旧版纯文本清单：非空内容必须以换行收尾，且每行都是合法文件名，防止截断被误读成已结算。
+                    val lines = text.lineSequence().toList()
+                    if (!text.endsWith("\n") || lines.any { it.isNotEmpty() && !FILE_NAME_SAFE.matches(it) }) {
+                        ManifestRead.Corrupt
+                    } else {
+                        ManifestRead.Ok(lines.filter { it.isNotEmpty() }.toSet())
+                    }
+                }
+            }
+        }
+    } catch (_: Exception) {
+        ManifestRead.Corrupt
+    }
 
     /**
-     * 跨进程清单原子写入：先写同目录临时文件再 rename；rename 失败时尝试覆盖原文件，
-     * 绝不先删原清单。任何异常都返回 false，不吞掉持久化失败。
+     * 跨进程清单原子替换：写同目录临时文件 → fd.sync() 落盘 → 目录 sync → 同目录 rename 原子替换。
+     * rename 失败时只清理临时文件并明确返回 false，绝不直接覆盖旧清单；旧清单在写入失败时完好保留。
+     * 上次断电残留的 .tmp 会在下一次写入前清理，且临时文件永不被当作有效清单读取。
      */
     fun writePendingRestoreManifest(file: File, names: Set<String>): Boolean {
         val parent = file.parentFile ?: return false
-        val content = names.sorted().joinToString("\n") + if (names.isEmpty()) "" else "\n"
+        if (file.isDirectory) return false
+        val body = names.sorted().joinToString("\n") + if (names.isEmpty()) "" else "\n"
+        val crc = CRC32().apply { update(body.toByteArray(Charsets.UTF_8)) }.value
+        val content = "$MANIFEST_HEADER$crc\n$body"
         val tmp = File(parent, file.name + ".tmp")
         return try {
-            tmp.writeText(content)
-            if (tmp.renameTo(file)) return true
-            if (file.isFile) {
-                file.writeText(content)
-                runCatching { tmp.delete() }
-                true
-            } else {
-                runCatching { tmp.delete() }
-                false
+            if (tmp.exists() && !tmp.delete()) return false
+            RandomAccessFile(tmp, "rw").use { raf ->
+                raf.setLength(0)
+                raf.write(content.toByteArray(Charsets.UTF_8))
+                raf.fd.sync()
             }
+            // 目录项 fsync 在部分平台不支持，失败不影响已落盘数据文件的原子替换。
+            runCatching { RandomAccessFile(parent, "r").use { it.fd.sync() } }
+            if (!tmp.renameTo(file)) {
+                runCatching { tmp.delete() }
+                return false
+            }
+            true
         } catch (_: Exception) {
             runCatching { tmp.delete() }
             false
@@ -356,5 +454,42 @@ object ApkBackupPolicy {
         hasFormalCopy -> RecoveryAction.DeleteRedundantBackup
         restoreSucceeded -> RecoveryAction.RestoreFormal
         else -> RecoveryAction.KeepAndNotify
+    }
+
+    /** 完整恢复状态闭环的结算结果。 */
+    sealed class RestoreOutcome {
+        object Idle : RestoreOutcome()
+        /** 正式副本已可靠有效，待恢复备份属于冗余，可删除并结算清单。 */
+        object DeleteRedundantBackup : RestoreOutcome()
+        /** 正式副本无效且备份有效，恢复已生效且清单已成功清结算。 */
+        object RestoreFormal : RestoreOutcome()
+        /** 恢复已生效但清单清结算失败：保持保护并提示，后续因正式副本已有效不会重复覆盖。 */
+        object RestoreFormalManifestPending : RestoreOutcome()
+        /** 备份无效、恢复失败或不可确认：保留备份并提示。 */
+        object KeepAndNotify : RestoreOutcome()
+        /** 清单损坏/截断/无法验证：禁止任何删除或覆盖，保持全部备份保护状态。 */
+        object ManifestCorruptProtect : RestoreOutcome()
+    }
+
+    /**
+     * 供恢复流程实际调用的状态闭环决策：
+     * 清单损坏 → 全面保护；正式有效 → 仅清理冗余备份；正式无效且备份有效且恢复成功 → 结算；
+     * 恢复成功但清单结算失败 → 保留保护并提示，绝不重复覆盖正式文件。
+     */
+    fun recoveryOutcome(
+        manifestCorrupt: Boolean,
+        hasPending: Boolean,
+        formalValid: Boolean,
+        backupValid: Boolean,
+        restoreApplied: Boolean,
+        manifestPersisted: Boolean,
+    ): RestoreOutcome = when {
+        manifestCorrupt -> RestoreOutcome.ManifestCorruptProtect
+        !hasPending -> RestoreOutcome.Idle
+        !backupValid -> RestoreOutcome.KeepAndNotify
+        formalValid -> if (manifestPersisted) RestoreOutcome.DeleteRedundantBackup else RestoreOutcome.KeepAndNotify
+        !restoreApplied -> RestoreOutcome.KeepAndNotify
+        manifestPersisted -> RestoreOutcome.RestoreFormal
+        else -> RestoreOutcome.RestoreFormalManifestPending
     }
 }

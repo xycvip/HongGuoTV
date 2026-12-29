@@ -18,6 +18,8 @@ import java.util.concurrent.atomic.AtomicLong
  *
  * 接收端历史状态有明确生命周期上限：设备条目、单设备已知 epoch 与被中止 syncId 均按
  * 容量上限淘汰，空闲设备按 [PEER_TX_IDLE_TTL_MS] 回收；全量 abort 会清理对应设备的 epoch 历史。
+ * 由于旧协议没有 Epoch/单调序号，所有事务清理路径统一登记中止，并额外写入固定大小的
+ * 有界防重放位图，即使精确中止集合淘汰后，旧协议迟到或重放分片也无法重建事务。
  *
  * 时间概念严格分离：空闲回收与在途分片 TTL 只使用 [System.nanoTime] 派生的单调时钟（可注入用于单测），
  * 事务新旧判定只使用 Epoch + 单调序号，两者都不依赖系统墙钟；系统时间前跳或回拨都不影响生命周期回收。
@@ -107,8 +109,16 @@ object LanSyncAssembler {
     const val MAX_KNOWN_EPOCHS_PER_PEER = 16
     /** 设备历史空闲回收时长（毫秒）：超过该时长没有任何事务帧的设备历史与在途任务一并回收。 */
     const val PEER_TX_IDLE_TTL_MS = 10 * 60 * 1000L
-    /** 已中止事务 ID 的有界记录上限，用于在历史淘汰后仍阻止被中止事务的迟到分片复活。 */
+    /** 已中止事务 ID 的精确有界记录上限，用于诊断与近期记录的精确拦截。 */
     const val MAX_ABORTED_SYNC_IDS = 128
+    /**
+     * 旧协议无 Epoch/单调序号，仅靠 128 条精确中止集合在淘汰后会被重放。
+     * 用固定大小布隆过滤器记录所有「已结束事务」的 (peerId, syncId) 指纹：
+     * 内存有界（128 KB）、不保存 syncId 本身、无假阴性（已结束事务绝不会漏拦），
+     * 仅对全新 UUID 有极低概率假阳性（一次正常同步被拒，下轮重试即恢复）。
+     */
+    private const val SEEN_BLOOM_BITS = 1 shl 20
+    private const val SEEN_BLOOM_HASHES = 4
 
     sealed class Result {
         object Dropped : Result()
@@ -134,11 +144,47 @@ object LanSyncAssembler {
         val seqs = HashMap<String, Long>()
     }
 
+    /** 固定容量布隆过滤器：只保存位，不保存 syncId；对已登记事务无假阴性，防止旧协议无界重放。 */
+    private class SeenSyncFilter {
+        private val bits = LongArray(SEEN_BLOOM_BITS / Long.SIZE_BITS)
+
+        private fun fnv1a(input: String): Long {
+            var hash = 0xcbf29ce484222325UL.toLong()
+            for (i in input.indices) {
+                hash = (hash xor input[i].code.toLong()) * 0x100000001b3L
+            }
+            return hash
+        }
+
+        fun add(key: String) {
+            val h1 = fnv1a(key)
+            val h2 = fnv1a("$key#") or 1L
+            repeat(SEEN_BLOOM_HASHES) { i ->
+                val pos = (h1 + i * h2).toInt() and (SEEN_BLOOM_BITS - 1)
+                bits[pos ushr 6] = bits[pos ushr 6] or (1L shl (pos and 63))
+            }
+        }
+
+        fun mightContain(key: String): Boolean {
+            val h1 = fnv1a(key)
+            val h2 = fnv1a("$key#") or 1L
+            repeat(SEEN_BLOOM_HASHES) { i ->
+                val pos = (h1 + i * h2).toInt() and (SEEN_BLOOM_BITS - 1)
+                if (bits[pos ushr 6] and (1L shl (pos and 63)) == 0L) return false
+            }
+            return true
+        }
+
+        fun clear() = bits.fill(0L)
+    }
+
     private val tasks = HashMap<String, IncomingSync>()
     /** 每台发送设备的事务 epoch / 单调序号记录，accessOrder 便于按最近活跃淘汰；不依赖系统时间判新旧。 */
     private val peerTx = LinkedHashMap<String, PeerTxHistory>(16, 0.75f, true)
     /** 已中止事务的 "peerId|syncId" 有界集合，阻止迟到分片在被中止后复活。 */
     private val abortedSyncIds = LinkedHashSet<String>()
+    /** 已结束事务的有界防重放位图：精确集合淘汰后仍能封堵旧协议迟到与重放分片。 */
+    private val seenSyncs = SeenSyncFilter()
 
     /**
      * 单调时钟毫秒值：仅用于空闲回收与在途分片 TTL。
@@ -149,6 +195,7 @@ object LanSyncAssembler {
     private fun rememberAborted(peerId: String, syncId: String) {
         if (syncId.isBlank()) return
         val key = "$peerId|${syncId.take(MAX_SYNC_ID_LENGTH)}"
+        seenSyncs.add(key)
         abortedSyncIds.remove(key)
         abortedSyncIds.add(key)
         while (abortedSyncIds.size > MAX_ABORTED_SYNC_IDS) {
@@ -158,6 +205,9 @@ object LanSyncAssembler {
         }
     }
 
+    private fun isEndedSync(key: String): Boolean =
+        key in abortedSyncIds || seenSyncs.mightContain(key)
+
     /** 统一移除在途事务：无论因超时、容量淘汰、新事务替换还是完成，都登记该 syncId 防迟到分片复活。 */
     private fun removeTask(key: String): IncomingSync? {
         val removed = tasks.remove(key) ?: return null
@@ -165,12 +215,11 @@ object LanSyncAssembler {
         return removed
     }
 
-    private fun removePeerTasks(peerId: String, recordAborted: Boolean = false) {
+    /** 清理某设备的全部在途事务；任何清理路径都必须登记中止，绝不允许旧事务靠迟到分片重建。 */
+    private fun removePeerTasks(peerId: String) {
         val prefix = "$peerId|"
         val stale = tasks.keys.filter { it.startsWith(prefix) }
-        for (key in stale) {
-            if (recordAborted) removeTask(key) else tasks.remove(key)
-        }
+        for (key in stale) removeTask(key)
     }
 
     /**
@@ -206,8 +255,8 @@ object LanSyncAssembler {
             .map { it.key }
         for (peerId in idle) {
             peerTx.remove(peerId)
-            // 空闲回收后设备 Epoch 基线已不存在，必须把其旧事务登记为中止，防迟到分片重建基线复活。
-            removePeerTasks(peerId, recordAborted = true)
+            // 空闲回收后设备 Epoch 基线已不存在，removePeerTasks 会把其旧事务登记为中止，防迟到分片重建基线复活。
+            removePeerTasks(peerId)
         }
     }
 
@@ -244,7 +293,7 @@ object LanSyncAssembler {
 
         val key = "$peerId|$id"
         val peerPrefix = "$peerId|"
-        if (key in abortedSyncIds) return Result.Dropped
+        if (isEndedSync(key)) return Result.Dropped
         val existing = tasks[key]
         if (sequenced) {
             val history = peerTx[peerId]
@@ -254,7 +303,7 @@ object LanSyncAssembler {
                     while (peerTx.size >= MAX_PEER_TX_HISTORY) {
                         val oldest = peerTx.entries.iterator().next().key
                         peerTx.remove(oldest)
-                        removePeerTasks(oldest, recordAborted = true)
+                        removePeerTasks(oldest)
                     }
                     // 首次收到该设备的事务：清理旧端无序号残留，建立单调基线。
                     removePeerTasks(peerId)
@@ -336,7 +385,7 @@ object LanSyncAssembler {
     fun abort(peerId: String, syncId: String) {
         val id = syncId.take(MAX_SYNC_ID_LENGTH)
         if (id.isBlank()) {
-            removePeerTasks(peerId, recordAborted = true)
+            removePeerTasks(peerId)
             peerTx.remove(peerId)
         } else {
             removeTask("$peerId|$id")
@@ -344,12 +393,13 @@ object LanSyncAssembler {
         }
     }
 
-    /** 断连/停通道时清空全部在途事务、设备历史与中止记录（对端重启通道后重新同步基线）。 */
+    /** 断连/停通道时清空全部在途事务、设备历史与中止/防重放记录（对端重启通道后重新同步基线）。 */
     @Synchronized
     fun clear() {
         tasks.clear()
         peerTx.clear()
         abortedSyncIds.clear()
+        seenSyncs.clear()
     }
 
     /** 当前在途事务数（诊断/单测用）。 */

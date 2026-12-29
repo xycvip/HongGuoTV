@@ -116,6 +116,56 @@ class ApkBackupPolicyTest {
         assertFalse("缺少 classes.dex 的 APK 不得通过", check(minimalApk(includeDex = false)))
     }
 
+    @Test fun zip64IsRejectedAndV2SigningBlockStructureIsValidated() {
+        val base = minimalApk(includeSignature = false)
+        var eocd = -1
+        for (i in base.size - 22 downTo 0) {
+            if (base[i] == 0x50.toByte() && base[i + 1] == 0x4B.toByte() &&
+                base[i + 2] == 0x05.toByte() && base[i + 3] == 0x06.toByte()) { eocd = i; break }
+        }
+        assertTrue(eocd > 0)
+        fun u32(buf: ByteArray, off: Int): Int =
+            (buf[off].toInt() and 0xFF) or ((buf[off + 1].toInt() and 0xFF) shl 8) or
+                ((buf[off + 2].toInt() and 0xFF) shl 16) or ((buf[off + 3].toInt() and 0xFF) shl 24)
+        fun putU32(buf: ByteArray, off: Int, value: Int) {
+            buf[off] = (value and 0xFF).toByte()
+            buf[off + 1] = ((value ushr 8) and 0xFF).toByte()
+            buf[off + 2] = ((value ushr 16) and 0xFF).toByte()
+            buf[off + 3] = ((value ushr 24) and 0xFF).toByte()
+        }
+        fun putU64(buf: ByteArray, off: Int, value: Long) {
+            putU32(buf, off, value.toInt())
+            putU32(buf, off + 4, (value ushr 32).toInt())
+        }
+        val cdOffset = u32(base, eocd + 16)
+
+        fun withSigningBlock(pairId: Int): ByteArray {
+            val value = ByteArray(8) { 0x11 }
+            val pairs = ByteArray(12 + value.size)
+            putU64(pairs, 0, (4L + value.size))
+            putU32(pairs, 8, pairId)
+            System.arraycopy(value, 0, pairs, 12, value.size)
+            val footerSize = 8L + pairs.size + 16L
+            val block = ByteArray(8 + pairs.size + 8 + 16)
+            putU64(block, 0, footerSize)
+            System.arraycopy(pairs, 0, block, 8, pairs.size)
+            putU64(block, 8 + pairs.size, footerSize)
+            "APK Sig Block 42".toByteArray(Charsets.US_ASCII).copyInto(block, 16 + pairs.size)
+            val out = base.copyOf(base.size + block.size)
+            System.arraycopy(base, cdOffset, out, cdOffset + block.size, base.size - cdOffset)
+            System.arraycopy(block, 0, out, cdOffset, block.size)
+            val newEocd = eocd + block.size
+            putU32(out, newEocd + 16, cdOffset + block.size)
+            return out
+        }
+
+        assertTrue("v2 签名块结构合法的 APK 应通过", check(withSigningBlock(0x7109871a)))
+        assertFalse("只有非签名 ID 的伪造签名块不得通过", check(withSigningBlock(0x42726577)))
+        val zip64 = base.copyOf()
+        putU32(zip64, eocd + 8, 0xFFFF)
+        assertFalse("ZIP64 哨兵必须明确拒绝", check(zip64))
+    }
+
     @Test fun pendingRestoreManifestReportsWriteFailureAndRoundTripsIdempotently() {
         val dir = File(System.getProperty("java.io.tmpdir"), "apk-manifest-test-${System.nanoTime()}")
         assertTrue(dir.mkdirs())
@@ -136,6 +186,107 @@ class ApkBackupPolicyTest {
             dir.listFiles()?.forEach { it.delete() }
             dir.delete()
         }
+    }
+
+    @Test fun manifestAtomicReplaceProtectsOldManifestAndSurvivesInterruption() {
+        val dir = File(System.getProperty("java.io.tmpdir"), "apk-manifest-atomic-${System.nanoTime()}")
+        assertTrue(dir.mkdirs())
+        try {
+            val manifest = File(dir, "pending_restore_names.txt")
+            val tmp = File(dir, "pending_restore_names.txt.tmp")
+            val names = setOf("HongGuoTV-update.a1.old")
+            assertTrue(ApkBackupPolicy.writePendingRestoreManifest(manifest, names))
+            assertEquals(ApkBackupPolicy.ManifestRead.Ok(names), ApkBackupPolicy.readPendingRestoreManifest(manifest))
+
+            // 断电残留临时文件：下次写入前清理，不影响既有清单。
+            tmp.writeText("partial-corrupted-content")
+            assertTrue(ApkBackupPolicy.writePendingRestoreManifest(manifest, names + "HongGuoTV-update.b2.restore"))
+            assertFalse(tmp.exists())
+            assertEquals(ApkBackupPolicy.ManifestRead.Ok(names + "HongGuoTV-update.b2.restore"),
+                ApkBackupPolicy.readPendingRestoreManifest(manifest))
+
+            // 目标为目录（rename 必然失败）：绝不能走 writeText 覆盖旧清单路径。
+            val blocked = File(dir, "blocked-as-dir")
+            assertTrue(blocked.mkdirs())
+            val beforeFailure = manifest.readBytes()
+            assertFalse(ApkBackupPolicy.writePendingRestoreManifest(blocked, setOf("HongGuoTV-update.evil.old")))
+            assertTrue("清单写入失败不得破坏已有恢复记录", beforeFailure.contentEquals(manifest.readBytes()))
+            assertFalse(tmp.exists())
+
+            // 重复写入幂等。
+            assertTrue(ApkBackupPolicy.writePendingRestoreManifest(manifest, names + "HongGuoTV-update.b2.restore"))
+            assertEquals(ApkBackupPolicy.ManifestRead.Ok(names + "HongGuoTV-update.b2.restore"),
+                ApkBackupPolicy.readPendingRestoreManifest(manifest))
+        } finally {
+            dir.listFiles()?.forEach { it.delete() }
+            dir.delete()
+        }
+    }
+
+    @Test fun corruptOrTruncatedManifestKeepsBackupProtection() {
+        val dir = File(System.getProperty("java.io.tmpdir"), "apk-manifest-corrupt-${System.nanoTime()}")
+        assertTrue(dir.mkdirs())
+        try {
+            val manifest = File(dir, "pending_restore_names.txt")
+            assertEquals(ApkBackupPolicy.ManifestRead.Missing, ApkBackupPolicy.readPendingRestoreManifest(manifest))
+            val names = setOf("HongGuoTV-update.a1.old")
+            assertTrue(ApkBackupPolicy.writePendingRestoreManifest(manifest, names))
+            val valid = manifest.readText()
+
+            // 内容被篡改（CRC 不符）。
+            manifest.writeText(valid.replace("a1", "a2"))
+            assertEquals("校验不符必须视为损坏，保持备份保护", ApkBackupPolicy.ManifestRead.Corrupt,
+                ApkBackupPolicy.readPendingRestoreManifest(manifest))
+            // 断电中途截断（缺少末尾换行或只有头部）。
+            manifest.writeText(valid.dropLast(1))
+            assertEquals(ApkBackupPolicy.ManifestRead.Corrupt, ApkBackupPolicy.readPendingRestoreManifest(manifest))
+            manifest.writeText(valid.substringBefore("\n"))
+            assertEquals(ApkBackupPolicy.ManifestRead.Corrupt, ApkBackupPolicy.readPendingRestoreManifest(manifest))
+            // 旧格式清单：合法与截断。
+            manifest.writeText("HongGuoTV-update.a1.old\n")
+            assertEquals(ApkBackupPolicy.ManifestRead.Ok(names), ApkBackupPolicy.readPendingRestoreManifest(manifest))
+            manifest.writeText("HongGuoTV-update.a1.old")
+            assertEquals("旧格式无末尾换行可能是不完整写入，必须保护", ApkBackupPolicy.ManifestRead.Corrupt,
+                ApkBackupPolicy.readPendingRestoreManifest(manifest))
+            // 非法字符污染。
+            manifest.writeText("HongGuoTV-update.a1.old\n../escape\n")
+            assertEquals(ApkBackupPolicy.ManifestRead.Corrupt, ApkBackupPolicy.readPendingRestoreManifest(manifest))
+            assertTrue(ApkBackupPolicy.isManifestTempName("pending_restore_names.txt.tmp"))
+        } finally {
+            dir.listFiles()?.forEach { it.delete() }
+            dir.delete()
+        }
+    }
+
+    @Test fun recoveryOutcomeClosesTheLoopAcrossRestartsAndManifestFailures() {
+        assertEquals(ApkBackupPolicy.RestoreOutcome.ManifestCorruptProtect,
+            ApkBackupPolicy.recoveryOutcome(manifestCorrupt = true, hasPending = true,
+                formalValid = false, backupValid = true, restoreApplied = false, manifestPersisted = false))
+        assertEquals(ApkBackupPolicy.RestoreOutcome.Idle,
+            ApkBackupPolicy.recoveryOutcome(manifestCorrupt = false, hasPending = false,
+                formalValid = false, backupValid = false, restoreApplied = false, manifestPersisted = false))
+        // 正式副本有效：只清理冗余备份，绝不恢复覆盖。
+        assertEquals(ApkBackupPolicy.RestoreOutcome.DeleteRedundantBackup,
+            ApkBackupPolicy.recoveryOutcome(false, true, formalValid = true, backupValid = true,
+                restoreApplied = false, manifestPersisted = true))
+        // MediaStore 更新失败 / 恢复失败：保留备份并提示。
+        assertEquals(ApkBackupPolicy.RestoreOutcome.KeepAndNotify,
+            ApkBackupPolicy.recoveryOutcome(false, true, formalValid = false, backupValid = true,
+                restoreApplied = false, manifestPersisted = false))
+        assertEquals(ApkBackupPolicy.RestoreOutcome.KeepAndNotify,
+            ApkBackupPolicy.recoveryOutcome(false, true, formalValid = false, backupValid = false,
+                restoreApplied = true, manifestPersisted = true))
+        // 恢复成功且清单结算成功。
+        assertEquals(ApkBackupPolicy.RestoreOutcome.RestoreFormal,
+            ApkBackupPolicy.recoveryOutcome(false, true, formalValid = false, backupValid = true,
+                restoreApplied = true, manifestPersisted = true))
+        // 恢复成功但清单删除失败：保持保护提示；下次启动 formalValid=true，不会重复覆盖正式文件。
+        assertEquals(ApkBackupPolicy.RestoreOutcome.RestoreFormalManifestPending,
+            ApkBackupPolicy.recoveryOutcome(false, true, formalValid = false, backupValid = true,
+                restoreApplied = true, manifestPersisted = false))
+        assertEquals(ApkBackupPolicy.RestoreOutcome.DeleteRedundantBackup,
+            ApkBackupPolicy.recoveryOutcome(false, true, formalValid = true, backupValid = true,
+                restoreApplied = false, manifestPersisted = true))
     }
 
     @Test fun formalCopyInvalidityAndRepeatedRecoveryDecisions() {

@@ -434,4 +434,75 @@ class LanSyncTransactionTest {
         assertTrue("设备历史被淘汰后，其旧事务迟到分片不得复活", late is LanSyncAssembler.Result.Dropped)
         LanSyncAssembler.clear()
     }
+
+    @Test fun legacyReplayIsBlockedEvenAfter128AbortedRecordsEvicted() {
+        LanSyncAssembler.clear()
+        val chunk = JSONObject().put("favorites", JSONArray().put(JSONObject().put("id", "replay")))
+        val count = LanSyncAssembler.MAX_ABORTED_SYNC_IDS + 40
+        repeat(count) { i -> LanSyncAssembler.abort("tv-replay", "legacy-old-$i") }
+        assertEquals("精确中止集合必须有界", LanSyncAssembler.MAX_ABORTED_SYNC_IDS, LanSyncAssembler.abortedSyncCount())
+        val replayed = LanSyncAssembler.accept("tv-replay", "legacy-old-0", 2, 0, chunk, now = 1_000L)
+        assertTrue("超过 128 条中止记录后，最早旧协议事务仍不得重放", replayed is LanSyncAssembler.Result.Dropped)
+        val replayedSecond = LanSyncAssembler.accept("tv-replay", "legacy-old-0", 2, 1, chunk, now = 1_010L)
+        assertTrue("重放事务的所有分片都必须拒绝", replayedSecond is LanSyncAssembler.Result.Dropped)
+        assertEquals(0, LanSyncAssembler.pendingCount())
+        // 有界防重放不得误拦全新事务。
+        assertTrue(LanSyncAssembler.accept("tv-replay", "legacy-fresh-${java.util.UUID.randomUUID()}", 2, 0, chunk, now = 1_020L)
+            is LanSyncAssembler.Result.Progress)
+        LanSyncAssembler.clear()
+    }
+
+    @Test fun newEpochSwitchBlocksLateLegacyFragments() {
+        LanSyncAssembler.clear()
+        val chunk = JSONObject().put("favorites", JSONArray().put(JSONObject().put("id", "epoch")))
+        assertTrue(LanSyncAssembler.accept("tv-switch", "legacy-inflight", 2, 0, chunk, now = 1_000L)
+            is LanSyncAssembler.Result.Progress)
+        assertTrue("首次建立新协议基线时应清理旧协议在途事务",
+            LanSyncAssembler.accept("tv-switch", "epoch-tx", 2, 0, chunk, now = 1_010L, txEpoch = "e2", txSeq = 1L)
+                is LanSyncAssembler.Result.Progress)
+        val late = LanSyncAssembler.accept("tv-switch", "legacy-inflight", 2, 1, chunk, now = 1_020L)
+        assertTrue("旧协议事务被新 Epoch 清理后不得由迟到分片复活", late is LanSyncAssembler.Result.Dropped)
+        assertTrue(LanSyncAssembler.accept("tv-switch", "epoch-tx", 2, 1, chunk, now = 1_030L, txEpoch = "e2", txSeq = 1L)
+            is LanSyncAssembler.Result.Complete)
+        assertTrue("Epoch 切换后再次重启并清理也必须登记旧协议中止",
+            LanSyncAssembler.accept("tv-switch", "legacy-second", 2, 0, chunk, now = 1_040L) is LanSyncAssembler.Result.Progress)
+        assertTrue(LanSyncAssembler.accept("tv-switch", "epoch-tx-2", 2, 0, chunk, now = 1_050L, txEpoch = "e3", txSeq = 1L)
+            is LanSyncAssembler.Result.Progress)
+        assertTrue(LanSyncAssembler.accept("tv-switch", "legacy-second", 2, 1, chunk, now = 1_060L)
+            is LanSyncAssembler.Result.Dropped)
+        LanSyncAssembler.clear()
+    }
+
+    @Test fun alternatingPeersReconnectEvictionAndCompletedReplayStayClosed() {
+        LanSyncAssembler.clear()
+        val chunk = JSONObject().put("favorites", JSONArray().put(JSONObject().put("id", "loop")))
+        // 多设备交替发送（旧协议 + 新协议混合）。
+        repeat(6) { i ->
+            val peer = "alt-$i"
+            assertTrue(LanSyncAssembler.accept(peer, "alt-old-$i", 2, 0, chunk, now = 1_000L + i) is LanSyncAssembler.Result.Progress)
+            assertTrue(LanSyncAssembler.accept(peer, "alt-new-$i", 2, 0, chunk,
+                now = 1_100L + i, txEpoch = "e-$i", txSeq = 1L) is LanSyncAssembler.Result.Progress)
+            assertTrue("新 Epoch 建立必须中止同设备旧协议事务",
+                LanSyncAssembler.accept(peer, "alt-old-$i", 2, 1, chunk, now = 1_200L + i) is LanSyncAssembler.Result.Dropped)
+        }
+        // 断连重连（abort(peer, "")）清理全量事务与历史，旧事务不得复活。
+        LanSyncAssembler.abort("alt-0", "")
+        assertTrue(LanSyncAssembler.accept("alt-0", "alt-new-0", 2, 1, chunk,
+            now = 1_300L, txEpoch = "e-0", txSeq = 1L) is LanSyncAssembler.Result.Dropped)
+        assertTrue(LanSyncAssembler.accept("alt-0", "after-reconnect", 2, 0, chunk,
+            now = 1_310L, txEpoch = "e-0-new", txSeq = 1L) is LanSyncAssembler.Result.Progress)
+        // 设备历史容量淘汰后，旧协议迟到分片仍被防重放位图挡住。
+        repeat(LanSyncAssembler.MAX_PEER_TX_HISTORY + 4) { i ->
+            LanSyncAssembler.accept("filler-$i", "filler-$i", 2, 0, chunk,
+                now = 2_000L + i, txEpoch = "ef-$i", txSeq = 1L)
+        }
+        assertTrue(LanSyncAssembler.accept("alt-1", "alt-old-1", 2, 1, chunk, now = 3_000L)
+            is LanSyncAssembler.Result.Dropped)
+        // 完成后重放：既不能复活，也不能把正式结果重复提交。
+        assertTrue(LanSyncAssembler.accept("done-peer", "done-tx", 2, 0, chunk, now = 3_100L) is LanSyncAssembler.Result.Progress)
+        assertTrue(LanSyncAssembler.accept("done-peer", "done-tx", 2, 1, chunk, now = 3_110L) is LanSyncAssembler.Result.Complete)
+        assertTrue(LanSyncAssembler.accept("done-peer", "done-tx", 2, 0, chunk, now = 3_120L) is LanSyncAssembler.Result.Dropped)
+        assertTrue(LanSyncAssembler.accept("done-peer", "done-tx", 2, 1, chunk, now = 3_130L) is LanSyncAssembler.Result.Dropped)
+        LanSyncAssembler.clear()
+    }
 }
