@@ -111,6 +111,12 @@ class LanNode(
     /** 握手频率表的所有读写统一由本锁保护，禁止不同锁保护同一 HashMap。 */
     private val handshakeRateLock = Any()
     private val handshakeRate = HashMap<String, LongArray>()
+    /**
+     * 主表被已满额来源占满时的有界溢出准入表（ip → 首次准入的单调毫秒）。
+     * 不为新来源腾出主表槽位，因此绝不会重置活跃攻击 IP 的限流计数；
+     * 同时保证正常设备在极端占表情况下仍可在窗口内完成一次握手与配对。
+     */
+    private val handshakeOverflow = HashMap<String, Long>()
 
     /** 单调时钟毫秒，仅用于握手频率窗口与背压计时，不参与任何协议判定。 */
     private fun monotonicMs(): Long = System.nanoTime() / 1_000_000L
@@ -118,19 +124,27 @@ class LanNode(
     /**
      * 单个来源 IP 在频率窗口内允许的握手尝试次数；超限的新连接直接关闭。
      * 容量满时先淘汰过期记录，再淘汰最久未使用且未达上限的记录；
-     * 绝不 clear 整张表，避免持续连接来源通过挤爆表来绕过自身限流。
+     * 若主表全部是已满额活跃来源，则走独立的有界溢出准入，绝不 clear 整表或重置攻击来源计数。
      */
     internal fun allowHandshakeFrom(ip: String, now: Long): Boolean = synchronized(handshakeRateLock) {
         handshakeRate.entries.removeAll { now - it.value[1] > HANDSHAKE_RATE_WINDOW_MS }
+        handshakeOverflow.entries.removeAll { now - it.value > HANDSHAKE_RATE_WINDOW_MS }
         val bucket = handshakeRate[ip]
         if (bucket == null) {
+            if (ip in handshakeOverflow) return@synchronized true
             if (handshakeRate.size >= MAX_HANDSHAKE_RATE_IPS) {
-                // 只淘汰窗口内最久未使用且计数未满的条目；若全部是已满额活跃来源，则拒绝新来源。
+                // 只淘汰窗口内最久未使用且计数未满的条目；满额活跃来源计数绝不重置。
                 val victim = handshakeRate.entries
                     .filter { it.value[0] < MAX_HANDSHAKES_PER_IP_PER_WINDOW }
                     .minByOrNull { it.value[1] }
-                    ?: return@synchronized false
-                handshakeRate.remove(victim.key)
+                if (victim != null) {
+                    handshakeRate.remove(victim.key)
+                } else {
+                    // 主表全为已满额来源：通过有界溢出额度放行新来源一次，不删除任何主表条目。
+                    if (handshakeOverflow.size >= MAX_HANDSHAKE_OVERFLOW_IPS) return@synchronized false
+                    handshakeOverflow[ip] = now
+                    return@synchronized true
+                }
             }
             handshakeRate[ip] = longArrayOf(1L, now)
             return@synchronized true
@@ -139,6 +153,15 @@ class LanNode(
         bucket[0] += 1
         bucket[1] = now
         return@synchronized true
+    }
+
+    /** 仅对已完成加密/配对认证的来源解除限流表占用；重连仍受单 IP 窗口次数约束。 */
+    internal fun onSessionEstablished(ip: String) {
+        if (ip.isBlank()) return
+        synchronized(handshakeRateLock) {
+            handshakeRate.remove(ip)
+            handshakeOverflow.remove(ip)
+        }
     }
 
     val tcpPort: Int get() = listener.localPort
@@ -434,7 +457,10 @@ class LanNode(
         runCatching { listener.close() }
         peers.values.forEach { it.close() }
         peers.clear()
-        synchronized(handshakeRateLock) { handshakeRate.clear() }
+        synchronized(handshakeRateLock) {
+            handshakeRate.clear()
+            handshakeOverflow.clear()
+        }
         if (Thread.currentThread() != acceptThread) runCatching { acceptThread.join(500L) }
         if (Thread.currentThread() != tickThread) runCatching { tickThread.join(500L) }
     }
@@ -742,6 +768,7 @@ class LanNode(
                 recvPrefix = LanCrypto.unhex(nonceC)!!.copyOf(4),
             )
             if (freshPair) onPairResult(true, peer, secret)
+            onSessionEstablished(session.socket.inetAddress.hostAddress.orEmpty())
             true
         } catch (_: Exception) {
             false
@@ -892,6 +919,11 @@ class LanNode(
         handshakeRate[ip]?.get(0) ?: 0L
     }
 
+    /** 供单测/诊断读取主表满载时的有界溢出准入来源数。 */
+    internal fun handshakeOverflowCount(): Int = synchronized(handshakeRateLock) {
+        handshakeOverflow.size
+    }
+
     companion object {
         private const val MAX_PIN_FAILURES = 8
         /** 入站并发握手上限；无等待队列，超限立即拒绝并关闭连接。 */
@@ -903,6 +935,8 @@ class LanNode(
         const val HANDSHAKE_RATE_WINDOW_MS = 10_000L
         /** 握手频率表最多保留的来源 IP 数量，超出时按过期/LRU 淘汰。 */
         const val MAX_HANDSHAKE_RATE_IPS = 64
+        /** 主表被满额活跃来源占满时，一个窗口内允许的有界溢出准入来源数。 */
+        const val MAX_HANDSHAKE_OVERFLOW_IPS = 16
         /** 单写线程的有界任务队列长度。 */
         const val MAX_WRITE_TASKS = 64
         /** 待发送队列的总字节上限（防止大文件分片无限堆积 ByteArray）。 */

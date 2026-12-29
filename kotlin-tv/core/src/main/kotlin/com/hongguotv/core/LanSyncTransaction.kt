@@ -117,10 +117,14 @@ object LanSyncAssembler {
     }
 
     private data class IncomingSync(
+        val peerId: String,
+        val syncId: String,
         val total: Int,
         val parts: Array<JSONObject?>,
         var bytes: Int,
         var updatedAt: Long,
+        /** 是否携带 Epoch + 单调序号的新协议事务；旧协议占槽时不得挤掉新协议事务。 */
+        val sequenced: Boolean,
     )
 
     /** 每台设备的当前 epoch、已知历史 epoch 集合与各 epoch 已见最大单调序号。 */
@@ -154,13 +158,37 @@ object LanSyncAssembler {
         }
     }
 
+    /** 统一移除在途事务：无论因超时、容量淘汰、新事务替换还是完成，都登记该 syncId 防迟到分片复活。 */
+    private fun removeTask(key: String): IncomingSync? {
+        val removed = tasks.remove(key) ?: return null
+        rememberAborted(removed.peerId, removed.syncId)
+        return removed
+    }
+
     private fun removePeerTasks(peerId: String, recordAborted: Boolean = false) {
         val prefix = "$peerId|"
         val stale = tasks.keys.filter { it.startsWith(prefix) }
         for (key in stale) {
-            if (recordAborted) rememberAborted(peerId, key.substringAfter(prefix))
-            tasks.remove(key)
+            if (recordAborted) removeTask(key) else tasks.remove(key)
         }
+    }
+
+    /**
+     * 单设备同时组装的事务数不得超过 [MAX_INCOMING_SYNCS_PER_PEER]，新旧协议一视同仁。
+     * 达到上限时淘汰该设备最旧任务并登记中止，保证新事务不会被旧半包饿死；
+     * 若槽位中存在新协议事务，旧协议（无 Epoch/序号）事务不得通过发起新半包把新协议挤掉。
+     */
+    private fun enforcePerPeerLimit(
+        peerId: String,
+        peerPrefix: String,
+        sequenced: Boolean,
+    ): Boolean {
+        val mine = tasks.entries.filter { it.key.startsWith(peerPrefix) }
+        if (mine.size < MAX_INCOMING_SYNCS_PER_PEER) return true
+        if (!sequenced && mine.any { it.value.sequenced }) return false
+        val victim = mine.minByOrNull { it.value.updatedAt } ?: return false
+        removeTask(victim.key)
+        return true
     }
 
     private fun trimKnownEpochs(history: PeerTxHistory) {
@@ -178,14 +206,17 @@ object LanSyncAssembler {
             .map { it.key }
         for (peerId in idle) {
             peerTx.remove(peerId)
-            removePeerTasks(peerId)
+            // 空闲回收后设备 Epoch 基线已不存在，必须把其旧事务登记为中止，防迟到分片重建基线复活。
+            removePeerTasks(peerId, recordAborted = true)
         }
     }
 
     /**
      * 收一片并维护事务状态：
-     * - 同 peer 出现更高 [txSeq] 或新 [txEpoch] 时清理其旧在途事务，迟到的旧事务分片直接丢弃；
-     * - 旧端不带序号的帧仍按 syncId 独立组装，保持向后兼容；
+ * - 同 peer 出现更高 [txSeq] 或新 [txEpoch] 时清理其旧在途事务，迟到的旧事务分片直接丢弃；
+ * - 单设备同时在途事务受 [MAX_INCOMING_SYNCS_PER_PEER] 约束，新旧协议一视同仁；
+ * - 旧端不带序号的帧仍按 syncId 独立组装，保持向后兼容；
+ * - 因超时、容量/字节淘汰、历史回收、中止或完成而移除的事务都会登记中止，迟到分片无法复活；
      * - 只有全部分片到齐且合并成功才返回 [Result.Complete]，否则绝不提交半包；
      * - 重复分片不重复累计字节数。
      *
@@ -206,14 +237,16 @@ object LanSyncAssembler {
         if (id.isBlank() || total !in 1..MAX_SYNC_PARTS || seq !in 0 until total) return Result.Dropped
         val size = chunk.toString().toByteArray(Charsets.UTF_8).size
         if (size > LanProtocol.MAX_JSON_BYTES) return Result.Dropped
-        tasks.entries.removeAll { now - it.value.updatedAt > SYNC_ASSEMBLY_TTL_MS }
+        val sequenced = txEpoch.isNotBlank() && txSeq >= 0L
+        // TTL 过期的在途任务必须登记中止，否则旧协议迟到分片可重建同一 syncId 并永久占槽。
+        tasks.keys.filter { now - tasks.getValue(it).updatedAt > SYNC_ASSEMBLY_TTL_MS }.forEach { removeTask(it) }
         evictIdleHistories(now)
 
         val key = "$peerId|$id"
         val peerPrefix = "$peerId|"
         if (key in abortedSyncIds) return Result.Dropped
         val existing = tasks[key]
-        if (txEpoch.isNotBlank() && txSeq >= 0L) {
+        if (sequenced) {
             val history = peerTx[peerId]
             when {
                 history == null -> {
@@ -221,7 +254,7 @@ object LanSyncAssembler {
                     while (peerTx.size >= MAX_PEER_TX_HISTORY) {
                         val oldest = peerTx.entries.iterator().next().key
                         peerTx.remove(oldest)
-                        removePeerTasks(oldest)
+                        removePeerTasks(oldest, recordAborted = true)
                     }
                     // 首次收到该设备的事务：清理旧端无序号残留，建立单调基线。
                     removePeerTasks(peerId)
@@ -253,40 +286,43 @@ object LanSyncAssembler {
                     }
                     if (txSeq > lastSeq) {
                         // 同一发送实例序号递增：清理该设备旧在途事务，避免新旧半包混装。
-                        tasks.keys.filter { it.startsWith(peerPrefix) && it != key }.forEach { tasks.remove(it) }
+                        tasks.keys.filter { it.startsWith(peerPrefix) && it != key }.forEach { removeTask(it) }
                         history.seqs[txEpoch] = txSeq
                     }
                 }
             }
         }
         // 同一 syncId 被声明成不同分片总数：旧组装作废。
-        if (existing != null && existing.total != total) tasks.remove(key)
+        if (existing != null && existing.total != total) removeTask(key)
         var entry = tasks[key]
         if (entry == null) {
             if (tasks.size >= MAX_INCOMING_SYNCS) {
-                tasks.entries.minByOrNull { it.value.updatedAt }?.key?.let { tasks.remove(it) }
+                tasks.entries.minByOrNull { it.value.updatedAt }?.key?.let { removeTask(it) }
             }
             var totalBytes = tasks.values.sumOf { it.bytes.toLong() }
             if (totalBytes + size > MAX_INCOMING_SYNC_TOTAL_BYTES) {
                 val oldestFirst = tasks.entries.sortedBy { it.value.updatedAt }
                 for ((oldKey, oldEntry) in oldestFirst) {
                     if (totalBytes + size <= MAX_INCOMING_SYNC_TOTAL_BYTES) break
-                    if (tasks.remove(oldKey) != null) totalBytes -= oldEntry.bytes.toLong()
+                    if (removeTask(oldKey) != null) totalBytes -= oldEntry.bytes.toLong()
                 }
                 if (totalBytes + size > MAX_INCOMING_SYNC_TOTAL_BYTES) return Result.Dropped
             }
-            entry = IncomingSync(total, arrayOfNulls(total), 0, now).also { tasks[key] = it }
+            // 单设备并发限制对带序号的新协议与无序号的旧协议同样生效。
+            if (!enforcePerPeerLimit(peerId, peerPrefix, sequenced)) return Result.Dropped
+            entry = IncomingSync(peerId, id, total, arrayOfNulls(total), 0, now, sequenced)
+                .also { tasks[key] = it }
         }
         val active = entry
         if (active.parts[seq] == null) active.bytes += size
         if (active.bytes > MAX_SYNC_ASSEMBLY_BYTES) {
-            tasks.remove(key)
+            removeTask(key)
             return Result.Dropped
         }
         active.parts[seq] = chunk
         active.updatedAt = now
         if (!active.parts.all { it != null }) return Result.Progress
-        tasks.remove(key)
+        removeTask(key)
         val merged = runCatching { LanSyncChunker.merge(active.parts.filterNotNull()) }.getOrNull()
             ?: return Result.Dropped
         return Result.Complete(merged)
@@ -303,7 +339,7 @@ object LanSyncAssembler {
             removePeerTasks(peerId, recordAborted = true)
             peerTx.remove(peerId)
         } else {
-            tasks.remove("$peerId|$id")
+            removeTask("$peerId|$id")
             rememberAborted(peerId, id)
         }
     }

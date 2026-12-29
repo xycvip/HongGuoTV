@@ -337,4 +337,101 @@ class LanSyncTransactionTest {
         assertEquals(0, LanSyncAssembler.pendingCount())
         LanSyncAssembler.clear()
     }
+
+    @Test fun perPeerLimitIsEnforcedForBothSequencedAndLegacyTransactions() {
+        LanSyncAssembler.clear()
+        val chunk = JSONObject().put("favorites", JSONArray().put(JSONObject().put("id", "x")))
+        // 新协议：连续发起更高序号事务时，单设备在途数始终受上限约束且旧事务被清理。
+        repeat(LanSyncAssembler.MAX_INCOMING_SYNCS_PER_PEER + 2) { i ->
+            val res = LanSyncAssembler.accept(
+                "tv-limit-new", "seq-tx-$i", 2, 0, chunk,
+                now = 1_000L + i, txEpoch = "e1", txSeq = 1L + i.toLong(),
+            )
+            assertTrue(res is LanSyncAssembler.Result.Progress)
+            assertTrue("单设备新协议并发不得超过上限", LanSyncAssembler.pendingCount() <= LanSyncAssembler.MAX_INCOMING_SYNCS_PER_PEER)
+        }
+        val revived = LanSyncAssembler.accept(
+            "tv-limit-new", "seq-tx-0", 2, 1, chunk,
+            now = 1_100L, txEpoch = "e1", txSeq = 1L,
+        )
+        assertTrue("被新序号或单设备上限淘汰的事务不得被迟到分片复活", revived is LanSyncAssembler.Result.Dropped)
+
+        // 旧协议（无 Epoch/序号）同样受单设备并发上限约束。
+        LanSyncAssembler.clear()
+        repeat(LanSyncAssembler.MAX_INCOMING_SYNCS_PER_PEER + 2) { i ->
+            val res = LanSyncAssembler.accept("tv-limit-old", "legacy-$i", 2, 0, chunk, now = 2_000L + i)
+            assertTrue(res is LanSyncAssembler.Result.Progress)
+            assertTrue("单设备旧协议并发不得超过上限", LanSyncAssembler.pendingCount() <= LanSyncAssembler.MAX_INCOMING_SYNCS_PER_PEER)
+        }
+        val oldRevived = LanSyncAssembler.accept("tv-limit-old", "legacy-0", 2, 1, chunk, now = 2_100L)
+        assertTrue("旧协议被淘汰事务的迟到分片不得复活", oldRevived is LanSyncAssembler.Result.Dropped)
+        LanSyncAssembler.clear()
+    }
+
+    @Test fun legacyFloodCannotStarveSequencedTransaction() {
+        LanSyncAssembler.clear()
+        val chunk = JSONObject().put("favorites", JSONArray().put(JSONObject().put("id", "x")))
+        // 旧协议先占满全部槽位，新协议合法事务仍能进入并淘汰旧半包。
+        repeat(LanSyncAssembler.MAX_INCOMING_SYNCS_PER_PEER) { i ->
+            LanSyncAssembler.accept("tv-mix", "legacy-fill-$i", 2, 0, chunk, now = 1_000L + i)
+        }
+        val sequenced = LanSyncAssembler.accept(
+            "tv-mix", "fresh-seq", 2, 0, chunk, now = 1_100L, txEpoch = "e2", txSeq = 1L,
+        )
+        assertTrue("旧协议占槽不得阻止新协议建立基线", sequenced is LanSyncAssembler.Result.Progress)
+        assertEquals(1, LanSyncAssembler.pendingCount())
+        // 新协议 + 一个旧协议已占满 2 个槽位时，新的旧协议半包不得挤掉新协议事务。
+        assertTrue(LanSyncAssembler.accept("tv-mix", "legacy-one", 2, 0, chunk, now = 1_120L) is LanSyncAssembler.Result.Progress)
+        val flood = LanSyncAssembler.accept("tv-mix", "legacy-flood", 2, 0, chunk, now = 1_150L)
+        assertTrue("旧协议恶意占槽不得挤掉新协议事务", flood is LanSyncAssembler.Result.Dropped)
+        val complete = LanSyncAssembler.accept(
+            "tv-mix", "fresh-seq", 2, 1, chunk, now = 1_200L, txEpoch = "e2", txSeq = 1L,
+        )
+        assertTrue(complete is LanSyncAssembler.Result.Complete)
+        LanSyncAssembler.clear()
+    }
+
+    @Test fun globalCapacityEvictionDoesNotAllowLateChunkRevival() {
+        LanSyncAssembler.clear()
+        val chunk = JSONObject().put("favorites", JSONArray().put(JSONObject().put("id", "x")))
+        // 用旧协议填满全局在途上限，确保没有 Epoch/序号基线兜底。
+        repeat(LanSyncAssembler.MAX_INCOMING_SYNCS) { i ->
+            assertTrue(LanSyncAssembler.accept("peer-$i", "cap-$i", 2, 0, chunk, now = 1_000L + i) is LanSyncAssembler.Result.Progress)
+        }
+        assertTrue(LanSyncAssembler.accept("peer-new", "cap-new", 2, 0, chunk, now = 2_000L) is LanSyncAssembler.Result.Progress)
+        assertEquals(LanSyncAssembler.MAX_INCOMING_SYNCS, LanSyncAssembler.pendingCount())
+        val late = LanSyncAssembler.accept("peer-0", "cap-0", 2, 1, chunk, now = 2_100L)
+        assertTrue("全局容量淘汰的事务不得被迟到分片复活", late is LanSyncAssembler.Result.Dropped)
+        LanSyncAssembler.clear()
+    }
+
+    @Test fun ttlAndIdleEvictionDoNotAllowLateChunkRevival() {
+        LanSyncAssembler.clear()
+        val chunk = JSONObject().put("favorites", JSONArray().put(JSONObject().put("id", "x")))
+        // 旧协议 TTL 过期后的迟到分片不得重建半包。
+        LanSyncAssembler.accept("tv-ttl-old", "old-ttl", 2, 0, chunk, now = 1_000L)
+        val expired = 1_000L + LanSyncAssembler.SYNC_ASSEMBLY_TTL_MS + 1L
+        val late = LanSyncAssembler.accept("tv-ttl-old", "old-ttl", 2, 1, chunk, now = expired)
+        assertTrue("TTL 淘汰后的旧协议迟到分片不得复活", late is LanSyncAssembler.Result.Dropped)
+        assertEquals(0, LanSyncAssembler.pendingCount())
+
+        // 设备历史空闲回收后，同 syncId 的迟到分片不得重建基线。
+        LanSyncAssembler.accept("tv-idle-old", "idle-tx", 2, 0, chunk, now = 1_000L, txEpoch = "e1", txSeq = 1L)
+        val afterIdle = 1_000L + LanSyncAssembler.PEER_TX_IDLE_TTL_MS + 1L
+        val lateAfterIdle = LanSyncAssembler.accept("tv-idle-old", "idle-tx", 2, 1, chunk, now = afterIdle, txEpoch = "e1", txSeq = 1L)
+        assertTrue("空闲历史回收后的迟到分片不得复活", lateAfterIdle is LanSyncAssembler.Result.Dropped)
+        LanSyncAssembler.clear()
+    }
+
+    @Test fun peerHistoryEvictionDoesNotAllowOldTransactionRevival() {
+        LanSyncAssembler.clear()
+        val chunk = JSONObject().put("favorites", JSONArray().put(JSONObject().put("id", "x")))
+        LanSyncAssembler.accept("device-0", "evicted-peer-tx", 2, 0, chunk, now = 1_000L, txEpoch = "epoch-0", txSeq = 1L)
+        repeat(LanSyncAssembler.MAX_PEER_TX_HISTORY + 5) { i ->
+            LanSyncAssembler.accept("other-$i", "other-tx-$i", 2, 0, chunk, now = 1_100L + i, txEpoch = "e-$i", txSeq = 1L)
+        }
+        val late = LanSyncAssembler.accept("device-0", "evicted-peer-tx", 2, 1, chunk, now = 2_000L, txEpoch = "epoch-0", txSeq = 1L)
+        assertTrue("设备历史被淘汰后，其旧事务迟到分片不得复活", late is LanSyncAssembler.Result.Dropped)
+        LanSyncAssembler.clear()
+    }
 }

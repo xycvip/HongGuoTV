@@ -1187,45 +1187,60 @@ object AdbConsole {
         val dir = normalizeRemoteDir(remoteDir)
         val target = runCatching { joinRemote(dir, sanitizeName(local.name)) }
             .getOrElse { return Result.failure(it) }
-        val localSize = local.length()
-        val localSha = if (local.isFile && localSize > 0L) LanProtocol.sha256Hex(local) else ""
+        val localContent = AdbUploadPolicy.localContent(local)
+            ?: return Result.failure(java.io.IOException("文件不存在或为空"))
+        // 断线后先查远端真实状态：只有内容哈希与本地一致才算已生效；
+        // 远端不存在才允许有限重试一次；内容不一致或哈希命令不可用一律报告结果未知。
+        val checkRemote: (Kadb) -> AdbUploadPolicy.ContentCheck = { s ->
+            val size = remoteSize(s, target)
+            val hash = if (size >= 0L) remoteHash(s, target) else null
+            AdbUploadPolicy.verifyContent(localContent, size, hash)
+        }
         return AdbLink.bridge(
             "上传文件失败",
             retryClass = AdbRetryPolicy.Idempotency.NON_IDEMPOTENT,
-            // 断线后先查远端真实状态：只有 SHA-256 内容与本地一致才算已生效；
-            // 远端不存在才允许有限重试一次，大小相同但内容不同或哈希不可用一律报告结果未知。
             verify = { s ->
-                val size = remoteSize(s, target)
-                val sha = if (size >= 0L) remoteSha256(s, target) else null
-                when (AdbUploadPolicy.verifyContent(localSize, localSha, size, sha)) {
-                    is AdbRetryPolicy.Verification.Applied<*> -> AdbRetryPolicy.Verification.Applied(target)
-                    AdbRetryPolicy.Verification.NotApplied -> AdbRetryPolicy.Verification.NotApplied
-                    else -> AdbRetryPolicy.Verification.Unknown
+                when (checkRemote(s)) {
+                    AdbUploadPolicy.ContentCheck.Verified -> AdbRetryPolicy.Verification.Applied(target)
+                    AdbUploadPolicy.ContentCheck.NotApplied -> AdbRetryPolicy.Verification.NotApplied
+                    AdbUploadPolicy.ContentCheck.Mismatch, AdbUploadPolicy.ContentCheck.Unverifiable ->
+                        AdbRetryPolicy.Verification.Unknown
                 }
             },
         ) { session ->
-            if (!local.isFile || localSize <= 0L || localSha.isBlank()) error("文件不存在或为空")
             session.shell("mkdir -p ${AdbLink.shellQuote(dir)}")
             session.push(local, target, 420, lastModifiedMs = local.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis())
-            val remoteSize = remoteSize(session, target)
-            val remoteSha = if (remoteSize >= 0L) remoteSha256(session, target) else null
-            when (AdbUploadPolicy.verifyContent(localSize, localSha, remoteSize, remoteSha)) {
-                is AdbRetryPolicy.Verification.Applied<*> -> target
-                else -> throw AdbLink.AdbOutcomeUnknownException(
-                    "上传后无法确认电视端文件内容与本地一致（远端大小=$remoteSize，" +
-                        "哈希=${remoteSha?.take(12) ?: "不可用"}）；请查看电视上的文件，勿直接重复上传。",
+            val size = remoteSize(session, target)
+            val hash = if (size >= 0L) remoteHash(session, target) else null
+            when (AdbUploadPolicy.verifyContent(localContent, size, hash)) {
+                AdbUploadPolicy.ContentCheck.Verified -> target
+                AdbUploadPolicy.ContentCheck.NotApplied -> throw AdbLink.AdbOutcomeUnknownException(
+                    "上传后电视端找不到目标文件，结果未知；请查看电视上的文件，勿直接重复上传。",
+                )
+                AdbUploadPolicy.ContentCheck.Mismatch -> throw AdbLink.AdbOutcomeUnknownException(
+                    "电视端文件内容与本地不一致（远端大小=$size，校验算法=${hash?.algorithm?.label ?: "无"}）；" +
+                        "请查看电视上的文件，勿直接重复上传。",
+                )
+                AdbUploadPolicy.ContentCheck.Unverifiable -> throw AdbLink.AdbOutcomeUnknownException(
+                    "电视端不支持可用的内容哈希命令，无法验证文件一致性（远端大小=$size）；" +
+                        "请查看电视上的文件，勿直接重复上传。",
                 )
             }
         }
     }
 
-    /** 读取远端文件 SHA-256；设备不支持 sha256sum 或命令失败时返回 null，不得据此推断上传成功。 */
-    private fun remoteSha256(session: Kadb, path: String): String? {
-        val res = runCatching {
-            session.shell("sha256sum -- ${AdbLink.shellQuote(path)} 2>/dev/null")
-        }.getOrNull() ?: return null
-        if (res.exitCode != 0) return null
-        return AdbUploadPolicy.parseSha256(res.output.orEmpty())
+    /**
+     * 按 SHA-256 → MD5 顺序尝试读取远端内容哈希，兼容老旧电视盒缺少 sha256sum 或不支持 `--` 的情况。
+     * 所有命令不可用时返回 null，绝不退化为只比较文件大小或推断上传成功。
+     */
+    private fun remoteHash(session: Kadb, path: String): AdbUploadPolicy.HashValue? {
+        val quoted = AdbLink.shellQuote(path)
+        for ((algorithm, command) in AdbUploadPolicy.remoteHashCommands(quoted)) {
+            val res = runCatching { session.shell(command) }.getOrNull() ?: continue
+            if (res.exitCode != 0) continue
+            AdbUploadPolicy.parseHash(res.output.orEmpty(), algorithm)?.let { return it }
+        }
+        return null
     }
 
     /** 把电视上某个应用的安装包（分包优先 base.apk）拉回手机并归档到 Download/红果TV/应用。 */

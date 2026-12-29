@@ -606,4 +606,64 @@ class LanNodeTest {
         }
         assertEquals("close 后频率表必须清空", 0, tv.handshakeStats().first)
     }
+
+    @Test fun fullTableOfMaxedAttackersStillAllowsBoundedNewDeviceAdmission() {
+        val tv = LanNode(loopback,
+            LanProtocol.Device("tv-rate3", "电视", LanProtocol.Role.TV, 0, "127.0.0.1"),
+            LanProtocol.Role.TV, { _, _, _ -> }, allowLoopback = true, port = 0)
+        try {
+            val base = 20_000L
+            // 64 个不同攻击来源各自用满窗口配额，占满主表。
+            repeat(LanNode.MAX_HANDSHAKE_RATE_IPS) { i ->
+                repeat(LanNode.MAX_HANDSHAKES_PER_IP_PER_WINDOW) { n ->
+                    assertTrue(tv.allowHandshakeFrom("10.20.$i.1", base + n))
+                }
+            }
+            assertEquals(LanNode.MAX_HANDSHAKE_RATE_IPS, tv.handshakeStats().first)
+            assertEquals(0, tv.handshakeOverflowCount())
+            // 正常新设备仍可通过有界溢出额度握手配对。
+            assertTrue("主表全满不得让正常设备永久无法配对", tv.allowHandshakeFrom("192.168.50.10", base + 100))
+            assertEquals("溢出准入不得删除任何主表攻击来源", LanNode.MAX_HANDSHAKE_RATE_IPS, tv.handshakeStats().first)
+            assertEquals(LanNode.MAX_HANDSHAKES_PER_IP_PER_WINDOW.toLong(), tv.handshakeAttemptsFrom("10.20.0.1"))
+            assertFalse("活跃攻击来源的计数不得被挤表重置", tv.allowHandshakeFrom("10.20.0.1", base + 101))
+            // 同一溢出来源在窗口内可完成后续握手尝试，但溢出表容量有界。
+            assertTrue(tv.allowHandshakeFrom("192.168.50.10", base + 102))
+            repeat(LanNode.MAX_HANDSHAKE_OVERFLOW_IPS - 1) { i ->
+                assertTrue(tv.allowHandshakeFrom("192.168.51.$i", base + 103))
+            }
+            assertEquals(LanNode.MAX_HANDSHAKE_OVERFLOW_IPS, tv.handshakeOverflowCount())
+            assertFalse("溢出准入同样必须有上限", tv.allowHandshakeFrom("192.168.52.1", base + 104))
+            // 窗口过期的溢出记录可回收。
+            assertTrue("窗口过期后应回收溢出记录",
+                tv.allowHandshakeFrom("192.168.52.1", base + LanNode.HANDSHAKE_RATE_WINDOW_MS + 200))
+        } finally {
+            tv.close()
+        }
+        assertEquals("close 后溢出表必须清空", 0, tv.handshakeOverflowCount())
+    }
+
+    @Test fun authenticatedSourceReleasesSlotButStillCannotBypassOwnLimit() {
+        val tv = LanNode(loopback,
+            LanProtocol.Device("tv-rate4", "电视", LanProtocol.Role.TV, 0, "127.0.0.1"),
+            LanProtocol.Role.TV, { _, _, _ -> }, allowLoopback = true, port = 0)
+        try {
+            val base = 30_000L
+            repeat(LanNode.MAX_HANDSHAKES_PER_IP_PER_WINDOW) { i ->
+                assertTrue(tv.allowHandshakeFrom("10.30.0.1", base + i))
+            }
+            repeat(LanNode.MAX_HANDSHAKE_RATE_IPS - 1) { i ->
+                assertTrue(tv.allowHandshakeFrom("10.30.1.$i", base + 100))
+            }
+            // 已认证设备释放自身槽位，后续重连仍受单 IP 配额约束。
+            tv.onSessionEstablished("10.30.1.0")
+            assertEquals(LanNode.MAX_HANDSHAKE_RATE_IPS - 1, tv.handshakeStats().first)
+            repeat(LanNode.MAX_HANDSHAKES_PER_IP_PER_WINDOW) { i ->
+                assertTrue(tv.allowHandshakeFrom("10.30.1.0", base + 200 + i))
+            }
+            assertFalse("认证后重连同样不得超过单 IP 窗口配额",
+                tv.allowHandshakeFrom("10.30.1.0", base + 250))
+        } finally {
+            tv.close()
+        }
+    }
 }
