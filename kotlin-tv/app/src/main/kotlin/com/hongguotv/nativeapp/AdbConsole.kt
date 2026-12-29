@@ -285,7 +285,7 @@ object AdbConsole {
 
     // ---------------------------------------------------------------- 设备信息
 
-    suspend fun specs(): Result<List<InfoGroup>> = AdbLink.bridge("读取设备信息失败") { session ->
+    suspend fun specs(): Result<List<InfoGroup>> = AdbLink.bridge("读取设备信息失败", timeoutMs = 45_000L) { session ->
         fun sh(cmd: String): String = session.shell(cmd).output.orEmpty().trim()
         fun prop(key: String): String = sh("getprop $key")
         val release = prop("ro.build.version.release")
@@ -354,7 +354,11 @@ object AdbConsole {
     suspend fun shell(command: String): Result<ShellOutput> {
         val cmd = command.trim()
         if (cmd.isEmpty()) return Result.failure(IllegalArgumentException("请输入要执行的命令"))
-        return AdbLink.bridge("命令执行失败", retryClass = AdbRetryPolicy.Idempotency.NON_IDEMPOTENT) { session ->
+        return AdbLink.bridge(
+            "命令执行失败",
+            retryClass = AdbRetryPolicy.Idempotency.NON_IDEMPOTENT,
+            timeoutMs = 60_000L,
+        ) { session ->
             // 终端命令可有任意副作用，断线后无法确认是否已执行，绝不自动重放。
             val res = session.shell(cmd)
             val text = buildString {
@@ -400,6 +404,7 @@ object AdbConsole {
         return AdbLink.bridge(
             "截屏失败，请检查 ADB 连接",
             retryClass = AdbRetryPolicy.Idempotency.NON_IDEMPOTENT,
+            timeoutMs = 60_000L,
         ) { session ->
             // 截屏会写入并清理电视临时文件，断线后不自动重放整段流程。
             val res = session.shell("screencap -p ${AdbLink.shellQuote(remote)}")
@@ -577,6 +582,7 @@ object AdbConsole {
             val pulled = AdbLink.bridge(
                 "拉取录屏失败",
                 retryClass = AdbRetryPolicy.Idempotency.NON_IDEMPOTENT,
+                timeoutMs = 90_000L,
             ) { session ->
                 try {
                     tmp.delete()
@@ -752,7 +758,12 @@ object AdbConsole {
         val iconFile = File(iconDir, "${iconKey(pkg)}.png")
         val tmpApk = File(iconDir, "tmp-${iconKey(pkg)}-${System.currentTimeMillis()}.apk")
         return try {
-            val pulled = AdbLink.bridge("读取应用图标失败", silent = true, lowPriority = true) { session ->
+            val pulled = AdbLink.bridge(
+                "读取应用图标失败",
+                silent = true,
+                lowPriority = true,
+                timeoutMs = 90_000L,
+            ) { session ->
                 iconRunningPkg = pkg
                 var remote = iconApkPaths[pkg].orEmpty()
                 if (remote.isBlank()) {
@@ -1063,7 +1074,7 @@ object AdbConsole {
         parseDfK(session.shell("df -k ${AdbLink.shellQuote(normalizeRemoteDir(path))}").output.orEmpty())
     }
 
-    suspend fun listFiles(path: String): Result<List<FileEntry>> = AdbLink.bridge("读取电视文件失败") { session ->
+    suspend fun listFiles(path: String): Result<List<FileEntry>> = AdbLink.bridge("读取电视文件失败", timeoutMs = 45_000L) { session ->
         val dir = normalizeRemoteDir(path)
         // toybox `stat -c` 一次取齐 类型/大小/修改时间，避免依赖 ls 的英文日期格式。
         val dirArg = AdbLink.shellQuote(dir)
@@ -1071,8 +1082,9 @@ object AdbConsole {
             "cd $dirArg || exit 3; " +
             "for f in * .[!.]*; do [ -e \"\$f\" ] || continue; " +
             "if [ -d \"\$f\" ]; then echo \"d|0|0|\$f\"; " +
-            "else s=\$(stat -c %s \"\$f\" 2>/dev/null || echo 0); t=\$(stat -c %Y \"\$f\" 2>/dev/null || echo 0); " +
-            "echo \"f|\$s|\$t|\$f\"; fi; done"
+            // 一次 stat 同时取大小与修改时间，目录文件多时少一半 fork；卡在异常挂载时仍由看门狗兜底。
+            "else info=\$(stat -c '%s %Y' \"\$f\" 2>/dev/null || echo '0 0'); " +
+            "echo \"f|\${info% *}|\${info#* }|\$f\"; fi; done"
         val res = session.shell(script)
         if (res.exitCode != 0) {
             if (res.exitCode == 2) error("目录不存在或已被移除")
@@ -1167,7 +1179,7 @@ object AdbConsole {
         pauseIconLoadingForUser()
         val app = context.applicationContext
         val tmp = File(app.cacheDir, "adb-archive/${entry.name}").also { it.parentFile?.mkdirs() }
-        return AdbLink.bridge("下载文件失败") { session ->
+        return AdbLink.bridge("下载文件失败", timeoutMs = 180_000L) { session ->
             try {
                 tmp.delete()
                 session.pull(tmp, entry.path)
@@ -1199,6 +1211,7 @@ object AdbConsole {
         return AdbLink.bridge(
             "上传文件失败",
             retryClass = AdbRetryPolicy.Idempotency.NON_IDEMPOTENT,
+            timeoutMs = 180_000L,
             verify = { s ->
                 when (checkRemote(s)) {
                     AdbUploadPolicy.ContentCheck.Verified -> AdbRetryPolicy.Verification.Applied(target)
@@ -1255,7 +1268,7 @@ object AdbConsole {
             ?.replace(Regex("[^A-Za-z0-9._-]"), "_")
         val fileName = if (safeVer != null) "$safePkg-$safeVer.apk" else "$safePkg.apk"
         val tmp = File(ctx.cacheDir, "adb-archive/$fileName").also { it.parentFile?.mkdirs() }
-        return AdbLink.bridge("下载应用安装包失败") { session ->
+        return AdbLink.bridge("下载应用安装包失败", timeoutMs = 180_000L) { session ->
             try {
                 val remote = (
                     app.apkPath.takeIf { it.isNotBlank() && it.endsWith("/base.apk") }
