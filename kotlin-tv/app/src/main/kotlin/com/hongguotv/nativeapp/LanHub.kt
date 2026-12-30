@@ -154,7 +154,8 @@ class LanHub private constructor(private val app: Context) {
     /** 仅约束后台自动同步：频繁断连重连不反复全量同步；手动点同步不受此限制。 */
     @Volatile private var lastAutoSyncAt = 0L
     /**
-     * 连接会话代次（仅主线程）：每次握手确认成功后的 onStateChanged(true) 递增。
+     * 连接会话代次（仅主线程）：在会话边界 clearTransientPeerState() 递增，
+     * onStateChanged(true) 仅在代次未同步过时触发一次连接即同步。
      * 用会话代次而非永久设备 ID 去重，保证同一台电视断联重连仍会立即同步一次，
      * 同时避免连接状态反复回调或心跳恢复造成重复全量同步。
      */
@@ -1065,8 +1066,10 @@ class LanHub private constructor(private val app: Context) {
         lastRemotePlayStateAt = 0L
         lastStateRequestAt = 0L
         lastIdleRecentKey = null
-        // 新会话边界：清掉上一会话的 3 秒同步发送节流，使断联重连后立即同步不被拦截。
+        // 新会话边界：清掉上一会话的 3 秒同步发送节流，使断联重连后立即同步不被拦截；
+        // 同时推进会话代次，使下一次握手确认能识别为新的连接会话。
         lastSyncRequestAt = 0L
+        connectionSessionEpoch++
     }
 
     /** 对端连接丢失（网络断联 / 主动断开）时清理连接态并给手机端明确提示。 */
@@ -1931,9 +1934,8 @@ class LanHub private constructor(private val app: Context) {
                 // 用会话代次去重，避免连接状态反复回调 / 心跳恢复重复全量同步；
                 // 「自动同步数据」关闭时不因连接或重连发起同步，手动同步仍可用。
                 // 60 秒定时同步仍由 syncTick + autoSyncIfDue 负责。
-                val sessionEpoch = ++connectionSessionEpoch
-                if (LanPrefs.autoSync && lastSyncedSessionEpoch != sessionEpoch) {
-                    lastSyncedSessionEpoch = sessionEpoch
+                if (LanPrefs.autoSync && lastSyncedSessionEpoch != connectionSessionEpoch) {
+                    lastSyncedSessionEpoch = connectionSessionEpoch
                     lastAutoSyncAt = System.currentTimeMillis()
                     syncNow(manual = false)
                 }
