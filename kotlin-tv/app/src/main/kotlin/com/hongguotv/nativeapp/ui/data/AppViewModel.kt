@@ -4785,10 +4785,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.value.library.reservations.firstOrNull { it.series.id == seriesId }?.series?.let { candidates += it }
         library.localReservation(seriesId)?.series?.let { candidates += it }
         candidates += fallback
-        val unique = candidates.distinctBy { it.id }
-        return unique.firstOrNull { it.episodes.isNotEmpty() }
-            ?: unique.firstOrNull { DetailReservationPolicy.hasKnownPlayableHint(it) }
-            ?: unique.first()
+        // 候选都是同一个 seriesId，不能按 id 去重（否则只保留第一个旧对象），
+        // 直接按「真实分集 > 明确在播特征 > 优先顺序首个」挑选最新可用种子。
+        return candidates.firstOrNull { it.episodes.isNotEmpty() }
+            ?: candidates.firstOrNull { DetailReservationPolicy.hasKnownPlayableHint(it) }
+            ?: candidates.first()
     }
 
     fun openDetail(series: Series) {

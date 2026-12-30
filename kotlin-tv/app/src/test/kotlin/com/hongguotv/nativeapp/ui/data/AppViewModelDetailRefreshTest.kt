@@ -216,4 +216,27 @@ class AppViewModelDetailRefreshTest {
         assertFalse(failed.reservable)
         assertTrue(failed.error.orEmpty().contains("网络异常"))
     }
+
+    @Test
+    fun `detailSeed 从同 ID 候选中优先挑选真实分集或在播特征而非第一个旧对象`() {
+        val model = vm!!
+        waitUntil { model.library.isLoaded }
+        val stale = Series(id = "9004", title = "预约测试剧", badge = "10万人预约")
+        // 当前详情先缓存空分集，使其位于候选最前，模拟旧的空 Detail 对象。
+        model.openDetail(stale)
+        waitUntil { !model.state.value.detail.loading && model.state.value.detail.detail != null }
+        assertTrue(model.detailSeed(stale.id, stale).episodes.isEmpty())
+
+        val withEpisodes = Series(id = "9004", title = "预约测试剧", episodes = listOf("10001", "10002"))
+        model.library.toggle(withEpisodes)
+        assertEquals("应选中后面带真实分集的候选", listOf("10001", "10002"), model.detailSeed(stale.id, stale).episodes)
+
+        // 无分集时也应优先挑选带明确在播特征的候选，而不是停在第一个待上线旧对象。
+        val withHint = Series(id = "9004", title = "预约测试剧", badge = "更新至20集")
+        model.library.toggle(withEpisodes)
+        model.library.toggle(withHint)
+        assertEquals("应选中带在播特征的候选", "更新至20集", model.detailSeed(stale.id, stale).badge)
+        // 还原收藏，避免残留 favorites 触发后续测试的初始化详情预取。
+        model.library.toggle(withHint)
+    }
 }
