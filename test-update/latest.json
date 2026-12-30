@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "0e311f29bd4d17e4f4cc8e84722dea445d308ac1",
-  "versionCode": 164,
-  "versionName": "0.0.164",
+  "sourceCommit": "fee0ad5518904fc202bf54cfe215d51c3d57e445",
+  "versionCode": 165,
+  "versionName": "0.0.165",
   "minSdk": 23,
-  "tag": "hongguotv-bate-v0.0.164",
+  "tag": "hongguotv-bate-v0.0.165",
   "apk": {
-    "name": "HongguoTV-0.0.164.apk",
-    "size": 7649308,
-    "sha256": "d9193c4ca27d74714453a4b92a632eefb2e64f55eb25411140e6d5986e9bb728",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.164/HongguoTV-0.0.164.apk"
+    "name": "HongguoTV-0.0.165.apk",
+    "size": 7653044,
+    "sha256": "ac5a3a1d8756cb00f4134ef6a3e959b65e8e18550d79bdcc67447ef6d4435af6",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.165/HongguoTV-0.0.165.apk"
   },
-  "notes": "【网络与接口】\n- fix: 在会话边界递增连接代次，使连接即同步去重按会话生效\n- fix: 连接即同步、绿屏降档默认开启与预约上线集中提醒/详情修复\n【其他功能与问题修复】\n- fix: detailSeed 在同 ID 候选中择优而非提前按 ID 去重\n- fix: 空分集详情在剧集上线后重新拉取，保留正常分集快速复用\n- fix: initialize LAN handoff sequence before hooks\n- fix: prevent startup notification crash and stale callbacks\n- fix: restore aux player fallback and enable build cache"
+  "notes": "【其他功能与问题修复】\n- fix: 预约已上线详情按官方凭证校正并防止加载期误约已上线剧"
 }
