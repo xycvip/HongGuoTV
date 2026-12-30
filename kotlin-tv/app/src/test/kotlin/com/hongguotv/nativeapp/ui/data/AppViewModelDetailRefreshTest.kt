@@ -5,23 +5,32 @@ import android.os.Looper
 import com.hongguotv.core.ActorRankBoard
 import com.hongguotv.core.ActorRankPage
 import com.hongguotv.core.ActorWorksPage
+import com.hongguotv.core.AccountCredentials
 import com.hongguotv.core.CatalogPage
+import com.hongguotv.core.CloudReservation
+import com.hongguotv.core.CloudReservationPage
 import com.hongguotv.core.ContentType
 import com.hongguotv.core.DanmakuWindow
 import com.hongguotv.core.Detail
 import com.hongguotv.core.GuessFeedPage
+import com.hongguotv.core.JsAccount
+import com.hongguotv.core.JsAccountGateway
 import com.hongguotv.core.JsContent
 import com.hongguotv.core.JsContentGateway
+import com.hongguotv.core.LocalReservations
 import com.hongguotv.core.NewSeriesGender
 import com.hongguotv.core.RankBoard
 import com.hongguotv.core.RankKind
+import com.hongguotv.core.RelatedWork
 import com.hongguotv.core.SeasonEntry
 import com.hongguotv.core.Series
+import com.hongguotv.core.SyncMode
 import com.hongguotv.core.TheaterCatalogPage
 import com.hongguotv.core.TheaterFilterGroup
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -31,6 +40,9 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import kotlinx.coroutines.flow.MutableStateFlow
+import java.lang.reflect.InvocationHandler
+import java.lang.reflect.Method
+import java.lang.reflect.Proxy
 import java.util.concurrent.atomic.AtomicInteger
 
 /** 预约剧集上线后，同一部剧再次进入详情必须刷新空分集旧详情；已有真实分集仍快速复用。 */
@@ -42,6 +54,61 @@ class AppViewModelDetailRefreshTest {
     private var vm: AppViewModel? = null
     private lateinit var gateway: FakeGateway
     private val previousGateway = JsContent.gateway
+    private val previousAccountGateway = JsAccount.gateway
+
+    /** 极简云端账号桩：只实现预约取消/回读，其余方法返回默认值。 */
+    private class FakeAccount(
+        val cloudRows: MutableList<CloudReservation> = mutableListOf(),
+    ) : InvocationHandler {
+        @Volatile var lastCancelItemId = ""
+        @Volatile var failCancel = false
+        @Volatile var nextCancelOk = true
+
+        override fun invoke(proxy: Any, method: Method, args: Array<out Any?>?): Any? =
+            when (method.name) {
+                "reserve" -> {
+                    val work = args!![1] as RelatedWork
+                    if (work.upcoming) {
+                        cloudRows += CloudReservation(
+                            series = work.series, online = false, publishAt = 0L, reservationId = work.reservationId,
+                        )
+                    } else {
+                        if (failCancel) throw java.io.IOException("取消失败")
+                        if (nextCancelOk) {
+                            lastCancelItemId = work.reservationId
+                            cloudRows.removeAll { it.reservationId == work.reservationId }
+                        }
+                    }
+                    Unit
+                }
+                "reservations" -> cloudRows.toList()
+                "reservationsPage" -> CloudReservationPage(cloudRows.toList(), null, null)
+                else -> when (method.returnType) {
+                    java.lang.Boolean.TYPE -> false
+                    java.lang.Integer.TYPE -> 0
+                    java.lang.Long.TYPE -> 0L
+                    java.lang.Void.TYPE -> Unit
+                    else -> null
+                }
+            }
+
+        fun install(): JsAccountGateway = Proxy.newProxyInstance(
+            JsAccountGateway::class.java.classLoader,
+            arrayOf(JsAccountGateway::class.java),
+            this,
+        ) as JsAccountGateway
+    }
+
+    private fun enableFakeCloudAccount(fake: FakeAccount, model: AppViewModel) {
+        JsAccount.gateway = fake.install()
+        app.getSharedPreferences("compose-account-v1", Context.MODE_PRIVATE)
+            .edit().putString("credentials", AccountCredentials(cookie = "test-cookie").toJson()).commit()
+        val flow = AppViewModel::class.java.getDeclaredField("_state")
+            .apply { isAccessible = true }.get(model) as MutableStateFlow<AppState>
+        flow.value = flow.value.copy(account = flow.value.account.copy(signedIn = true, syncEnabled = true))
+        AppViewModel::class.java.getDeclaredField("cloudReservations")
+            .apply { isAccessible = true }.set(model, fake.cloudRows.toList())
+    }
 
     private class FakeGateway : JsContentGateway {
         @Volatile var online = false
@@ -56,6 +123,10 @@ class AppViewModelDetailRefreshTest {
         /** 官方搜索预约卡的精确映射结果（按预约编号命中）。 */
         @Volatile var releaseSeriesId = ""
         @Volatile var releaseConflict = false
+        /** 非空时只对指定预约编号给出映射结果，避免后台映射误命中同场其它剧。 */
+        @Volatile var releaseMatchIds: Set<String> = emptySet()
+        /** 映射目标详情返回的分集；置空用于验证「无可播分集时映射失败」。 */
+        @Volatile var mappedEpisodes: List<String> = listOf("30001", "30002", "30003")
         val releaseQueries = java.util.concurrent.CopyOnWriteArrayList<Set<String>>()
         val detailCalls = AtomicInteger()
         @Volatile var detailGate: java.util.concurrent.CountDownLatch? = null
@@ -65,6 +136,7 @@ class AppViewModelDetailRefreshTest {
             reservationIds: Set<String>,
         ): com.hongguotv.core.ReservationRelease? {
             releaseQueries += reservationIds
+            if (releaseMatchIds.isNotEmpty() && reservationIds.none { it in releaseMatchIds }) return null
             if (releaseSeriesId.isEmpty() && !releaseConflict) return null
             return com.hongguotv.core.ReservationRelease(
                 seriesId = releaseSeriesId,
@@ -85,7 +157,7 @@ class AppViewModelDetailRefreshTest {
             if (seasonAliasFrom.isNotEmpty() && id == seasonAliasTo) {
                 return Detail(
                     series = Series(id = id, title = aliasTitle.ifBlank { "新号在播剧" }),
-                    episodes = listOf("30001", "30002", "30003"),
+                    episodes = mappedEpisodes,
                 )
             }
             return Detail(
@@ -130,6 +202,9 @@ class AppViewModelDetailRefreshTest {
     fun setUp() {
         app.getSharedPreferences("native-library-v1", Context.MODE_PRIVATE)
             .edit().clear().putBoolean("jsBootstrappedOnce", true).commit()
+        app.getSharedPreferences("compose-account-v1", Context.MODE_PRIVATE)
+            .edit().clear().commit()
+        JsAccount.gateway = null
         // Library 把写队列缓存在进程级静态字段中，Robolectric 每个测试会新建 Application：
         // 重置它，避免新测试读到上一个测试的 SharedPreferences 实例与旧记录。
         runCatching {
@@ -173,6 +248,7 @@ class AppViewModelDetailRefreshTest {
                 .apply { isAccessible = true }.set(com.hongguotv.nativeapp.AppUpdateInstaller, null)
         }
         JsContent.gateway = previousGateway
+        JsAccount.gateway = previousAccountGateway
     }
 
     private fun idleMain() {
@@ -521,5 +597,250 @@ class AppViewModelDetailRefreshTest {
 
         assertEquals("9011-real", canonical.id)
         assertEquals("75集", canonical.badge)
+    }
+
+    private fun waitMappingJobDone(model: AppViewModel) {
+        val field = AppViewModel::class.java.getDeclaredField("reservationMappingJob")
+            .apply { isAccessible = true }
+        waitUntil { (field.get(model) as? kotlinx.coroutines.Job)?.isActive != true }
+        idleMain()
+    }
+
+    /** 构造「旧预约 ID → 新正片 ID」已映射且云端取消成功的现场。 */
+    private fun cancelMappedReservation(
+        oldId: String = "9030000000000000001",
+        newId: String = "9030000000000000002",
+    ): FakeAccount {
+        val model = vm!!
+        waitUntil { model.library.isLoaded }
+        gateway.seasonAliasFrom = oldId
+        gateway.seasonAliasTo = newId
+        gateway.releaseSeriesId = newId
+        gateway.releaseMatchIds = setOf(oldId)
+        val oldSeed = Series(id = oldId, title = "预约测试剧", badge = "10万人预约")
+        model.library.upsertLocalReservation(
+            oldSeed,
+            publishAt = System.currentTimeMillis() - 1_000L,
+            reservationId = oldId,
+        )
+        // 模拟此前已通过官方预约编号解析并持久化的「旧预约 ID → 正片 ID」映射。
+        assertTrue(model.library.updateLocalReservationResolvedSeries(oldId, newId, acknowledge = true))
+        val fake = FakeAccount(mutableListOf(
+            CloudReservation(
+                series = Series(id = newId, title = "预约测试剧", badge = "75集"),
+                online = true,
+                publishAt = 0L,
+                reservationId = oldId,
+            ),
+        ))
+        enableFakeCloudAccount(fake, model)
+        model.openDetail(oldSeed)
+        waitUntil { model.state.value.detail.detail?.episodes?.isNotEmpty() == true }
+        assertEquals(newId, model.library.localReservation(oldId)?.resolvedSeriesId)
+        model.toggleDetailReserve()
+        waitUntil { model.library.localReservation(oldId) == null }
+        return fake
+    }
+
+    @Test
+    fun `旧预约ID映射到新正片ID后云端取消会清除原始本机记录并写取消墓碑`() {
+        val model = vm!!
+        waitUntil { model.library.isLoaded }
+        val oldId = "9030000000000000001"
+        val newId = "9030000000000000002"
+        val otherId = "9039000000000000001"
+        gateway.seasonAliasFrom = oldId
+        gateway.seasonAliasTo = newId
+        gateway.releaseSeriesId = newId
+        gateway.releaseMatchIds = setOf(oldId)
+        val oldSeed = Series(id = oldId, title = "预约测试剧", badge = "10万人预约")
+        val otherSeed = Series(id = otherId, title = "另一部剧", badge = "10万人预约")
+        model.library.upsertLocalReservation(
+            oldSeed, publishAt = System.currentTimeMillis() - 1_000L, reservationId = oldId,
+        )
+        assertTrue(model.library.updateLocalReservationResolvedSeries(oldId, newId, acknowledge = true))
+        model.library.upsertLocalReservation(
+            otherSeed, publishAt = System.currentTimeMillis() - 1_000L, reservationId = otherId,
+        )
+        val fake = FakeAccount(mutableListOf(
+            CloudReservation(series = Series(id = newId, title = "预约测试剧"), online = true, publishAt = 0L, reservationId = oldId),
+            CloudReservation(series = otherSeed, online = false, publishAt = 0L, reservationId = otherId),
+        ))
+        enableFakeCloudAccount(fake, model)
+
+        model.openDetail(oldSeed)
+        waitUntil { model.state.value.detail.detail?.episodes?.isNotEmpty() == true }
+        assertEquals(newId, model.state.value.detail.series?.id)
+        assertEquals(newId, model.library.localReservation(oldId)?.resolvedSeriesId)
+
+        model.toggleDetailReserve()
+        waitUntil { model.library.localReservation(oldId) == null }
+
+        assertEquals("云端取消必须使用官方预约记录 id", oldId, fake.lastCancelItemId)
+        assertNull("正片 ID 下也不应残留本机预约", model.library.localReservation(newId))
+        assertEquals("不得误删其他剧集的预约", otherId, model.library.localReservation(otherId)?.series?.id)
+        val tombstone = model.library.localReservationRecords().firstOrNull { it.series.id == oldId }
+        assertTrue("原始预约 ID 必须写取消墓碑", tombstone != null && !tombstone.active)
+        assertTrue("云端取消成功须标记 cloudCanceled", tombstone?.cloudCanceled == true)
+        assertEquals(oldId, tombstone?.reservationId)
+        assertFalse(model.state.value.detail.reserved)
+    }
+
+    @Test
+    fun `取消墓碑阻止局域网同步与云端刷新让旧预约重新出现`() {
+        val oldId = "9030000000000000001"
+        val newId = "9030000000000000002"
+        val fake = cancelMappedReservation(oldId, newId)
+        val model = vm!!
+        val tombstone = model.library.localReservationRecords().first { it.series.id == oldId }
+        assertFalse(tombstone.active)
+
+        // 局域网对端仍持有取消前的旧活跃记录：LWW 合并后墓碑必须胜出。
+        val peerOldActive = tombstone.copy(
+            removedAt = 0L,
+            reservedAt = tombstone.removedAt - 10_000L,
+            updatedAt = tombstone.removedAt - 10_000L,
+            resolvedSeriesId = "",
+        )
+        val merged = LocalReservations.merge(
+            model.library.localReservationRecords(), listOf(peerOldActive), System.currentTimeMillis(),
+        )
+        assertFalse("局域网旧记录不得复活已取消预约", merged.first { it.series.id == oldId }.active)
+
+        // 云端刷新带回旧快照：短时抑制窗口内必须过滤掉旧 ID 与正片 ID。
+        fake.cloudRows += CloudReservation(
+            series = Series(id = newId, title = "预约测试剧"), online = true, publishAt = 0L, reservationId = oldId,
+        )
+        AppViewModel::class.java.getDeclaredField("lastCloudReservationsAt")
+            .apply { isAccessible = true }.set(model, 0L)
+        model.loadCloudReservations(force = true)
+        val jobField = AppViewModel::class.java.getDeclaredField("cloudReservationsJob")
+            .apply { isAccessible = true }
+        waitUntil { (jobField.get(model) as? kotlinx.coroutines.Job)?.isActive != true }
+        val cloud = AppViewModel::class.java.getDeclaredField("cloudReservations")
+            .apply { isAccessible = true }.get(model) as List<*>
+        assertTrue("云端旧快照不得把已取消预约带回", cloud.isEmpty())
+        assertTrue(model.state.value.library.reservations.none { it.series.id == oldId || it.series.id == newId })
+
+        // 重新进入详情页仍应显示未预约。
+        model.openDetail(Series(id = oldId, title = "预约测试剧", badge = "10万人预约"))
+        waitUntil { !model.state.value.detail.loading }
+        assertFalse(model.state.value.detail.reserved)
+    }
+
+    @Test
+    fun `重新预约同一部剧后旧取消墓碑不会误删新预约`() {
+        val oldId = "9030000000000000001"
+        val newId = "9030000000000000002"
+        cancelMappedReservation(oldId, newId)
+        val model = vm!!
+        val oldTombstone = model.library.localReservationRecords().first { it.series.id == oldId }
+        assertFalse(oldTombstone.active)
+        assertTrue(oldTombstone.cloudCanceled)
+
+        val oldSeed = Series(id = oldId, title = "预约测试剧", badge = "10万人预约")
+        model.reserveSeries(oldSeed, oldId)
+        waitUntil { model.library.localReservation(oldId)?.active == true }
+
+        val fresh = model.library.localReservation(oldId)!!
+        assertTrue(fresh.active)
+        assertFalse("重新预约后不应残留云端已取消标记", fresh.cloudCanceled)
+        assertTrue("重新预约时刻必须晚于取消墓碑", fresh.reservedAt > oldTombstone.removedAt)
+
+        // 局域网旧墓碑与新活跃记录合并：新预约胜出。
+        val merged = LocalReservations.merge(listOf(fresh), listOf(oldTombstone), System.currentTimeMillis())
+        assertTrue("旧墓碑不得压掉重新预约", merged.single().active)
+
+        // 双向同步计划不得用旧墓碑再次取消云端新预约。
+        val fake = Proxy.getInvocationHandler(JsAccount.gateway!!) as FakeAccount
+        val plan = LocalReservations.plan(
+            SyncMode.MERGE, model.library.localReservationRecords(), fake.cloudRows, System.currentTimeMillis(),
+        )
+        assertTrue("旧墓碑不得触发云端误取消", plan.cancelCloud.isEmpty())
+        assertTrue(plan.removeLocal.isEmpty())
+    }
+
+    @Test
+    fun `唯一匹配但没有可播放分集时即时映射与后台映射均失败并保留原入口ID`() {
+        val model = vm!!
+        waitUntil { model.library.isLoaded }
+        val oldId = "9031000000000000001"
+        val newId = "9031000000000000002"
+        gateway.seasonAliasFrom = oldId
+        gateway.seasonAliasTo = newId
+        gateway.releaseSeriesId = newId
+        gateway.mappedEpisodes = emptyList()
+        val oldSeed = Series(id = oldId, title = "预约测试剧", badge = "10万人预约")
+        model.library.upsertLocalReservation(oldSeed, publishAt = System.currentTimeMillis() - 1_000L)
+
+        // 即时映射：唯一命中但目标无分集 → 保留旧入口 ID，不写映射。
+        model.openDetail(oldSeed)
+        waitUntil { !model.state.value.detail.loading && model.state.value.detail.detail != null }
+        assertEquals(oldId, model.state.value.detail.series?.id)
+        assertEquals("", model.library.localReservation(oldId)?.resolvedSeriesId)
+
+        // 后台映射：同一标准，同样拒绝写映射。
+        val queriesBefore = gateway.releaseQueries.size
+        model.refreshLibraryState()
+        idleMain()
+        waitUntil { gateway.releaseQueries.size > queriesBefore }
+        waitMappingJobDone(model)
+        assertEquals("", model.library.localReservation(oldId)?.resolvedSeriesId)
+        assertTrue(gateway.releaseQueries.all { oldId in it })
+    }
+
+    @Test
+    fun `多个候选正片时不进行错误映射且即时与后台保持一致`() {
+        val model = vm!!
+        waitUntil { model.library.isLoaded }
+        val oldId = "9032000000000000001"
+        val newId = "9032000000000000002"
+        gateway.seasonAliasFrom = oldId
+        gateway.seasonAliasTo = newId
+        gateway.releaseConflict = true
+        val oldSeed = Series(id = oldId, title = "预约测试剧", badge = "10万人预约")
+        model.library.upsertLocalReservation(oldSeed, publishAt = System.currentTimeMillis() - 1_000L)
+
+        model.openDetail(oldSeed)
+        waitUntil { !model.state.value.detail.loading && model.state.value.detail.detail != null }
+        assertEquals(oldId, model.state.value.detail.series?.id)
+        assertEquals("", model.library.localReservation(oldId)?.resolvedSeriesId)
+
+        val queriesBefore = gateway.releaseQueries.size
+        model.refreshLibraryState()
+        idleMain()
+        waitUntil { gateway.releaseQueries.size > queriesBefore }
+        waitMappingJobDone(model)
+        assertEquals("", model.library.localReservation(oldId)?.resolvedSeriesId)
+    }
+
+    @Test
+    fun `已确认的有效映射不会被后续失败查询覆盖`() {
+        val model = vm!!
+        waitUntil { model.library.isLoaded }
+        val oldId = "9033000000000000001"
+        val validId = "9033000000000000002"
+        gateway.seasonAliasFrom = oldId
+        gateway.seasonAliasTo = validId
+        gateway.releaseSeriesId = validId
+        val oldSeed = Series(id = oldId, title = "预约测试剧", badge = "10万人预约")
+        model.library.upsertLocalReservation(oldSeed, publishAt = System.currentTimeMillis() - 1_000L)
+
+        model.openDetail(oldSeed)
+        waitUntil { model.library.localReservation(oldId)?.resolvedSeriesId == validId }
+        val queriesBefore = gateway.releaseQueries.size
+
+        // 后续目标详情无分集且搜索给出另一个候选：均不得覆盖已确认映射或重复查询。
+        gateway.mappedEpisodes = emptyList()
+        gateway.releaseSeriesId = "9033000000000000009"
+        model.openDetail(oldSeed)
+        waitUntil { !model.state.value.detail.loading }
+        assertEquals(validId, model.library.localReservation(oldId)?.resolvedSeriesId)
+        assertEquals("已确认映射不应重复搜索", queriesBefore, gateway.releaseQueries.size)
+
+        model.refreshLibraryState()
+        idleMain()
+        assertEquals("后台不得覆盖已确认映射", queriesBefore, gateway.releaseQueries.size)
+        assertEquals(validId, model.library.localReservation(oldId)?.resolvedSeriesId)
     }
 }

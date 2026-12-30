@@ -1862,18 +1862,63 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (saved.publishAt > 0L && saved.publishAt <= now) {
             library.acknowledgeLocalReservation(series.id, now)
         }
-        reservationCanceledAt.remove(series.id)
+        canceledReservationIds(setOf(series.id)).forEach(reservationCanceledAt::remove)
         refreshLibraryState()
     }
 
-    /** 移除本机预约记录并立即回写界面（不弹提示、不碰云端）；返回是否确有本机记录被取消。 */
+    /**
+     * 收集一次取消真正关联的剧集 ID：详情页可能已切到解析出的正片 ID，而本机预约记录仍以预约时的
+     * 旧 ID 为键、并用 resolvedSeriesId 指向正片；云端行与会话别名同样可能把两者绑在一起。
+     * 只纳入存在明确映射关系的 ID，绝不按剧名猜测，也不误伤其他剧集的预约。
+     */
+    private fun canceledReservationIds(seedIds: Set<String>): Set<String> {
+        if (seedIds.isEmpty()) return emptySet()
+        val ids = LinkedHashSet(seedIds)
+        val cloudRows: List<com.hongguotv.core.CloudReservation> =
+            cloudReservations + _state.value.account.cloudCacheReservations
+        // 最多三轮闭包：本机映射 → 会话别名 → 云端行，覆盖「旧 ID ↔ 正片 ID」的间接绑定。
+        repeat(3) {
+            val before = ids.size
+            if (library.isLoaded) {
+                val rows = library.localReservationRecords()
+                val snapshot = ids.toList()
+                rows.forEach { row ->
+                    if (row.series.id in snapshot || row.resolvedSeriesId in snapshot) {
+                        ids += row.series.id
+                        if (row.resolvedSeriesId.isNotBlank()) ids += row.resolvedSeriesId
+                    }
+                }
+            }
+            canonicalSeriesById.forEach { (from, target) ->
+                if (from in ids || target.id in ids) {
+                    ids += from
+                    ids += target.id
+                }
+            }
+            cloudRows.filter { it.series.id in ids }.forEach { row ->
+                if (RESERVATION_ID.matches(row.reservationId)) ids += row.reservationId
+            }
+            if (ids.size == before) return@repeat
+        }
+        return ids
+    }
+
+    /** 移除本机预约记录（含旧预约 ID / resolvedSeriesId 关联记录）并立即回写界面；不弹提示、不碰云端。 */
     private fun removeLocalReservationAndSync(seriesId: String, cloudReservationId: String = ""): Boolean {
         if (!library.isLoaded) return false
-        if (!library.removeLocalReservation(seriesId, System.currentTimeMillis(), cloudReservationId = cloudReservationId)) return false
-        markUnsubscribedLocally(seriesId)
-        markSeasonSubscribedLocally(seriesId, subscribed = false)
+        val now = System.currentTimeMillis()
+        val removedIds = canceledReservationIds(setOf(seriesId))
+            .filter { library.localReservation(it) != null }
+        if (removedIds.isEmpty()) return false
+        removedIds.forEach { key ->
+            library.removeLocalReservation(key, now, cloudReservationId = cloudReservationId)
+        }
+        removedIds.forEach { key ->
+            markUnsubscribedLocally(key)
+            markSeasonSubscribedLocally(key, subscribed = false)
+        }
         _state.update { st ->
-            if (st.detail.series?.id == seriesId) st.copy(detail = st.detail.copy(reserved = false)) else st
+            if (st.detail.series?.id in removedIds) st.copy(detail = st.detail.copy(reserved = false)) else st
         }
         refreshLibraryState()
         return true
@@ -2113,18 +2158,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * 详情页可能已切到解析出的正片 ID，本机预约记录仍以预约时的旧 ID 为键；
-     * 找不到同 ID 记录时按会话别名与持久化映射回查，保证已上线预约仍可取消。
-     */
-    private fun localReservationKeyFor(seriesId: String): String {
-        if (!library.isLoaded || library.localReservation(seriesId) != null) return seriesId
-        canonicalSeriesById.entries.firstOrNull { it.value.id == seriesId }?.key?.let { old ->
-            if (library.localReservation(old) != null) return old
-        }
-        return library.localReservations().firstOrNull { it.resolvedSeriesId == seriesId }?.series?.id ?: seriesId
-    }
-
-    /**
      * 任意来源「取消预约」的统一入口：
      *  - 云同步关闭（严格隔离）：只取消本机记录，不读取也不修改账号云端预约；
      *  - 存在云端记录（云同步开启）：已登录时走官方取消，**云端确认成功后才写本机墓碑**
@@ -2138,12 +2171,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             toast("正在预约，请稍候…")
             return
         }
-        val localKey = localReservationKeyFor(seriesId)
+        val linkedIds = canceledReservationIds(setOf(seriesId))
+        val localKey = linkedIds.firstOrNull { library.isLoaded && library.localReservation(it) != null } ?: seriesId
         val local = if (library.isLoaded) library.localReservation(localKey) else null
         val syncEnabled = _state.value.account.syncEnabled
         val cloudRow = if (syncEnabled) {
             (cloudReservations + _state.value.account.cloudCacheReservations)
-                .firstOrNull { it.series.id == seriesId }
+                .firstOrNull { it.series.id in linkedIds }
         } else null
         if (cloudRow != null) {
             // 有云端记录：无论本机是否有镜像，都以云端取消结果为准。
@@ -2230,30 +2264,34 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 若带回旧快照，由 [reservationCanceledAt] 短时过滤，保证界面不会「取消后又复活」。
      */
     private fun applyCanceledLocally(seriesIds: Set<String>) {
-        if (seriesIds.isEmpty()) return
+        // 云端取消时传入的可能是已解析出的正片 ID；本机预约记录仍以旧预约 ID 为键，
+        // 必须一并展开原始 ID / resolvedSeriesId，否则旧记录残留并在云端刷新或局域网同步后复活。
+        val affectedIds = canceledReservationIds(seriesIds)
+        if (affectedIds.isEmpty()) return
         val now = System.currentTimeMillis()
         // 在移除云端缓存前先记下被取消记录的真实 row.item_id：写本机墓碑时用它，保证墓碑里的
         // reservationId 是被取消的那条云端记录 id，而不是预约前的凭证 id（二者可能不同）。
-        val canceledCloudRids = seriesIds.associateWith { id ->
-            (cloudReservations + _state.value.account.cloudCacheReservations)
-                .firstOrNull { it.series.id == id }?.reservationId.orEmpty()
+        val cloudRows = cloudReservations + _state.value.account.cloudCacheReservations
+        val canceledCloudRids = affectedIds.associateWith { id ->
+            cloudRows.firstOrNull { it.series.id == id }?.reservationId
+                ?: cloudRows.firstOrNull { it.reservationId == id }?.reservationId.orEmpty()
         }
-        seriesIds.forEach { reservationCanceledAt[it] = now }
+        affectedIds.forEach { reservationCanceledAt[it] = now }
         // 顺手清掉过期项，避免这个 map 长期只增不减。
         reservationCanceledAt.entries.removeIf { now - it.value > reservationCanceledTtlMs }
-        cloudReservations = cloudReservations.filterNot { it.series.id in seriesIds }
+        cloudReservations = cloudReservations.filterNot { it.series.id in affectedIds }
         _state.update { st ->
-            val cache = st.account.cloudCacheReservations.filterNot { it.series.id in seriesIds }
+            val cache = st.account.cloudCacheReservations.filterNot { it.series.id in affectedIds }
             val detail = st.detail
             st.copy(
                 account = st.account.copy(
                     cloudCacheReservations = cache,
                     cloudReservationCount = cache.size,
                 ),
-                detail = if (detail.series?.id in seriesIds) detail.copy(reserved = false) else detail,
+                detail = if (detail.series?.id in affectedIds) detail.copy(reserved = false) else detail,
             )
         }
-        seriesIds.forEach { id ->
+        affectedIds.forEach { id ->
             markUnsubscribedLocally(id)
             markSeasonSubscribedLocally(id, subscribed = false)
             if (library.isLoaded) {
@@ -4859,8 +4897,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * 未登录/无云端预约行时的入口前置精确解析：本机预约已到点、入口仍是预约时的旧 ID 时，
-     * 用完整剧名搜索官方综合页，只认预约编号相同的 subscribe_items 行读取正片 series_id。
-     * 未命中/编号冲突/旧脚本不支持时返回 null（不猜季号），详情沿用入口 ID。
+     * 用与后台映射完全一致的标准验证目标（预约编号唯一命中 + 目标有可播分集）。
+     * 已确认的持久化映射优先沿用；未命中/冲突/无分集时返回 null（不猜季号），详情沿用入口 ID。
      */
     private suspend fun resolveOnlineEntryId(seed: Series): String? {
         val now = System.currentTimeMillis()
@@ -4868,9 +4906,39 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val online = row?.isOnline(now) == true ||
             _state.value.library.reservations.firstOrNull { it.series.id == seed.id }?.online == true
         if (!online) return null
-        val info = lookupReservationRelease(seed.title, seed.id, row?.reservationId) ?: return null
+        val confirmed = row?.resolvedSeriesId?.takeIf { it.isNotBlank() }
+            ?: canonicalSeriesById[seed.id]?.id?.takeIf { it.isNotBlank() && it != seed.id }
+        if (confirmed != null) {
+            // 已确认过的映射在落盘/记入会话时已按同一标准验证过可播分集：
+            // 直接沿用，绝不重复搜索、也绝不让新的查询结果覆盖它。
+            return confirmed.takeIf { it != seed.id }
+        }
+        return resolveVerifiedReservationTarget(seed.title, seed.id, row?.reservationId)
+    }
+
+    /** 目标剧 ID 必须有真实可播分集，才可作为正式正片映射。 */
+    private suspend fun verifiedPlayableTarget(target: String): String? {
+        if (!RESERVATION_ID.matches(target)) return null
+        val hasEpisodes = withContext(Dispatchers.IO) {
+            val detail = runCatching { repository.detail(target) }.getOrNull() ?: return@withContext false
+            DetailReservationPolicy.playableEpisodeCount(detail.episodes, target) > 0
+        }
+        return target.takeIf { hasEpisodes }
+    }
+
+    /**
+     * 即时映射与后台映射共用的唯一验证入口：剧名仅作搜索词，必须预约编号唯一命中一个候选
+     * 正片 series_id，且该正片确有可播分集；冲突/未命中/无分集一律返回 null，保留原入口 ID。
+     */
+    private suspend fun resolveVerifiedReservationTarget(
+        title: String,
+        entryId: String,
+        reservationId: String?,
+    ): String? {
+        val info = lookupReservationRelease(title, entryId, reservationId) ?: return null
         if (info.conflict) return null
-        return info.seriesId.takeIf { it.isNotBlank() && it != seed.id }
+        val target = info.seriesId.takeIf { RESERVATION_ID.matches(it) && it != entryId } ?: return null
+        return verifiedPlayableTarget(target)
     }
 
     /**
@@ -4896,17 +4964,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }.getOrNull()
     }
 
-    /** 后台解析单条预约的持久化映射：只接受唯一且确实有正片的目标，冲突/未命中不猜。 */
-    private suspend fun resolvePersistedReservationTarget(row: LocalReservation): String? {
-        val info = lookupReservationRelease(row.series.title, row.series.id, row.reservationId) ?: return null
-        if (info.conflict) return null
-        val target = info.seriesId.takeIf { RESERVATION_ID.matches(it) && it != row.series.id } ?: return null
-        val hasEpisodes = withContext(Dispatchers.IO) {
-            val detail = runCatching { repository.detail(target) }.getOrNull() ?: return@withContext false
-            DetailReservationPolicy.playableEpisodeCount(detail.episodes, target) > 0
-        }
-        return target.takeIf { hasEpisodes }
-    }
+    /** 后台解析单条预约的持久化映射：与即时映射使用同一验证标准，冲突/未命中/无分集不猜。 */
+    private suspend fun resolvePersistedReservationTarget(row: LocalReservation): String? =
+        resolveVerifiedReservationTarget(row.series.title, row.series.id, row.reservationId)
 
     /**
      * 已上线但尚未解析出正片 ID 的本机预约在后台补一次精确映射并落盘，
@@ -4927,7 +4987,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             pending.forEach { row ->
                 val target = resolvePersistedReservationTarget(row) ?: return@forEach
                 val current = if (library.isLoaded) library.localReservation(row.series.id) else null
-                if (current?.active == true && library.updateLocalReservationResolvedSeries(row.series.id, target)) {
+                if (current != null && current.active && current.resolvedSeriesId.isBlank() &&
+                    library.updateLocalReservationResolvedSeries(row.series.id, target)
+                ) {
                     refreshLibraryState()
                 }
             }
@@ -5123,9 +5185,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // 旧入口已解析并切换到正片 ID：把映射持久化到本机预约记录，后续点击直接命中，
                 // 不再重复查询搜索接口。
                 var mappingPersisted = false
-                if (switchedFromId != null && library.isLoaded) {
+                // 只有详情确实带回可播分集，且旧记录尚无已确认映射时，才落盘正片 ID，
+                // 避免失败/错误映射覆盖之前已确认的有效映射。
+                if (switchedFromId != null && episodeCount > 0 && library.isLoaded) {
                     val oldRow = library.localReservation(switchedFromId)
-                    if (oldRow != null && oldRow.resolvedSeriesId != effectiveSeriesId) {
+                    if (oldRow != null && oldRow.resolvedSeriesId.isBlank()) {
                         mappingPersisted = library.updateLocalReservationResolvedSeries(
                             switchedFromId,
                             effectiveSeriesId,
