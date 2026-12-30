@@ -63,4 +63,65 @@ class DetailReservationPolicyTest {
         val plannedCountCard = Series(id = "1", title = "剧", badge = "全80集")
         assertTrue(DetailReservationPolicy.reservable(0, seasonUpcoming = true, series = plannedCountCard))
     }
+
+    @Test
+    fun `季签角标的纯集数也视为明确有正片`() {
+        assertTrue(DetailReservationPolicy.hasSeasonEpisodeHint(Series(id = "1", title = "剧", badge = "83集")))
+        assertFalse(DetailReservationPolicy.hasSeasonEpisodeHint(Series(id = "1", title = "剧", badge = "待上线")))
+        assertFalse(DetailReservationPolicy.hasSeasonEpisodeHint(Series(id = "1", title = "剧", badge = "616.3万人预约 · 预计12月18日上线")))
+    }
+
+    @Test
+    fun `只有上一季在播时绝不把未上线的续季跳到上一季`() {
+        val seasons = listOf(
+            SeasonEntry(Series(id = "7598093941161856025", title = "女相师", badge = "60集"), number = 1),
+        )
+        assertEquals(
+            null,
+            DetailIdResolver.resolveFromSeasons("7600680161347898430", "7600680161347898430", seasons),
+        )
+    }
+
+    @Test
+    fun `同一预约凭证绑定到换号后的在播季时解析到新 ID 且不依赖剧名`() {
+        val seasons = listOf(
+            SeasonEntry(Series(id = "7598093941161856025", title = "女相师", badge = "60集"), number = 1),
+            // 标题刻意与入口完全不同，验证解析只认官方 reservationId
+            SeasonEntry(
+                Series(id = "7722222222222222222", title = "另一个名字", badge = "80集"),
+                number = 2, reservationId = "7600680161347898430",
+            ),
+        )
+        assertEquals(
+            "7722222222222222222",
+            DetailIdResolver.resolveFromSeasons("7600680161347898430", "7600680161347898430", seasons)?.series?.id,
+        )
+    }
+
+    @Test
+    fun `标题相同但预约凭证不同时绝不误跳`() {
+        val seasons = listOf(
+            SeasonEntry(Series(id = "111", title = "某某传", badge = "80集"), number = 1, reservationId = "555"),
+            SeasonEntry(Series(id = "888", title = "某某传", badge = "75集"), number = 2, reservationId = "666"),
+        )
+        assertEquals(null, DetailIdResolver.resolveFromSeasons("999", "777", seasons))
+    }
+
+    @Test
+    fun `当前 ID 已在季列表中且明确在播时不解析`() {
+        val seasons = listOf(
+            SeasonEntry(Series(id = "111", title = "武炼巅峰", badge = "70集"), number = 1),
+            SeasonEntry(Series(id = "222", title = "武炼巅峰第二季", badge = "75集"), number = 2, reservationId = "333"),
+        )
+        assertEquals(null, DetailIdResolver.resolveFromSeasons("222", "333", seasons))
+    }
+
+    @Test
+    fun `预约凭证为空时不盲猜`() {
+        val seasons = listOf(
+            SeasonEntry(Series(id = "111", title = "甲", badge = "70集"), number = 1),
+            SeasonEntry(Series(id = "222", title = "乙", badge = "75集"), number = 2),
+        )
+        assertEquals(null, DetailIdResolver.resolveFromSeasons("999", "", seasons))
+    }
 }

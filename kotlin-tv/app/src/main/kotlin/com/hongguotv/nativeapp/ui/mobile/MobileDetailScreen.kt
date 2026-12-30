@@ -206,8 +206,9 @@ fun MobileDetailScreen(
                     val episodes = detail?.episodes.orEmpty()
                     val unplayable = detail != null && episodes.isEmpty()
                     val reservable = detailState.reservable
-                    // 已上线优先于预约状态：已上线剧无论本地是否仍保留预约记录，都不再显示预约按钮。
-                    val reserveAction = unplayable && !detailState.online && (reservable || detailState.reserved)
+                    // 已上线优先于预约状态；详情数据未就绪时同样不显示预约按钮。
+                    val reserveAction = !detailState.loading && unplayable && !detailState.online &&
+                        (reservable || detailState.reserved)
                     val playLabel = when {
                         detailState.resumeCompleted && detailState.resumeIndex >= episodes.lastIndex -> "从头观看"
                         detailState.resumePosition > 0 -> "继续第 ${detailState.resumeIndex + 1} 集"
@@ -252,8 +253,8 @@ fun MobileDetailScreen(
                             active = detailState.favorite,
                             onClick = { vm.toggleFavorite(series) },
                         )
-                        // 仅未上线剧显示预约入口；已上线状态优先于本地预约记录。
-                        if (!detailState.online && (reservable || detailState.reserved)) {
+                        // 仅详情已就绪且未上线剧显示预约入口；已上线状态优先于本地预约记录。
+                        if (!detailState.loading && !detailState.online && (reservable || detailState.reserved)) {
                             ActionToggle(
                                 icon = Icons.Rounded.NotificationsActive,
                                 // 两态文案：未预约显示「预约」，已预约显示「取消预约」（点击切换预约态）。

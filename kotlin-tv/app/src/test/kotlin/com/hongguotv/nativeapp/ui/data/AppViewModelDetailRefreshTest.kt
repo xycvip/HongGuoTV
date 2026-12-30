@@ -45,18 +45,47 @@ class AppViewModelDetailRefreshTest {
     private class FakeGateway : JsContentGateway {
         @Volatile var online = false
         @Volatile var failDetail = false
+        /** 模拟 JS 详情自愈：旧 ID 的 detail 直接返回换号后的新剧。 */
+        @Volatile var directAliasFrom = ""
+        @Volatile var directAliasTo = ""
+        /** 模拟客户端按 seasons 回退校正：旧 ID 详情为空，季列表把旧凭证绑定到新剧。 */
+        @Volatile var seasonAliasFrom = ""
+        @Volatile var seasonAliasTo = ""
+        @Volatile var aliasTitle = ""
         val detailCalls = AtomicInteger()
 
         override fun detail(id: String): Detail {
             detailCalls.incrementAndGet()
             if (failDetail) throw java.io.IOException("网络异常")
+            if (directAliasFrom.isNotEmpty() && id == directAliasFrom) {
+                return Detail(
+                    series = Series(id = directAliasTo, title = aliasTitle.ifBlank { "新号在播剧" }),
+                    episodes = listOf("20001", "20002", "20003"),
+                )
+            }
+            if (seasonAliasFrom.isNotEmpty() && id == seasonAliasTo) {
+                return Detail(
+                    series = Series(id = id, title = aliasTitle.ifBlank { "新号在播剧" }),
+                    episodes = listOf("30001", "30002", "30003"),
+                )
+            }
             return Detail(
                 series = Series(id = id, title = "预约测试剧"),
                 episodes = if (online) listOf("10001", "10002", "10003") else emptyList(),
             )
         }
 
-        override fun seasons(sourceId: String): List<SeasonEntry> = emptyList()
+        override fun seasons(sourceId: String): List<SeasonEntry> {
+            if (seasonAliasFrom.isEmpty() || sourceId != seasonAliasFrom) return emptyList()
+            return listOf(
+                SeasonEntry(
+                    series = Series(id = seasonAliasTo, title = aliasTitle.ifBlank { "另一个名字" }, badge = "75集"),
+                    number = 1,
+                    // 官方 /plan/v 在在播季也下发预约凭证：精确绑定旧 ID → 新 series_id
+                    reservationId = seasonAliasFrom,
+                ),
+            )
+        }
         override fun related(seriesId: String, genre: String, limit: Int): List<Series> = emptyList()
         override fun home(page: Int, type: ContentType): CatalogPage = CatalogPage(emptyList(), false)
         override fun search(keyword: String, page: Int, type: ContentType?): CatalogPage = CatalogPage(emptyList(), false)
@@ -238,5 +267,125 @@ class AppViewModelDetailRefreshTest {
         assertEquals("应选中带在播特征的候选", "更新至20集", model.detailSeed(stale.id, stale).badge)
         // 还原收藏，避免残留 favorites 触发后续测试的初始化详情预取。
         model.library.toggle(withHint)
+    }
+
+    @Test
+    fun `JS 详情返回换号后的新剧时客户端立即记住别名并按新 ID 复访`() {
+        val model = vm!!
+        waitUntil { model.library.isLoaded }
+        gateway.directAliasFrom = "9006-old"
+        gateway.directAliasTo = "9006-real"
+        gateway.aliasTitle = "完全不同的剧名"
+        val seed = Series(id = "9006-old", title = "预约测试剧", badge = "10万人预约")
+        model.library.upsertLocalReservation(seed, publishAt = System.currentTimeMillis() - 1_000L)
+
+        model.openDetail(seed)
+        waitUntil { model.state.value.detail.detail?.episodes?.isNotEmpty() == true }
+
+        val state = model.state.value.detail
+        assertEquals("应采用真正可播的新剧 ID", "9006-real", state.series?.id)
+        assertEquals(listOf("20001", "20002", "20003"), state.detail!!.episodes)
+        assertTrue(state.online)
+        assertFalse(state.reservable)
+        assertTrue("旧预约记录仍应显示为已预约", state.reserved)
+        assertEquals(1, gateway.detailCalls.get())
+
+        // 路由/预约列表仍带着旧 ID 返回详情：别名映射后不应再触发一次旧 ID 请求或切回加载态。
+        val callsBeforeReenter = gateway.detailCalls.get()
+        model.setDetailContext("9006-old", seed)
+        waitUntil { !model.state.value.detail.loading }
+        assertEquals("9006-real", model.state.value.detail.series?.id)
+        assertEquals("路由带旧 ID 时不应重新请求详情", callsBeforeReenter, gateway.detailCalls.get())
+
+        // 再次从预约列表/开机海报用旧剧卡进入，应直接命中别名映射。
+        val again = model.detailSeed(seed.id, seed)
+        model.openDetail(again)
+        waitUntil { !model.state.value.detail.loading }
+        assertEquals("9006-real", model.state.value.detail.series?.id)
+        assertEquals("旧入口再次进入不应请求旧 ID", callsBeforeReenter, gateway.detailCalls.get())
+    }
+
+    @Test
+    fun `详情无分集但 seasons 把旧凭证绑定到在播季时按官方 reservationId 回退校正`() {
+        val model = vm!!
+        waitUntil { model.library.isLoaded }
+        gateway.seasonAliasFrom = "9005-old"
+        gateway.seasonAliasTo = "9005-real"
+        gateway.aliasTitle = "完全不同的剧名"
+        // 预约时存旧 ID（等价于官方 item_id），detail(旧 ID) 返回空分集；
+        // 季列表里的在播季标题刻意不同，只靠官方 reservationId 精确绑定完成校正。
+        val seed = Series(id = "9005-old", title = "预约测试剧", badge = "10万人预约")
+        model.library.upsertLocalReservation(seed, publishAt = System.currentTimeMillis() - 1_000L)
+
+        val resolved = model.detailSeed(seed.id, seed)
+        model.openDetail(resolved)
+        waitUntil { model.state.value.detail.detail?.episodes?.isNotEmpty() == true }
+
+        val state = model.state.value.detail
+        assertEquals("应切换到真正可播的季 ID", "9005-real", state.series?.id)
+        assertEquals(listOf("30001", "30002", "30003"), state.detail!!.episodes)
+        assertTrue(state.online)
+        assertFalse(state.reservable)
+    }
+
+    @Test
+    fun `详情加载期不显示预约入口且点击预约不会把已上线剧写进未上线`() {
+        val model = vm!!
+        waitUntil { model.library.isLoaded }
+        gateway.online = true
+        val seed = Series(id = "9007", title = "已上线海报剧", badge = "10万人预约")
+
+        model.openDetail(seed)
+        val loading = model.state.value.detail
+        assertTrue(loading.loading)
+        assertFalse("详情未到位时不能乐观给出预约入口", loading.reservable)
+        // 模拟用户在数据到来前点到预约按钮：守卫必须拒绝写入本机预约。
+        model.toggleDetailReserve()
+        assertEquals(null, model.library.localReservation("9007"))
+
+        waitUntil { !model.state.value.detail.loading && model.state.value.detail.detail != null }
+        val ready = model.state.value.detail
+        assertTrue(ready.online)
+        assertFalse(ready.reservable)
+        assertEquals(3, ready.detail!!.episodes.size)
+        model.toggleDetailReserve()
+        assertEquals("已上线剧即使在详情页点预约也不能新建本机记录", null, model.library.localReservation("9007"))
+    }
+
+    @Test
+    fun `加载空窗期误约的 publishAt 为零记录在确认上线后归入已上线`() {
+        val model = vm!!
+        waitUntil { model.library.isLoaded }
+        gateway.online = true
+        val seed = Series(id = "9008", title = "误约已上线剧", badge = "10万人预约")
+        // 模拟旧版本留下的误约：publishAt=0，因此落在「我的预约·未上线」。
+        model.library.upsertLocalReservation(seed, publishAt = 0L)
+        model.refreshLibraryState()
+        assertFalse(model.state.value.library.reservations.first { it.series.id == "9008" }.online)
+
+        model.openDetail(seed)
+        waitUntil { !model.state.value.detail.loading && model.state.value.detail.detail != null }
+
+        val healed = model.library.localReservation("9008")
+        assertTrue("确认已上线后应补齐上线时间", (healed?.publishAt ?: 0L) > 0L)
+        assertTrue("自愈后不应再弹预约已上线提醒", (healed?.notifiedAt ?: 0L) > 0L)
+        assertTrue(model.state.value.library.reservations.first { it.series.id == "9008" }.online)
+    }
+
+    @Test
+    fun `真正待上线剧详情就绪后仍可正常预约`() {
+        val model = vm!!
+        waitUntil { model.library.isLoaded }
+        gateway.online = false
+        val seed = Series(id = "9009", title = "待上线剧", badge = "10万人预约")
+
+        model.openDetail(seed)
+        waitUntil { !model.state.value.detail.loading && model.state.value.detail.detail != null }
+        assertTrue(model.state.value.detail.reservable)
+        assertFalse(model.state.value.detail.online)
+
+        model.toggleDetailReserve()
+        waitUntil { model.library.localReservation("9009") != null }
+        assertTrue(model.state.value.detail.reserved)
     }
 }
