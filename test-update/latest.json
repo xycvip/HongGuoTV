@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "287d2db18a38137b68e4661595271190ce5eef4b",
-  "versionCode": 163,
-  "versionName": "0.0.163",
+  "sourceCommit": "0e311f29bd4d17e4f4cc8e84722dea445d308ac1",
+  "versionCode": 164,
+  "versionName": "0.0.164",
   "minSdk": 23,
-  "tag": "hongguotv-bate-v0.0.163",
+  "tag": "hongguotv-bate-v0.0.164",
   "apk": {
-    "name": "HongguoTV-0.0.163.apk",
-    "size": 7646695,
-    "sha256": "49abe8ef649791c76f27a30bad33acd57b8de93382952cfbb94cf37b7f6c3194",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.163/HongguoTV-0.0.163.apk"
+    "name": "HongguoTV-0.0.164.apk",
+    "size": 7649308,
+    "sha256": "d9193c4ca27d74714453a4b92a632eefb2e64f55eb25411140e6d5986e9bb728",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.164/HongguoTV-0.0.164.apk"
   },
-  "notes": "【播放与播放器】\n- fix(playback): 修复连续切集时缓存与资源账本强引用导致的 OOM\n- fix(player): 弱网集内只降不升、主路缓冲预热立即让路，修复切换提示黑屏与残影\n- fix(lan): 电视退出播放显式上报 PLAY_IDLE，修复手机端「正在播放」卡片残留\n【网络与接口】\n- fix(lan): 排除 VPN/蜂窝网卡并将发现与连接 socket 绑定物理 Wi-Fi，根治 tun0 广播环路跑流量\n- fix(lan): 清理连接电视页残留状态提示，补齐传输超时与 ADB 存活探测\n- 修复连接电视设置「自动同步数据」说明漏写预约（局域网同步包本就包含预约与取消墓碑）\n【片源与数据管理】\n- refactor(update): 精简 APK 备份校验，交由 PackageManager 解析身份\n- fix(lan,adb,update): 加固旧协议防重放、原子清单、ADB 包装器与 APK 恢复闭环\n- fix(lan,adb,update): 加固发送额度、ADB 内容校验、备份恢复、双向同步确认与握手限流\n- fix(lan): 恢复自动同步双向回发并保持自动静默、手动提示\n- fix(lan,adb,update): 加固握手并发、发送队列、ADB 重试与 APK 备份恢复\n- fix(update,lan,adb): 补齐回滚备份、同步事务时钟、危险命令与录屏收尾边界\n【其他功能与问题修复】\n- fix(adb): resolve folder-load stall and serialize app icon pulls\n- fix(adb): 持锁操作加看门狗与会话自愈，避免目录扫描卡死全局通道\n- feat(danmaku): 互动弹幕一键生成接入评论来源并过滤超长评论\n- fix(watch-stats): 底部刻度改为柱下短线并使月柱与90天保留对齐\n- fix(lan,adb,update): 加固同步事务并发、APK 完整性校验、ADB 命令安全与哈希回退\n- fix(update,lan): 补齐 MediaStore 替换回滚、并发暂存保护与单调时钟\n- fix(lan,adb,update,danmaku): 稳定性加固与官方弹幕候选实效化\n- feat(mobile,tv): 手机端 ADB/组件与局域网面板重构及交互修复\n- fix(player): 修复弱网画质来回振荡与反复清空重建卡顿\n- fix(update): Android 6 及只认 file:// 的电视安装器优先走公共目录 file:// 安装\n- fix(update): 应用内更新拉起系统安装器改为多候选容错，去掉 resolveActivity 前置误杀\n- fix(ui): 推荐放映导览槽贴合 n/n 序号宽度，消除 min=56dp 留白"
+  "notes": "【网络与接口】\n- fix: 在会话边界递增连接代次，使连接即同步去重按会话生效\n- fix: 连接即同步、绿屏降档默认开启与预约上线集中提醒/详情修复\n【其他功能与问题修复】\n- fix: detailSeed 在同 ID 候选中择优而非提前按 ID 去重\n- fix: 空分集详情在剧集上线后重新拉取，保留正常分集快速复用\n- fix: initialize LAN handoff sequence before hooks\n- fix: prevent startup notification crash and stale callbacks\n- fix: restore aux player fallback and enable build cache"
 }
