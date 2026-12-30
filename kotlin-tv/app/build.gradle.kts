@@ -65,7 +65,11 @@ android {
                 it.systemProperty("robolectric.dependency.repo.url", "https://maven.aliyun.com/repository/public")
                 it.systemProperty("robolectric.dependency.repo.id", "aliyun")
                 it.systemProperty("robolectric.logging.enabled", "true")
-                it.maxHeapSize = "3g"
+                // 每个测试类独立 JVM：防止 Robolectric/Compose 状态与图片缓存跨测试累积，
+                // 并隔离进程级异常处理器、静态单例等全局初始化；不提高堆上限。
+                it.maxHeapSize = "1536m"
+                it.forkEvery = 1
+                it.maxParallelForks = 1
             }
         }
     }

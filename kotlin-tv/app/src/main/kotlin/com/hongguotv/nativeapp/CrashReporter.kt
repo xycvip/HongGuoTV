@@ -51,6 +51,14 @@ object CrashReporter {
         }
     }
 
+    /** 仅用于 JVM 单测隔离：清掉安装态，使后续测试可重新安装并持有自己的 Context。 */
+    internal fun resetForTest() {
+        synchronized(installLock) {
+            installed = false
+            synchronized(events) { events.clear() }
+        }
+    }
+
     /** 关键事件落环形缓冲，崩溃时随堆栈一起落盘。 */
     fun log(tag: String, message: String) {
         val line = "${now()} [$tag] $message"

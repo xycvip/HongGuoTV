@@ -15,6 +15,8 @@ import android.content.res.Configuration
 object JsRuntimePressure {
     @Volatile
     private var installed = false
+    private var attachedApp: Context? = null
+    private var registeredCallback: ComponentCallbacks2? = null
 
     /** 进程级注册；重复调用安全。 */
     fun attach(context: Context) {
@@ -23,7 +25,7 @@ object JsRuntimePressure {
             if (installed) return
             val app = context.applicationContext
             runCatching {
-                app.registerComponentCallbacks(object : ComponentCallbacks2 {
+                val callback = object : ComponentCallbacks2 {
                     override fun onTrimMemory(level: Int) {
                         JsRuntimeThreads.onTrimMemory(level)
                     }
@@ -34,9 +36,24 @@ object JsRuntimePressure {
                     }
 
                     override fun onConfigurationChanged(newConfig: Configuration) = Unit
-                })
+                }
+                app.registerComponentCallbacks(callback)
+                attachedApp = app
+                registeredCallback = callback
                 installed = true
             }
+        }
+    }
+
+    /** 仅用于 JVM 单测隔离：注销进程级内存回调并清掉持有的 Context，不触碰正式版行为。 */
+    fun resetForTest() {
+        synchronized(this) {
+            val app = attachedApp
+            val callback = registeredCallback
+            if (app != null && callback != null) runCatching { app.unregisterComponentCallbacks(callback) }
+            attachedApp = null
+            registeredCallback = null
+            installed = false
         }
     }
 

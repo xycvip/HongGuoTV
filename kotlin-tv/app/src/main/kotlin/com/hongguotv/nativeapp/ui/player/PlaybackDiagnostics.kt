@@ -59,6 +59,16 @@ internal object PlaybackDiagnostics {
         }
     }
 
+    /** 仅用于 JVM 单测隔离：清掉持有的 Application Context 与会话状态，不触碰异常处理器。 */
+    internal fun resetForTest() {
+        synchronized(lock) {
+            appContext = null
+            sessionId = ""
+            sessionFile = null
+            sequence = 0L
+        }
+    }
+
     fun beginSession(seriesId: String, episodeId: String, episodeIndex: Int, dual: Boolean) {
         synchronized(lock) {
             val context = appContext ?: return
