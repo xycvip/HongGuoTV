@@ -588,7 +588,7 @@ data class AppState(
     val cast: CastState = CastState(),
     /** 局域网视频流转的一次性开播请求；消费后清空。 */
     val lanOpen: LanOpen? = null,
-    /** 本机预约已上线且尚未确认的提醒队列（按上线时间升序）；UI 取首条弹「预约已上线」。 */
+    /** 本机预约已上线且尚未确认的提醒快照（按上线时间升序）；上线提醒已改为非阻断 toast，不再自动弹窗。 */
     val reservationAlerts: List<LocalReservation> = emptyList(),
     val script: ScriptUpdateState = ScriptUpdateState(),
     /** 首次启动的脚本准备态：APK 不带 main.js，全新安装要先下载一次。 */

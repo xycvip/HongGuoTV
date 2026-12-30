@@ -475,7 +475,7 @@ class AppViewModelDetailRefreshTest {
     }
 
     @Test
-    fun `未登录时按预约编号精确解析正片ID并持久化复用`() {
+    fun `未登录时按季签标题精确解析正片ID并持久化复用`() {
         val model = vm!!
         waitUntil { model.library.isLoaded }
         gateway.seasonAliasFrom = "9020000000000000001"
@@ -538,7 +538,7 @@ class AppViewModelDetailRefreshTest {
     }
 
     @Test
-    fun `已上线预约在后台按预约编号解析并持久化映射`() {
+    fun `已上线预约在后台按季签标题解析并持久化映射`() {
         val model = vm!!
         waitUntil { model.library.isLoaded }
         gateway.seasonAliasFrom = "9021000000000000001"
@@ -826,8 +826,72 @@ class AppViewModelDetailRefreshTest {
         val queriesBefore = gateway.candidateQueries.size
         model.refreshLibraryState()
         idleMain()
-        waitUntil { gateway.candidateQueries.size > queriesBefore }
         waitMappingJobDone(model)
+        assertEquals("多候选结果已缓存，后台不得重复请求搜索", queriesBefore, gateway.candidateQueries.size)
+        assertEquals("", model.library.localReservation(oldId)?.resolvedSeriesId)
+
+        // 同一会话再次进入同一入口：直接复用缓存候选，不重复请求。
+        model.openDetail(oldSeed)
+        waitUntil { model.state.value.detail.reservationChoices.size == 2 }
+        assertEquals(queriesBefore, gateway.candidateQueries.size)
+    }
+
+    @Test
+    fun `未登录单剧搜索唯一命中直接进入但不持久化映射`() {
+        val model = vm!!
+        waitUntil { model.library.isLoaded }
+        val oldId = "9038000000000000001"
+        val newId = "9038000000000000002"
+        gateway.candidates = listOf(Series(id = newId, title = "预约测试剧", badge = "75集"))
+        gateway.playableIds = setOf(newId)
+        val oldSeed = Series(id = oldId, title = "预约测试剧", badge = "10万人预约")
+        model.library.upsertLocalReservation(oldSeed, publishAt = System.currentTimeMillis() - 1_000L)
+
+        model.openDetail(oldSeed)
+        waitUntil {
+            model.state.value.detail.series?.id == newId &&
+                model.state.value.detail.detail?.episodes?.isNotEmpty() == true
+        }
+        assertTrue(model.state.value.detail.reservationChoices.isEmpty())
+        assertEquals("搜索唯一命中不后台自动落盘，避免同名旧剧被持久化", "", model.library.localReservation(oldId)?.resolvedSeriesId)
+
+        // 同一进程内已记住会话别名，再次从旧入口进入不再重复搜索。
+        val queriesBefore = gateway.candidateQueries.size
+        model.openDetail(oldSeed)
+        waitUntil { !model.state.value.detail.loading && model.state.value.detail.detail != null }
+        assertEquals(newId, model.state.value.detail.series?.id)
+        assertEquals(queriesBefore, gateway.candidateQueries.size)
+
+        // 后台映射同样不得把搜索唯一命中落盘。
+        model.refreshLibraryState()
+        idleMain()
+        waitMappingJobDone(model)
+        assertEquals("", model.library.localReservation(oldId)?.resolvedSeriesId)
+    }
+
+    @Test
+    fun `季签命中但全部不可播时不回落全局搜索`() {
+        val model = vm!!
+        waitUntil { model.library.isLoaded }
+        val oldId = "9039000000000000001"
+        val seasonId = "9039000000000000002"
+        val searchId = "9039000000000000003"
+        gateway.seasonSourceId = oldId
+        gateway.seasonRows = listOf(
+            SeasonEntry(series = Series(id = seasonId, title = "预约测试剧", badge = "79集"), number = 1),
+        )
+        // 搜索存在同名可播旧剧，但季签已命中同 IP 系列且不可播，不得脱离系列约束去搜旧剧。
+        gateway.candidates = listOf(Series(id = searchId, title = "预约测试剧", badge = "19集"))
+        gateway.playableIds = setOf(searchId)
+        val oldSeed = Series(id = oldId, title = "预约测试剧", badge = "10万人预约")
+        model.library.upsertLocalReservation(oldSeed, publishAt = System.currentTimeMillis() - 1_000L)
+
+        model.openDetail(oldSeed)
+        waitUntil { !model.state.value.detail.loading && model.state.value.detail.detail != null }
+
+        assertEquals(oldId, model.state.value.detail.series?.id)
+        assertTrue(model.state.value.detail.reservationChoices.isEmpty())
+        assertTrue("季签命中后不得回落全局搜索", gateway.candidateQueries.isEmpty())
         assertEquals("", model.library.localReservation(oldId)?.resolvedSeriesId)
     }
 
@@ -837,15 +901,20 @@ class AppViewModelDetailRefreshTest {
         waitUntil { model.library.isLoaded }
         val oldId = "9033000000000000001"
         val validId = "9033000000000000002"
-        // 单剧搜索路径：标题完全相等且详情有分集的唯一候选 → 落盘。
-        gateway.candidates = listOf(Series(id = validId, title = "预约测试剧", badge = "75集"))
+        // 季签唯一标题命中：可信来源，解析后持久化为已确认映射。
+        gateway.seasonSourceId = oldId
+        gateway.seasonRows = listOf(
+            SeasonEntry(series = Series(id = validId, title = "预约测试剧", badge = "75集"), number = 1),
+        )
         gateway.playableIds = setOf(validId)
         val oldSeed = Series(id = oldId, title = "预约测试剧", badge = "10万人预约")
         model.library.upsertLocalReservation(oldSeed, publishAt = System.currentTimeMillis() - 1_000L)
 
         model.openDetail(oldSeed)
         waitUntil { model.library.localReservation(oldId)?.resolvedSeriesId == validId }
-        val queryCount = gateway.seasonQueries.size + gateway.candidateQueries.size
+        // 只统计预约解析请求（入口 ID 的季签 + 搜索）；详情页自身的季签补充不算解析。
+        fun resolveQueries() = gateway.seasonQueries.count { it == oldId } + gateway.candidateQueries.size
+        val queryCount = resolveQueries()
 
         // 后续目标详情无分集且搜索给出另一个候选：均不得覆盖已确认映射或重复查询。
         gateway.mappedEpisodes = emptyList()
@@ -853,11 +922,11 @@ class AppViewModelDetailRefreshTest {
         model.openDetail(oldSeed)
         waitUntil { !model.state.value.detail.loading }
         assertEquals(validId, model.library.localReservation(oldId)?.resolvedSeriesId)
-        assertEquals("已确认映射不应重复解析", queryCount, gateway.seasonQueries.size + gateway.candidateQueries.size)
+        assertEquals("已确认映射不应重复解析", queryCount, resolveQueries())
 
         model.refreshLibraryState()
         idleMain()
-        assertEquals("后台不得覆盖已确认映射", queryCount, gateway.seasonQueries.size + gateway.candidateQueries.size)
+        assertEquals("后台不得覆盖已确认映射", queryCount, resolveQueries())
         assertEquals(validId, model.library.localReservation(oldId)?.resolvedSeriesId)
     }
 
@@ -877,7 +946,7 @@ class AppViewModelDetailRefreshTest {
 
         assertEquals(oldId, model.state.value.detail.series?.id)
         assertTrue(model.state.value.detail.reservationChoices.isEmpty())
-        assertTrue("未上线不得请求季签", gateway.seasonQueries.isEmpty())
+        // 详情页自身会正常拉季签用于展示；这里只验证未上线预约不会进入候选解析链路。
         assertTrue("未上线不得请求搜索，避免同名旧剧被误配", gateway.candidateQueries.isEmpty())
         assertEquals("", model.library.localReservation(oldId)?.resolvedSeriesId)
     }

@@ -66,13 +66,23 @@ fun ReservationChoiceDialog(
                             subtitle = candidate.badge.takeIf { it.isNotBlank() },
                         )
                         Text(
-                            candidate.badge.ifBlank { candidate.description.ifBlank { "共 ${candidate.episodes.size} 集" } },
+                            candidate.badge.ifBlank { "共 ${candidate.episodes.size} 集" },
                             style = MaterialTheme.typography.labelMedium,
                             color = Paper.Secondary,
-                            maxLines = 2,
+                            maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             textAlign = TextAlign.Center,
                         )
+                        if (candidate.description.isNotBlank()) {
+                            Text(
+                                candidate.description.trim(),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Paper.Secondary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
                     }
                 }
             }

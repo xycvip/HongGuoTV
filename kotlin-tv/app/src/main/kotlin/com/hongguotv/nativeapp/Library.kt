@@ -618,7 +618,7 @@ class Library(context: Context) {
         return true
     }
 
-    /** 标记某条本机预约的上线提醒已确认（用户点开或关闭弹窗），不再重复弹出。 */
+    /** 标记某条本机预约的上线提醒已确认（notifiedAt），预约列表不再作为待提醒展示；不删除预约记录。 */
     fun acknowledgeLocalReservation(seriesId: String, now: Long = System.currentTimeMillis()): Boolean {
         val prev = localReservation(seriesId) ?: return false
         if (prev.notifiedAt > 0L) return false

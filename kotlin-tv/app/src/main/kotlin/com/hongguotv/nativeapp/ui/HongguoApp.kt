@@ -36,7 +36,6 @@ import com.hongguotv.nativeapp.ui.components.AmbientBackground
 import com.hongguotv.nativeapp.ui.components.ApiStatusDialog
 import com.hongguotv.nativeapp.ui.components.LoadingState
 import com.hongguotv.nativeapp.ui.components.LoginPromptDialog
-import com.hongguotv.nativeapp.ui.components.ReservationAlertDialog
 import com.hongguotv.nativeapp.ui.components.ReservationChoiceDialog
 import com.hongguotv.nativeapp.ui.components.ToastHost
 import com.hongguotv.nativeapp.ui.components.UpdateDialog
@@ -856,31 +855,7 @@ fun HongguoApp(vm: AppViewModel) {
             }
         },
     )
-    // 应用内「预约已上线」集中提醒：多部已上线剧在一个界面展示，不再逐部排队弹出。
-    // 播放中暂缓（不打断观看、不丢队列）；更新/登录/接口状态弹窗优先，避免多个 Dialog 叠在一起。
-    // 点某张海报：只确认该剧已读并按 ID 加载最新详情；「已读」/「全部已读」仅写已读，不删预约记录。
-    val alerts = state.reservationAlerts
-    if (
-        state.detail.reservationChoices.isEmpty() &&
-        alerts.isNotEmpty() &&
-        state.booted &&
-        route !is Route.Player &&
-        update.update == null &&
-        state.loginRequired == 0 &&
-        !showApiStatus
-    ) {
-        ReservationAlertDialog(
-            alerts = alerts,
-            onOpen = { item ->
-                vm.acknowledgeReservationAlert(item.series.id)
-                val seed = vm.detailSeed(item.series.id, item.series)
-                vm.openDetail(seed)
-                route = Route.Detail(seed.id, seed)
-            },
-            onAcknowledge = { item -> vm.acknowledgeReservationAlert(item.series.id) },
-            onAcknowledgeAll = { vm.acknowledgeReservationAlerts(alerts.map { it.series.id }) },
-        )
-    }
+    // 预约已上线提醒已改为非阻断 toast（由 AppViewModel 统一提示队列发出），不再自动弹窗。
     // 预约已上线入口遇到多部同名可播剧：用户自己选，不替用户猜。
     val reservationChoices = state.detail.reservationChoices
     if (reservationChoices.isNotEmpty()) {

@@ -487,6 +487,12 @@ private fun MobileAppContent(
         route = if (backStack.isNotEmpty()) backStack.removeAt(backStack.lastIndex) else MobileRoute.Main
     }
 
+    // 详情覆盖层关闭（返回/起播/外部跳转）时清掉可能残留的同名候选弹窗数据，
+    // 避免离开详情后弹窗仍盖在首页上。
+    LaunchedEffect(detailOverlayOpen) {
+        if (!detailOverlayOpen) vm.dismissReservationChoices()
+    }
+
     // 局域网视频流转 / 回家续播：一次性开播请求，消费后立即清空。
     LaunchedEffect(state.lanOpen) {
         val open = state.lanOpen ?: return@LaunchedEffect
@@ -1288,31 +1294,7 @@ private fun MobileAppContent(
             }
         },
     )
-    // 应用内「预约已上线」集中提醒：多部已上线剧在一个界面展示，不再逐部排队弹出。
-    // 播放中暂缓（不打断观看、不丢队列）；更新/登录/账号面板/评论/演员弹层打开时让位，
-    // 避免多个弹层叠加。点某张海报 → 只确认该剧已读并按 ID 加载最新详情；「已读」/「全部已读」不删预约记录。
-    val alerts = state.reservationAlerts
-    if (
-        state.detail.reservationChoices.isEmpty() &&
-        alerts.isNotEmpty() &&
-        state.booted &&
-        route !is MobileRoute.Player &&
-        !update.visible &&
-        state.loginRequired == 0 &&
-        !state.accountSheetOpen &&
-        commentSheet == null &&
-        state.actor.actor == null
-    ) {
-        MobileReservationAlertDialog(
-            alerts = alerts,
-            onOpen = { item ->
-                vm.acknowledgeReservationAlert(item.series.id)
-                openDetail(vm.detailSeed(item.series.id, item.series))
-            },
-            onAcknowledge = { item -> vm.acknowledgeReservationAlert(item.series.id) },
-            onAcknowledgeAll = { vm.acknowledgeReservationAlerts(alerts.map { it.series.id }) },
-        )
-    }
+    // 预约已上线提醒已改为非阻断 toast（由 AppViewModel 统一提示队列发出），不再自动弹窗。
     // 预约已上线入口遇到多部同名可播剧：用户自己选，不替用户猜（与 TV 端共用状态与选择方法）。
     val reservationChoices = state.detail.reservationChoices
     if (reservationChoices.isNotEmpty()) {

@@ -76,6 +76,8 @@ import com.hongguotv.nativeapp.ui.components.qrPngBytes
 import com.hongguotv.nativeapp.AdbLink
 import com.hongguotv.nativeapp.AppUpdateInstaller
 import com.hongguotv.nativeapp.BuildConfig
+import com.hongguotv.nativeapp.DeviceForm
+import com.hongguotv.nativeapp.DeviceFormDetector
 import com.hongguotv.nativeapp.HeroSource
 import com.hongguotv.nativeapp.ui.player.FeedHistoryPolicy
 import com.hongguotv.nativeapp.Library
@@ -809,6 +811,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val noticeQueue = ArrayDeque<Pair<String, NoticeKind>>()
     private val noticeLock = Any()
     private var noticeJob: Job? = null
+    /**
+     * 进程内「本次已发过上线 toast」的预约 ID 集合：只用于通知去重，
+     * 不写回 notifiedAt、不落盘、不改变预约列表的未读/已读语义。
+     */
+    private val onlineToastNotifiedIds: MutableSet<String> = java.util.Collections.synchronizedSet(HashSet())
+    /**
+     * 冷启动基线是否已建立：首次检查只把当时已在待提醒列表里的历史未读记为「已提醒」，
+     * 不把它们误当成「本次新上线」发通知；之后只有新进入待提醒状态的剧才提示。
+     */
+    @Volatile private var onlineAlertBaselineReady = false
+    /**
+     * 本次会话已解析出「同名多部候选」的预约入口 → 候选列表：避免后台映射每轮重试时
+     * 反复请求季签/搜索并逐一验证详情；用户选择或关闭弹窗后仍保留，供再次进入复用。
+     */
+    private val reservationChoiceCache = java.util.concurrent.ConcurrentHashMap<String, List<com.hongguotv.core.Series>>()
+    /**
+     * 仅由「单剧原始搜索唯一命中」建立的会话别名：只在本次进程内直进，不得被后台映射当成
+     * 已确认映射再落盘（避免官方索引延迟时把同名旧剧持久化）。
+     */
+    private val searchDerivedAliasIds: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     /** init 中会同步调用 startBoot()，该标志也必须在 init 前就绪，否则会被后续初始化器重置。 */
     private var bootStarted = false
     /** init 会把 LAN 钩子注册到进程单例，后台线程可能立即回调 acceptHandoff() 使用该序号。 */
@@ -833,7 +855,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         JsRuntimeDiagnostics.install { name, fields ->
             PlaybackDiagnostics.event(name, "QuickJS runtime", fields)
         }
-        // 本机预约上线检查：应用在前台时每分钟看一次，到点后驱动应用内「预约已上线」弹窗。
+        // 本机预约上线检查：应用在前台时每分钟看一次，到点后以一条合并 toast 提醒，不弹阻断窗。
         viewModelScope.launch {
             while (true) {
                 delay(60_000)
@@ -1812,7 +1834,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     _state.update { it.copy(detail = it.detail.copy(reserved = true)) }
                 }
                 // 云端预约成功也落一条本机镜像（同一套记录模型，cloudMirror=true）：
-                // 离线/未登录时仍可见、可随局域网同步到另一台设备，并纳入「预约已上线」应用内弹窗；
+                // 离线/未登录时仍可见、可随局域网同步到另一台设备，并纳入「预约已上线」toast 提醒统计；
                 // 之后云端在别处取消时，镜像可凭标记被同步移除而不是被当成纯本机预约重新上传。
                 saveLocalReservation(
                     series,
@@ -1858,7 +1880,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             now = now,
             cloudMirror = cloudMirror,
         )
-        // 预约时该剧已到上线时间（或重新预约一部已上线剧）：直接记已读，避免刚约完就弹「预约已上线」。
+        // 预约时该剧已到上线时间（或重新预约一部已上线剧）：直接记已读，避免刚约完就触发「预约已上线」toast。
         if (saved.publishAt > 0L && saved.publishAt <= now) {
             library.acknowledgeLocalReservation(series.id, now)
         }
@@ -2766,7 +2788,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // 主按钮据此切换 立即预约/取消预约。
                 refreshDetailReserved()
             }
-            // 云端预约里可能有更准确的上线时间/文案：回填到同剧本机预约，用于上线弹窗判断。
+            // 云端预约里可能有更准确的上线时间/文案：回填到同剧本机预约，用于上线提醒判断。
             // 云同步关闭 = 严格隔离：不把账号侧数据写入本机预约，只维护账号页只读缓存。
             if (_state.value.account.syncEnabled) {
                 syncLocalMetaFromCloud(all)
@@ -2921,7 +2943,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (epoch != accountEpoch) return
         if (!_state.value.account.syncEnabled) return
 
-        // 下载云端独有预约为本机镜像；已上线的直接记已读，避免一开同步就被「已上线」弹窗轰炸。
+        // 下载云端独有预约为本机镜像；已上线的直接记已读，避免一开同步就被「已上线」toast 轰炸。
         plan.download.forEach { row ->
             if (library.localReservation(row.series.id) != null) return@forEach
             val saved = library.upsertLocalReservation(
@@ -4489,7 +4511,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * 已上线剧的本机预约自愈：详情页确认真实分集或在播状态后，若本机预约记录的 publishAt 为 0
      * （典型来源是详情加载空窗期误约了已上线剧），补成当前时刻并标已读，
-     * 让它从「我的预约·未上线」归入「已上线」，且不触发「预约已上线」弹窗。
+     * 让它从「我的预约·未上线」归入「已上线」，且不触发「预约已上线」toast。
      * 只处理 publishAt<=0 的记录，不覆盖正常的未来上线时间。
      */
     private fun healOnlineLocalReservation(seriesId: String) {
@@ -4604,7 +4626,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return 0L to ""
     }
 
-    /** 检查已到点且未提醒过的本机预约，更新全局「预约已上线」弹窗队列。 */
+    /** 检查已到点且未提醒过的本机预约，更新待提醒队列，并以一条合并 toast 通知本次新上线的剧。 */
     private fun refreshReservationAlerts() {
         if (!library.isLoaded) return
         refreshOnlineReservationMappings()
@@ -4613,6 +4635,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val due = active
             .filter { it.pendingOnlineAlert(now) }
             .sortedWith(compareBy({ it.publishAt }, { it.reservedAt }))
+        if (!onlineAlertBaselineReady) {
+            // 冷启动首次检查：已处于待提醒的历史未读只做基线预热，不当作本次新上线通知。
+            onlineAlertBaselineReady = true
+            synchronized(onlineToastNotifiedIds) {
+                onlineToastNotifiedIds.addAll(due.map { it.series.id })
+            }
+        } else {
+            // 通知放在 staleOnline 分支之前并先记账：refreshLibraryState() 会再次进入本方法，
+            // 届时去重集合已包含本批 ID，不会漏通知也不会重复通知。
+            notifyNewlyOnlineReservations(due)
+        }
         // 定时轮询到点后，「我的预约」里展示中的本机行 online 状态也要跟着变：
         // 若展示状态落后于本地记录，顺带刷一次 library 状态（刷新后两者一致，不会再进入本分支）。
         val shownLocal = _state.value.library.reservations
@@ -4629,12 +4662,48 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { st -> if (st.reservationAlerts == due) st else st.copy(reservationAlerts = due) }
     }
 
-    /** 前台/定时检查本机预约是否到点上线（应用内弹窗的数据来源），并同步已上线状态。 */
+    /**
+     * 本次新进入「已到点且未提醒」状态的剧合并成一条 toast；已通知过的 ID 只记在进程内集合，
+     * 不借用 notifiedAt，因此通知自动消失后预约在列表里仍是未读。
+     */
+    private fun notifyNewlyOnlineReservations(due: List<LocalReservation>) {
+        if (due.isEmpty()) return
+        val newly = synchronized(onlineToastNotifiedIds) {
+            due.filter { it.series.id !in onlineToastNotifiedIds }
+        }
+        if (newly.isEmpty()) return
+        val entry = when (runCatching { DeviceFormDetector.detect(getApplication()) }.getOrDefault(DeviceForm.PHONE)) {
+            DeviceForm.TV -> "追剧 - 预约"
+            else -> "我的 - 预约"
+        }
+        val text = reservationOnlineToastText(newly, entry) ?: return
+        // 文案与当前显示/队列中已有的提示完全相同时，toast() 会拒绝入队；
+        // 此时不记去重 ID，等下一次检查再补发，避免两批同数量新上线被永久吞掉。
+        if (!enqueueToast(text, NoticeKind.INFO)) return
+        synchronized(onlineToastNotifiedIds) {
+            newly.forEach { onlineToastNotifiedIds.add(it.series.id) }
+        }
+    }
+
+    /** 按本次新上线数量生成 toast 文案；剧名优先取预约记录，空剧名给出非空兜底。 */
+    internal fun reservationOnlineToastText(
+        newlyOnline: List<LocalReservation>,
+        entryLabel: String,
+    ): String? = when (newlyOnline.size) {
+        0 -> null
+        1 -> {
+            val title = newlyOnline[0].series.title.trim().ifBlank { "未命名剧集" }
+            "《$title》已上线，请前往「$entryLabel」查看"
+        }
+        else -> "你预约的 ${newlyOnline.size} 部剧集已上线，请前往「$entryLabel」查看"
+    }
+
+    /** 前台/定时检查本机预约是否到点上线（非阻断 toast 的数据来源），并同步已上线状态。 */
     fun checkOnlineReservations() {
         refreshReservationAlerts()
     }
 
-    /** 用户已看/关闭某条上线提醒：写已读并推进队列下一条。 */
+    /** 用户已看/确认某条上线提醒：只推进该预约的已读时间（notifiedAt），不删除预约记录。 */
     fun acknowledgeReservationAlert(seriesId: String) {
         if (!library.isLoaded) return
         if (library.acknowledgeLocalReservation(seriesId, System.currentTimeMillis())) {
@@ -4895,9 +4964,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             ?: (if (library.isLoaded) library.localReservation(seriesId)?.resolvedSeriesId?.takeIf { it.isNotBlank() } else null)
             ?: seriesId
 
-    /** 预约上线解析结果：唯一正片 / 同名多部候选（交用户选）/ 无结果。 */
+    /**
+     * 预约上线解析结果：唯一正片 / 同名多部候选（交用户选）/ 无结果。
+     * [Target.detail] 为验证可播时已拉到的详情，供详情页直接复用，避免重复请求；
+     * [Target.persistable] 表示该映射来源是否足够精确可后台落盘（仅原始搜索唯一命中不自动落盘）。
+     */
     private sealed interface ReservationResolution {
-        data class Target(val seriesId: String) : ReservationResolution
+        data class Target(
+            val seriesId: String,
+            val detail: Detail? = null,
+            val persistable: Boolean = true,
+        ) : ReservationResolution
         data class Choices(val candidates: List<Series>) : ReservationResolution
         object None : ReservationResolution
     }
@@ -4910,14 +4987,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             .any { it.reservationId == seed.id && it.series.id != seed.id }
     }
 
-    /** 目标剧 ID 必须有真实可播分集，才可作为正式正片映射。 */
-    private suspend fun verifiedPlayableTarget(target: String): String? {
+    /** 目标剧 ID 必须有真实可播分集，才可作为正式正片映射；返回验证通过的详情供复用。 */
+    private suspend fun verifiedPlayableDetail(target: String): Detail? {
         if (!RESERVATION_ID.matches(target)) return null
-        val hasEpisodes = withContext(Dispatchers.IO) {
-            val detail = runCatching { repository.detail(target) }.getOrNull() ?: return@withContext false
-            DetailReservationPolicy.playableEpisodeCount(detail.episodes, target) > 0
-        }
-        return target.takeIf { hasEpisodes }
+        val detail = withContext(Dispatchers.IO) {
+            runCatching { repository.detail(target) }.getOrNull()
+        } ?: return null
+        return detail.takeIf { DetailReservationPolicy.playableEpisodeCount(it.episodes, target) > 0 }
+    }
+
+    /** 记录并复用「同名多部候选」结果，避免后台映射反复请求与验证。 */
+    private fun choices(key: String, candidates: List<Series>): ReservationResolution.Choices {
+        reservationChoiceCache[key] = candidates
+        return ReservationResolution.Choices(candidates)
     }
 
     /**
@@ -4933,51 +5015,67 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val row = if (library.isLoaded) library.localReservation(seed.id) else null
         val title = seed.title.trim().ifBlank { row?.series?.title?.trim().orEmpty() }
         // 1) 已确认过的映射：此前已按同一标准验证落盘，直接沿用，不重复查询/覆盖。
-        val confirmed = row?.resolvedSeriesId?.trim().orEmpty()
+        val persisted = row?.resolvedSeriesId?.trim().orEmpty()
+        val confirmed = persisted
             .ifBlank { canonicalSeriesById[seed.id]?.id?.takeIf { it != seed.id }.orEmpty() }
         if (confirmed.isNotEmpty() && confirmed != seed.id) {
-            return if (verifiedPlayableTarget(confirmed) != null) ReservationResolution.Target(confirmed)
+            val detail = verifiedPlayableDetail(confirmed)
+            val persistable = persisted.isNotEmpty() || seed.id !in searchDerivedAliasIds
+            return if (detail != null) ReservationResolution.Target(confirmed, detail, persistable)
             else ReservationResolution.None
         }
         // 2) 登录态云端已上线预约行：同一行直接给出预约凭证与正片 series_id。
         val cloud = (cloudReservations + _state.value.account.cloudCacheReservations)
             .firstOrNull { it.online && it.reservationId == seed.id && it.series.id != seed.id }
             ?.series?.id?.takeIf { RESERVATION_ID.matches(it) }
-        if (cloud != null && verifiedPlayableTarget(cloud) != null) {
-            return ReservationResolution.Target(cloud)
+        if (cloud != null) {
+            val detail = verifiedPlayableDetail(cloud)
+            if (detail != null) return ReservationResolution.Target(cloud, detail)
         }
         // 3) 仅确认已上线（到点 / 云端在线）才继续解析；未上线预约保持原 ID，不搜索。
         val online = row?.isOnline(now) == true ||
             _state.value.library.reservations.firstOrNull { it.series.id == seed.id }?.online == true ||
             cloud != null
         if (!online || title.isEmpty()) return ReservationResolution.None
+        // 本会话已解析出过同名多部候选：直接复用，避免反复请求季签/搜索与验证详情。
+        reservationChoiceCache[seed.id]?.takeIf { it.isNotEmpty() }?.let { return ReservationResolution.Choices(it) }
         // 4) 多季：官方季签里按完整预约标题精确匹配（同名多季同样交给用户选）。
+        //    季签命中但全部不可播时，结果限定在同 IP 系列内，直接判定无结果，不再回落到全局搜索，
+        //    避免同名旧剧被误配。
         val seasons = runCatching {
             withContext(Dispatchers.IO) { repository.seasons(seed.id) }
         }.getOrNull().orEmpty()
         val seasonHits = seasons.filter { entry ->
             !entry.upcoming && entry.series.id != seed.id && entry.series.title.trim() == title
         }
-        if (seasonHits.size == 1) {
-            val id = seasonHits[0].series.id
-            if (verifiedPlayableTarget(id) != null) return ReservationResolution.Target(id)
-        } else if (seasonHits.size > 1) {
-            val playable = seasonHits.map { it.series }.filter { verifiedPlayableTarget(it.id) != null }
-            if (playable.size == 1) return ReservationResolution.Target(playable[0].id)
-            if (playable.size > 1) return ReservationResolution.Choices(playable)
+        if (seasonHits.isNotEmpty()) {
+            val playable = ArrayList<Pair<Series, Detail>>()
+            for (entry in seasonHits) {
+                val detail = verifiedPlayableDetail(entry.series.id) ?: continue
+                playable += entry.series to detail
+            }
+            return when (playable.size) {
+                0 -> ReservationResolution.None
+                1 -> ReservationResolution.Target(playable[0].first.id, playable[0].second)
+                else -> choices(seed.id, playable.map { it.first })
+            }
         }
         // 5) 单剧（无季签）：官方原始搜索的精确标题候选，唯一直接采用，同名多部交用户选。
+        //    搜索来源的唯一命中只在本次会话内直进，不后台自动落盘（避免数据延迟时把同名旧剧持久化）。
         val searched = runCatching {
             withContext(Dispatchers.IO) { repository.searchCandidates(title) }
         }.getOrNull().orEmpty()
         val verified = searched
             .filter { it.id != seed.id && RESERVATION_ID.matches(it.id) && it.title.trim() == title }
-            .filter { verifiedPlayableTarget(it.id) != null }
             .distinctBy { it.id }
+            .mapNotNull { candidate ->
+                val detail = verifiedPlayableDetail(candidate.id) ?: return@mapNotNull null
+                candidate to detail
+            }
         return when (verified.size) {
             0 -> ReservationResolution.None
-            1 -> ReservationResolution.Target(verified[0].id)
-            else -> ReservationResolution.Choices(verified)
+            1 -> ReservationResolution.Target(verified[0].first.id, verified[0].second, persistable = false)
+            else -> choices(seed.id, verified.map { it.first })
         }
     }
 
@@ -4991,6 +5089,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val pending = library.localReservations()
             .filter { row ->
                 row.isOnline(now) && row.resolvedSeriesId.isBlank() && row.series.title.isNotBlank() &&
+                    !reservationChoiceCache.containsKey(row.series.id) &&
+                    row.series.id !in searchDerivedAliasIds &&
                     now - (reservationMappingAttemptAt[row.series.id] ?: 0L) >= RESERVATION_MAPPING_RETRY_MS
             }
             .take(RESERVATION_MAPPING_BATCH)
@@ -4998,7 +5098,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         pending.forEach { reservationMappingAttemptAt[it.series.id] = now }
         reservationMappingJob = viewModelScope.launch {
             pending.forEach { row ->
-                val target = (resolveReservationEntry(row.series) as? ReservationResolution.Target)?.seriesId
+                val target = (resolveReservationEntry(row.series) as? ReservationResolution.Target)
+                    ?.takeIf { it.persistable }?.seriesId
                     ?: return@forEach
                 val current = if (library.isLoaded) library.localReservation(row.series.id) else null
                 if (current != null && current.active && current.resolvedSeriesId.isBlank() &&
@@ -5116,6 +5217,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         detailJob = viewModelScope.launch {
             val startedAt = SystemClock.elapsedRealtime()
             var currentSeriesId = series.id
+            // 原始搜索唯一命中只在本次会话内直进，不把该猜测结果持久化为长期映射。
+            var allowPersistMapping = true
             try {
                 PlaybackDiagnostics.event("DETAIL_REQUEST_START", "详情接口开始", mapOf("seriesId" to currentSeriesId))
                 var data = RequestScope().runSuspending {
@@ -5130,7 +5233,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         is ReservationResolution.Target -> {
                             val targetId = resolution.seriesId
                             if (targetId != series.id) {
-                                val targetData = runCatching {
+                                allowPersistMapping = resolution.persistable
+                                val targetData = resolution.detail ?: runCatching {
                                     RequestScope().runSuspending {
                                         withContext(Dispatchers.IO) { repository.detail(targetId) }
                                     }
@@ -5139,6 +5243,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                     DetailReservationPolicy.playableEpisodeCount(targetData.episodes, targetData.series.id) > 0 &&
                                     generation == detailGeneration && _state.value.detail.series?.id == series.id
                                 ) {
+                                    if (!resolution.persistable) searchDerivedAliasIds.add(series.id)
+                                    else searchDerivedAliasIds.remove(series.id)
                                     val targetSeries = mergedDetailSeries(targetData.series, series)
                                     rememberCanonicalSeries(series.id, targetSeries)
                                     activeDetailId = targetId
@@ -5229,7 +5335,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 var mappingPersisted = false
                 // 只有详情确实带回可播分集，且旧记录尚无已确认映射时，才落盘正片 ID，
                 // 避免失败/错误映射覆盖之前已确认的有效映射。
-                if (switchedFromId != null && episodeCount > 0 && library.isLoaded) {
+                if (switchedFromId != null && episodeCount > 0 && allowPersistMapping && library.isLoaded) {
                     val oldRow = library.localReservation(switchedFromId)
                     if (oldRow != null && oldRow.resolvedSeriesId.isBlank()) {
                         mappingPersisted = library.updateLocalReservationResolvedSeries(
@@ -5278,6 +5384,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun chooseReservationCandidate(candidate: Series) {
         val entryId = _state.value.detail.series?.id.orEmpty()
         if (entryId.isBlank() || candidate.id.isBlank()) return
+        reservationChoiceCache.remove(entryId)
+        searchDerivedAliasIds.remove(entryId)
         _state.update { st ->
             st.copy(detail = st.detail.copy(reservationChoices = emptyList()))
         }
@@ -5357,6 +5465,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             socialJob?.cancel()
             socialJob = null
             socialGeneration++
+            // 离开/切换详情后不再保留上一部预约入口的同名候选弹窗，避免跨页残留。
+            dismissReservationChoices()
             PlaybackDiagnostics.event("DETAIL_SCOPE_END", "离开当前详情生命周期", mapOf("seriesId" to (previous ?: "")))
         }
     }
@@ -10267,16 +10377,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 不再各自计时或 clearToast，避免「东一个提示、西一个提示」。
      */
     fun toast(message: String, kind: NoticeKind? = null) {
+        enqueueToast(message, kind)
+    }
+
+    /** 实际入队实现：返回是否成功入队；同文案已在显示/排队时返回 false，供预约通知决定是否记账。 */
+    private fun enqueueToast(message: String, kind: NoticeKind? = null): Boolean {
         val clean = message.trim()
-        if (clean.isEmpty()) return
+        if (clean.isEmpty()) return false
         val resolved = kind ?: inferNoticeKind(clean)
         synchronized(noticeLock) {
             // 当前正在显示或队列里已有同一句：忽略重复，避免连点刷屏。
-            if (_state.value.toast == clean || noticeQueue.any { it.first == clean }) return
+            if (_state.value.toast == clean || noticeQueue.any { it.first == clean }) return false
             if (noticeQueue.size >= 4) noticeQueue.removeFirst()
             noticeQueue.addLast(clean to resolved)
         }
         pumpNotices()
+        return true
     }
 
     /** 文案兜底分类：明显失败标红，明显成功标绿，其余中性。调用方可显式传 kind 覆盖。 */
