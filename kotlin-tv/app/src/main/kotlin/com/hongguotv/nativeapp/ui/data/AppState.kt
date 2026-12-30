@@ -163,6 +163,11 @@ data class DetailState(
     val reserved: Boolean = false,
     /** 当前剧是否处于待上线可预约态（详情成功但无分集，且季信息未否定）；详情页据此显示预约入口。 */
     val reservable: Boolean = false,
+    /**
+     * 当前剧是否已上线（真实可播分集 / 季列表明确非待上线 / 预约上线时间已到点）。
+     * 预约按钮必须让位于本状态：已上线时不再显示「立即预约 / 取消预约」。
+     */
+    val online: Boolean = false,
     /** 当前剧的预约凭证（官方 item_id）；来自季条目/日历/新剧预约/云端或本机预约记录，空表示只能本机预约。 */
     val reserveId: String = "",
 )
@@ -308,8 +313,8 @@ data class SettingsSnapshot(
     val playerGestures: com.hongguotv.nativeapp.PlayerGestureSettings = com.hongguotv.nativeapp.PlayerGestureSettings(),
     /** 单击/双击画面的动作配置。默认单击切换播控、双击暂停/播放。 */
     val tapGestures: com.hongguotv.nativeapp.TapGestureSettings = com.hongguotv.nativeapp.TapGestureSettings(),
-    /** 自动降低分辨率：非 8 对齐的 1080p 档自动降到低分辨率，默认关闭。 */
-    val autoDowngradeNonAligned: Boolean = false,
+    /** 自动降低分辨率：非 8 对齐的 1080p 档自动降到低分辨率；实际默认值由设备形态决定（电视端开启）。 */
+    val autoDowngradeNonAligned: Boolean = true,
     val seekStepSeconds: Int = 10,
     // ---- 画面 ----
     /** 界面整体缩放百分比，100 为原尺寸；驱动字体、圆角与布局尺寸（见 Theme.kt）。 */

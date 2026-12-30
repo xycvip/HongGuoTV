@@ -291,8 +291,9 @@ private fun DetailContent(
     // 主按钮在可预约（或已预约需取消）时显示预约/取消预约入口。
     val unplayable = episodes.isEmpty()
     val reservable = state.reservable
-    // 已预约但暂无正片时也保留取消入口（例如刚上线但分集尚未放出）。
-    val reserveAction = unplayable && (reservable || reserved)
+    // 已上线优先于预约状态：只有未上线剧才显示「立即预约 / 取消预约」；
+    // 已上线但暂无正片（分集未放出或详情加载失败）时显示已上线/暂无正片，不再挂预约入口。
+    val reserveAction = unplayable && !state.online && (reservable || reserved)
     // 无正片时把播放入口整体拦成空操作：主按钮与选集格子的点击都不再进入播放器。
     val guardedOnPlay: (Int, Long) -> Unit = if (unplayable) { _, _ -> } else onPlay
 

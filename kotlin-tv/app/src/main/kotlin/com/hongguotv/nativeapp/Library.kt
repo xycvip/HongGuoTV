@@ -54,6 +54,8 @@ class Library(context: Context) {
     private companion object {
         const val KEY_EPISODE_PROGRESS = "episodeProgress-v1"
         const val KEY_RESERVATIONS = "reservations-v1"
+        const val KEY_AUTO_DOWNGRADE = "autoDowngradeNonAligned"
+        const val KEY_AUTO_DOWNGRADE_MIGRATED = "autoDowngradeNonAlignedMigrated"
         @Volatile private var processPersistence: PersistenceQueues? = null
 
         private fun persistenceFor(context: Context): PersistenceQueues {
@@ -65,6 +67,8 @@ class Library(context: Context) {
     }
 
     private val app = context.applicationContext
+    /** 电视端新安装默认开启绿屏降档；手机端维持原默认关闭，不受本次调整影响。 */
+    private val defaultAutoDowngradeNonAligned = DeviceFormDetector.detect(app) == DeviceForm.TV
     private val persistence = persistenceFor(app)
 
     /** 观看时长账本（按天+剧累加真实秒数），与观看历史解耦，供「观看统计」页使用。 */
@@ -762,11 +766,30 @@ class Library(context: Context) {
     }
     /**
      * 自动降低分辨率：检测到长边非 8 倍数对齐的 1080p 档（部分设备会顶部绿屏并卡死）时，
-     * 自动降到低分辨率播放。设备本地偏好，默认关闭。
+     * 自动降到低分辨率播放。设备本地偏好，电视端默认开启、手机端默认关闭。
+     *
+     * 旧版本升级迁移：单个 boolean 无法区分「从未设置」与「主动关闭」，用一次性迁移标记区分——
+     * 电视端从未设置过（旧 key 不存在）→ 默认开启；之前明确关闭过（旧 key 为 false）→ 保持关闭。
+     * 之后每次启动直接读持久化值，绝不强制覆盖用户手动选择。
      */
     var autoDowngradeNonAligned: Boolean
-        get() = prefs.getBoolean("autoDowngradeNonAligned", false)
-        set(value) { prefs.edit().putBoolean("autoDowngradeNonAligned", value).apply() }
+        get() {
+            if (defaultAutoDowngradeNonAligned && !prefs.getBoolean(KEY_AUTO_DOWNGRADE_MIGRATED, false)) {
+                val initial = if (prefs.contains(KEY_AUTO_DOWNGRADE)) {
+                    prefs.getBoolean(KEY_AUTO_DOWNGRADE, false)
+                } else true
+                prefs.edit()
+                    .putBoolean(KEY_AUTO_DOWNGRADE_MIGRATED, true)
+                    .putBoolean(KEY_AUTO_DOWNGRADE, initial).apply()
+                return initial
+            }
+            return prefs.getBoolean(KEY_AUTO_DOWNGRADE, defaultAutoDowngradeNonAligned)
+        }
+        set(value) {
+            prefs.edit()
+                .putBoolean(KEY_AUTO_DOWNGRADE_MIGRATED, true)
+                .putBoolean(KEY_AUTO_DOWNGRADE, value).apply()
+        }
     var playbackSpeed: Float
         get() = state().settings.speed
         set(value) { val next = PlaybackSpeed.normalize(value); if (next != playbackSpeed) { state().settings = state().settings.copy(speed = next); put("playbackSpeed", next) } }
@@ -819,7 +842,7 @@ class Library(context: Context) {
         danmakuMergeRepeat = true
         controlFollowRotation = true
         rotationScope = RotationScope.HORIZONTAL_VERTICAL
-        autoDowngradeNonAligned = false
+        autoDowngradeNonAligned = defaultAutoDowngradeNonAligned
     }
 
     /** Restore playback/interface preferences while retaining all user library data. */
@@ -831,7 +854,7 @@ class Library(context: Context) {
             .remove("danmakuMergeRepeat")
             .remove("danmakuFollowRotation").remove("controlFollowRotation")
             .remove("rotationScope")
-            .remove("autoDowngradeNonAligned").apply()
+            .remove(KEY_AUTO_DOWNGRADE).remove(KEY_AUTO_DOWNGRADE_MIGRATED).apply()
         writes.submit(mapOf(
             "quality" to { defaults.quality }, "playbackSpeed" to { defaults.speed },
             "autoNext" to { defaults.autoNext },

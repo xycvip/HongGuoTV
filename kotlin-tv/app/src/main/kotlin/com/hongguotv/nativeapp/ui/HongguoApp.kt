@@ -586,7 +586,12 @@ fun HongguoApp(vm: AppViewModel) {
                         state = state,
                         snapshot = snapshot,
                         onTab = { tab = it },
-                        onDetail = { series -> vm.openDetail(series); route = Route.Detail(series.id, series) },
+                        onDetail = { series ->
+                            // 预约卡等入口携带的是预约时缓存的旧 Series：按 ID 解析本机最新剧卡再进详情。
+                            val seed = vm.detailSeed(series.id, series)
+                            vm.openDetail(seed)
+                            route = Route.Detail(seed.id, seed)
+                        },
                         onPlay = { series -> vm.openDetail(series); route = Route.Detail(series.id, series, autoplay = true) },
                         onResume = { series ->
                             if (resumingSeriesId == null) {
@@ -850,12 +855,12 @@ fun HongguoApp(vm: AppViewModel) {
             }
         },
     )
-    // 应用内「预约已上线」弹窗：按上线时间/预约时间排队逐一展示。
+    // 应用内「预约已上线」集中提醒：多部已上线剧在一个界面展示，不再逐部排队弹出。
     // 播放中暂缓（不打断观看、不丢队列）；更新/登录/接口状态弹窗优先，避免多个 Dialog 叠在一起。
-    // 点海报或「去看看」：写已读 + 进详情；点「知道了」：仅写已读，下一条提醒自动接上。
-    val pendingAlert = state.reservationAlerts.firstOrNull()
+    // 点某张海报：只确认该剧已读并按 ID 加载最新详情；「已读」/「全部已读」仅写已读，不删预约记录。
+    val alerts = state.reservationAlerts
     if (
-        pendingAlert != null &&
+        alerts.isNotEmpty() &&
         state.booted &&
         route !is Route.Player &&
         update.update == null &&
@@ -863,14 +868,15 @@ fun HongguoApp(vm: AppViewModel) {
         !showApiStatus
     ) {
         ReservationAlertDialog(
-            reservation = pendingAlert,
-            pendingCount = state.reservationAlerts.size,
-            onOpen = {
-                vm.acknowledgeReservationAlert(pendingAlert.series.id)
-                vm.openDetail(pendingAlert.series)
-                route = Route.Detail(pendingAlert.series.id, pendingAlert.series)
+            alerts = alerts,
+            onOpen = { item ->
+                vm.acknowledgeReservationAlert(item.series.id)
+                val seed = vm.detailSeed(item.series.id, item.series)
+                vm.openDetail(seed)
+                route = Route.Detail(seed.id, seed)
             },
-            onDismiss = { vm.acknowledgeReservationAlert(pendingAlert.series.id) },
+            onAcknowledge = { item -> vm.acknowledgeReservationAlert(item.series.id) },
+            onAcknowledgeAll = { vm.acknowledgeReservationAlerts(alerts.map { it.series.id }) },
         )
     }
 }

@@ -153,6 +153,13 @@ class LanHub private constructor(private val app: Context) {
     private var lastIdleRecentKey: String? = null
     /** 仅约束后台自动同步：频繁断连重连不反复全量同步；手动点同步不受此限制。 */
     @Volatile private var lastAutoSyncAt = 0L
+    /**
+     * 连接会话代次（仅主线程）：每次握手确认成功后的 onStateChanged(true) 递增。
+     * 用会话代次而非永久设备 ID 去重，保证同一台电视断联重连仍会立即同步一次，
+     * 同时避免连接状态反复回调或心跳恢复造成重复全量同步。
+     */
+    private var connectionSessionEpoch = 0L
+    private var lastSyncedSessionEpoch = 0L
     /** 同步发送失败后的静默重试任务，避免首包撞上握手窗口就长期挂「发送失败」。 */
     @Volatile private var syncRetryRunnable: Runnable? = null
     private var syncRetryAttempts = 0
@@ -1058,6 +1065,8 @@ class LanHub private constructor(private val app: Context) {
         lastRemotePlayStateAt = 0L
         lastStateRequestAt = 0L
         lastIdleRecentKey = null
+        // 新会话边界：清掉上一会话的 3 秒同步发送节流，使断联重连后立即同步不被拦截。
+        lastSyncRequestAt = 0L
     }
 
     /** 对端连接丢失（网络断联 / 主动断开）时清理连接态并给手机端明确提示。 */
@@ -1918,9 +1927,16 @@ class LanHub private constructor(private val app: Context) {
                 } else {
                     node?.send(peer.id, LanProtocol.Type.STATE_REQUEST)
                 }
-                // 首次同步统一由 onStateChanged 触发，避免这里重复发一轮；
-                // 「自动同步数据」关闭时仍保持连接，只是不自动发同步包（可手动点同步）。
-                if (LanPrefs.autoSync) autoSyncIfDue()
+                // 握手确认成功 = 新连接会话建立：立即双向同步一次（含同一台电视断联重连）。
+                // 用会话代次去重，避免连接状态反复回调 / 心跳恢复重复全量同步；
+                // 「自动同步数据」关闭时不因连接或重连发起同步，手动同步仍可用。
+                // 60 秒定时同步仍由 syncTick + autoSyncIfDue 负责。
+                val sessionEpoch = ++connectionSessionEpoch
+                if (LanPrefs.autoSync && lastSyncedSessionEpoch != sessionEpoch) {
+                    lastSyncedSessionEpoch = sessionEpoch
+                    lastAutoSyncAt = System.currentTimeMillis()
+                    syncNow(manual = false)
+                }
                 // 连上电视后不立刻推手机历史：先等电视第一条心跳（约 1.5s），
                 // 电视在播就不推、不打断（进度同步由「自动同步数据」负责）；电视没播再由「自动流转最近观看」推手机历史。
                 if (role == LanProtocol.Role.PHONE) {

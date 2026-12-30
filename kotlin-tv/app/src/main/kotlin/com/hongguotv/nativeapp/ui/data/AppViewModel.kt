@@ -4546,6 +4546,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         refreshReservationAlerts()
     }
 
+    /** 批量确认已读：只推进 notifiedAt，不删除预约记录，保留原有双端同步与去重语义。 */
+    fun acknowledgeReservationAlerts(seriesIds: Collection<String>) {
+        if (!library.isLoaded || seriesIds.isEmpty()) return
+        val now = System.currentTimeMillis()
+        var changed = false
+        seriesIds.distinct().forEach { id ->
+            if (library.acknowledgeLocalReservation(id, now)) changed = true
+        }
+        if (changed) refreshLibraryState() else refreshReservationAlerts()
+    }
+
     /** 用日历页拉回的官方上线时间补齐本机预约元数据（仅已预约的剧，避免无谓写盘）。 */
     private fun syncLocalMetaFromCalendar(items: List<CalendarItem>) {
         if (!library.isLoaded || items.isEmpty()) return
@@ -4734,6 +4745,52 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
+    /**
+     * 当前剧是否已上线：真实分集 / 季列表明确非待上线 / 本机或云端预约上线时间已到点，任一满足即可。
+     * 已上线状态优先于本地预约记录，防止已上线剧仍显示「立即预约 / 取消预约」。
+     */
+    private fun isSeriesOnline(
+        seriesId: String,
+        episodeCount: Int = 0,
+        seasonUpcoming: Boolean? = null,
+    ): Boolean {
+        if (episodeCount > 0 || seasonUpcoming == false) return true
+        val state = _state.value
+        if (state.detail.series?.id == seriesId && state.detail.online) return true
+        val now = System.currentTimeMillis()
+        if (library.isLoaded && library.localReservation(seriesId)?.isOnline(now) == true) return true
+        if (state.library.reservations.firstOrNull { it.series.id == seriesId }?.online == true) return true
+        val cloud = (cloudReservations + state.account.cloudCacheReservations)
+            .firstOrNull { it.series.id == seriesId }
+        return cloud != null && (cloud.online || (cloud.publishAt in 1..now))
+    }
+
+    /**
+     * 按剧集 ID 从本机已有最新数据解析详情种子：优先带真实分集或明确在播特征的剧卡，
+     * 避免把预约记录里缓存的旧 Series 对象直接当作详情页的最终数据。
+     * 最终仍由 [openDetail] 按 ID 向服务端拉取最新详情。
+     */
+    fun detailSeed(seriesId: String, fallback: Series): Series {
+        val candidates = ArrayList<Series>()
+        val current = _state.value.detail
+        if (current.series?.id == seriesId) {
+            current.detail?.series?.let { candidates += it }
+            candidates += current.series
+        }
+        if (library.isLoaded) {
+            library.favorites().firstOrNull { it.id == seriesId }?.let { candidates += it }
+            library.progress(seriesId)?.series?.let { candidates += it }
+        }
+        cloudReservations.firstOrNull { it.series.id == seriesId }?.series?.let { candidates += it }
+        _state.value.library.reservations.firstOrNull { it.series.id == seriesId }?.series?.let { candidates += it }
+        library.localReservation(seriesId)?.series?.let { candidates += it }
+        candidates += fallback
+        val unique = candidates.distinctBy { it.id }
+        return unique.firstOrNull { it.episodes.isNotEmpty() }
+            ?: unique.firstOrNull { DetailReservationPolicy.hasKnownPlayableHint(it) }
+            ?: unique.first()
+    }
+
     fun openDetail(series: Series) {
         val current = _state.value.detail
         if (current.series?.id == series.id && current.detail != null && !current.loading) {
@@ -4768,12 +4825,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         detailRelatedReadyId = null
         detailPrefetchAttemptedId = null
         clearDetailSocial()
+        val initialOnline = isSeriesOnline(series.id)
         _state.update {
             it.copy(detail = DetailState(
                 loading = true, series = series,
                 favorite = library.favorite(series.id),
                 reserved = isReserved(series.id),
                 reserveId = reservationIdFor(series.id),
+                reservable = !initialOnline && DetailReservationPolicy.reservable(0, null, series),
+                online = initialOnline,
             ))
         }
         // 详情页要显示准确的「立即预约/取消预约」，进页拉一次云端预约（`force=false` 由内部节流去重；
@@ -4794,6 +4854,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val progress = library.progress(series.id)
                 val resumeIndex = (progress?.episodeIndex ?: 0)
                     .coerceIn(0, (data.episodes.size - 1).coerceAtLeast(0))
+                val episodeCount = DetailReservationPolicy.playableEpisodeCount(data.episodes, data.series.id)
+                val online = isSeriesOnline(series.id, episodeCount)
                 // 待上线剧详情接口是空壳：用榜单卡片的封面/标题补齐，详情页才有海报、真名和背景。
                 val mergedSeries = mergedDetailSeries(data.series, series)
                 val mergedData = if (mergedSeries == data.series) data else data.copy(series = mergedSeries)
@@ -4811,10 +4873,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             episodeProgress = library.episodeProgress(series.id),
                             reserved = isReserved(data.series.id),
                             reserveId = reservationIdFor(data.series.id),
+                            // 已上线状态优先于预约状态：有真实分集、季列表或在场预约上线时间任一确认后，
+                            // 即使本地仍保留预约记录，也不再给出「立即预约 / 取消预约」入口。
+                            online = online,
                             // 详情成功但没有分集：JS 收紧后待上线剧就是这样返回的，先按待上线处理；
                             // 季列表回来后若明确当前剧在播（upcoming=false）再收回预约入口。
-                            reservable = DetailReservationPolicy.reservable(
-                                DetailReservationPolicy.playableEpisodeCount(data.episodes, data.series.id),
+                            reservable = !online && DetailReservationPolicy.reservable(
+                                episodeCount,
                                 seasonUpcoming = null,
                                 series = mergedSeries,
                             ),
@@ -4979,15 +5044,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                 selfSeasonEntry != null -> mergedDetailSeries(baseSeries, selfSeasonEntry.series)
                                 else -> baseSeries
                             }
+                            val online = currentState.detail.online ||
+                                isSeriesOnline(seriesId, episodeCount, currentSeasonUpcoming)
                             currentState.copy(
                                 detail = currentState.detail.copy(
                                     detail = detailData?.copy(sameName = sameName, series = filledSeries ?: detailData.series),
                                     series = filledSeries ?: currentState.detail.series,
                                     seasons = seasonsWithSubscribed,
                                     reserveId = resolvedReserveId.ifBlank { currentState.detail.reserveId },
+                                    online = online,
                                     // 季列表里明确当前季在播（upcoming=false）或剧卡本身带正片信息时收回预约入口；
                                     // 待上线季、单季剧无 seasons 或错误码兜底但无在播反证时，空分集按待上线处理。
-                                    reservable = DetailReservationPolicy.reservable(
+                                    reservable = !online && DetailReservationPolicy.reservable(
                                         episodeCount, currentSeasonUpcoming, filledSeries,
                                     ),
                                 ),
@@ -7000,6 +7068,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** 投播直连时详情已经在手，先填好状态再跳转，省一次网络往返。 */
     private fun prepareDetailForCast(detail: Detail, episodeId: String?) {
         val index = episodeId?.let { detail.episodes.indexOf(it) }?.takeIf { it >= 0 } ?: 0
+        val episodeCount = DetailReservationPolicy.playableEpisodeCount(detail.episodes, detail.series.id)
+        val online = isSeriesOnline(detail.series.id, episodeCount)
         _state.update {
             it.copy(
                 detail = DetailState(
@@ -7011,8 +7081,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     resumePosition = 0L,
                     episodeProgress = library.episodeProgress(detail.series.id),
                     reserved = isReserved(detail.series.id),
-                    reservable = DetailReservationPolicy.reservable(
-                        DetailReservationPolicy.playableEpisodeCount(detail.episodes, detail.series.id),
+                    online = online,
+                    reservable = !online && DetailReservationPolicy.reservable(
+                        episodeCount,
                         seasonUpcoming = null,
                         series = detail.series,
                     ),
@@ -7029,15 +7100,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 ?.reservationId?.takeIf { it.isNotBlank() }
                 ?: reservationIdFor(detail.series.id)
             _state.update {
-                if (it.detail.detail === detail) it.copy(detail = it.detail.copy(
-                    seasons = seasons,
-                    reservable = DetailReservationPolicy.reservable(
+                if (it.detail.detail === detail) {
+                    val online = it.detail.online || isSeriesOnline(
+                        detail.series.id,
                         DetailReservationPolicy.playableEpisodeCount(detail.episodes, detail.series.id),
                         seasonUpcoming,
-                        series = detail.series,
-                    ),
-                    reserveId = reserveId.ifBlank { it.detail.reserveId },
-                )) else it
+                    )
+                    it.copy(detail = it.detail.copy(
+                        seasons = seasons,
+                        online = online,
+                        reservable = !online && DetailReservationPolicy.reservable(
+                            DetailReservationPolicy.playableEpisodeCount(detail.episodes, detail.series.id),
+                            seasonUpcoming,
+                            series = detail.series,
+                        ),
+                        reserveId = reserveId.ifBlank { it.detail.reserveId },
+                    ))
+                } else it
             }
         }
     }
