@@ -30,6 +30,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import kotlinx.coroutines.flow.MutableStateFlow
 import java.util.concurrent.atomic.AtomicInteger
 
 /** 预约剧集上线后，同一部剧再次进入详情必须刷新空分集旧详情；已有真实分集仍快速复用。 */
@@ -52,10 +53,28 @@ class AppViewModelDetailRefreshTest {
         @Volatile var seasonAliasFrom = ""
         @Volatile var seasonAliasTo = ""
         @Volatile var aliasTitle = ""
+        /** 官方搜索预约卡的精确映射结果（按预约编号命中）。 */
+        @Volatile var releaseSeriesId = ""
+        @Volatile var releaseConflict = false
+        val releaseQueries = java.util.concurrent.CopyOnWriteArrayList<Set<String>>()
         val detailCalls = AtomicInteger()
+        @Volatile var detailGate: java.util.concurrent.CountDownLatch? = null
+
+        override fun reservationRelease(
+            title: String,
+            reservationIds: Set<String>,
+        ): com.hongguotv.core.ReservationRelease? {
+            releaseQueries += reservationIds
+            if (releaseSeriesId.isEmpty() && !releaseConflict) return null
+            return com.hongguotv.core.ReservationRelease(
+                seriesId = releaseSeriesId,
+                conflict = releaseConflict,
+            )
+        }
 
         override fun detail(id: String): Detail {
             detailCalls.incrementAndGet()
+            runCatching { detailGate?.await() }
             if (failDetail) throw java.io.IOException("网络异常")
             if (directAliasFrom.isNotEmpty() && id == directAliasFrom) {
                 return Detail(
@@ -81,7 +100,6 @@ class AppViewModelDetailRefreshTest {
                 SeasonEntry(
                     series = Series(id = seasonAliasTo, title = aliasTitle.ifBlank { "另一个名字" }, badge = "75集"),
                     number = 1,
-                    // 官方 /plan/v 在在播季也下发预约凭证：精确绑定旧 ID → 新 series_id
                     reservationId = seasonAliasFrom,
                 ),
             )
@@ -111,7 +129,13 @@ class AppViewModelDetailRefreshTest {
     @Before
     fun setUp() {
         app.getSharedPreferences("native-library-v1", Context.MODE_PRIVATE)
-            .edit().putBoolean("jsBootstrappedOnce", true).commit()
+            .edit().clear().putBoolean("jsBootstrappedOnce", true).commit()
+        // Library 把写队列缓存在进程级静态字段中，Robolectric 每个测试会新建 Application：
+        // 重置它，避免新测试读到上一个测试的 SharedPreferences 实例与旧记录。
+        runCatching {
+            com.hongguotv.nativeapp.Library::class.java.getDeclaredField("processPersistence")
+                .apply { isAccessible = true }.set(null, null)
+        }
         gateway = FakeGateway()
         JsContent.gateway = gateway
         vm = AppViewModel(app)
@@ -121,8 +145,24 @@ class AppViewModelDetailRefreshTest {
     fun tearDown() {
         val model = vm
         vm = null
-        if (model != null) runCatching {
-            AppViewModel::class.java.getDeclaredMethod("onCleared").apply { isAccessible = true }.invoke(model)
+        gateway.detailGate?.countDown()
+        gateway.detailGate = null
+        if (model != null) {
+            // 取消后台映射任务并等待本机库写盘队列空闲，避免下一个测试读到旧记录。
+            runCatching {
+                AppViewModel::class.java.getDeclaredField("reservationMappingJob")
+                    .apply { isAccessible = true }.get(model)
+                    .let { (it as? kotlinx.coroutines.Job)?.cancel() }
+            }
+            runCatching {
+                // 调用 ViewModel.clear()（内部取消 viewModelScope），防止残留协程在后续测试里写库。
+                AppViewModel::class.java.getMethod("clear").apply { isAccessible = true }.invoke(model)
+            }.onFailure {
+                runCatching {
+                    AppViewModel::class.java.getDeclaredMethod("onCleared").apply { isAccessible = true }.invoke(model)
+                }
+            }
+            runCatching { model.library.closeAndAwait() }
         }
         // init 中的恢复备份检查在 IO 线程运行，结束前可能消费全局恢复通知；
         // 等其收尾并清空静态残留，避免干扰同进程其他 ViewModel 测试。
@@ -306,26 +346,23 @@ class AppViewModelDetailRefreshTest {
     }
 
     @Test
-    fun `详情无分集但 seasons 把旧凭证绑定到在播季时按官方 reservationId 回退校正`() {
+    fun `详情无分集且搜索未命中时保持入口ID不按季号猜测`() {
         val model = vm!!
         waitUntil { model.library.isLoaded }
         gateway.seasonAliasFrom = "9005-old"
         gateway.seasonAliasTo = "9005-real"
         gateway.aliasTitle = "完全不同的剧名"
-        // 预约时存旧 ID（等价于官方 item_id），detail(旧 ID) 返回空分集；
-        // 季列表里的在播季标题刻意不同，只靠官方 reservationId 精确绑定完成校正。
+        // 搜索未命中（releaseSeriesId 为空）：不能靠季列表猜最大在播季，保持入口旧 ID。
         val seed = Series(id = "9005-old", title = "预约测试剧", badge = "10万人预约")
         model.library.upsertLocalReservation(seed, publishAt = System.currentTimeMillis() - 1_000L)
 
-        val resolved = model.detailSeed(seed.id, seed)
-        model.openDetail(resolved)
-        waitUntil { model.state.value.detail.detail?.episodes?.isNotEmpty() == true }
+        model.openDetail(seed)
+        waitUntil { !model.state.value.detail.loading && model.state.value.detail.detail != null }
 
         val state = model.state.value.detail
-        assertEquals("应切换到真正可播的季 ID", "9005-real", state.series?.id)
-        assertEquals(listOf("30001", "30002", "30003"), state.detail!!.episodes)
-        assertTrue(state.online)
-        assertFalse(state.reservable)
+        assertEquals("未命中精确映射时应保持入口 ID", "9005-old", state.series?.id)
+        assertTrue(state.detail!!.episodes.isEmpty())
+        assertEquals("", model.library.localReservation("9005-old")?.resolvedSeriesId)
     }
 
     @Test
@@ -333,6 +370,8 @@ class AppViewModelDetailRefreshTest {
         val model = vm!!
         waitUntil { model.library.isLoaded }
         gateway.online = true
+        val gate = java.util.concurrent.CountDownLatch(1)
+        gateway.detailGate = gate
         val seed = Series(id = "9007", title = "已上线海报剧", badge = "10万人预约")
 
         model.openDetail(seed)
@@ -343,6 +382,8 @@ class AppViewModelDetailRefreshTest {
         model.toggleDetailReserve()
         assertEquals(null, model.library.localReservation("9007"))
 
+        gateway.detailGate = null
+        gate.countDown()
         waitUntil { !model.state.value.detail.loading && model.state.value.detail.detail != null }
         val ready = model.state.value.detail
         assertTrue(ready.online)
@@ -350,6 +391,75 @@ class AppViewModelDetailRefreshTest {
         assertEquals(3, ready.detail!!.episodes.size)
         model.toggleDetailReserve()
         assertEquals("已上线剧即使在详情页点预约也不能新建本机记录", null, model.library.localReservation("9007"))
+    }
+
+    @Test
+    fun `未登录时按预约编号精确解析正片ID并持久化复用`() {
+        val model = vm!!
+        waitUntil { model.library.isLoaded }
+        gateway.seasonAliasFrom = "9020000000000000001"
+        gateway.seasonAliasTo = "9020000000000000002"
+        gateway.releaseSeriesId = "9020000000000000002"
+        val oldSeed = Series(id = "9020000000000000001", title = "预约测试剧", badge = "10万人预约")
+        model.library.upsertLocalReservation(
+            oldSeed,
+            publishAt = System.currentTimeMillis() - 1_000L,
+            reservationId = "9020000000000000001",
+        )
+        model.openDetail(oldSeed)
+        waitUntil { model.state.value.detail.detail?.episodes?.isNotEmpty() == true }
+
+        val state = model.state.value.detail
+        assertEquals("9020000000000000002", state.series?.id)
+        assertEquals(listOf("30001", "30002", "30003"), state.detail!!.episodes)
+        assertTrue(state.online)
+        assertTrue("解析时入口旧 ID 应作为预约编号参与精确匹配", gateway.releaseQueries.any { "9020000000000000001" in it })
+        assertEquals("9020000000000000002", model.library.localReservation("9020000000000000001")?.resolvedSeriesId)
+
+        // 第二次从预约列表/海报用旧剧卡进入：命中持久化映射，不再请求搜索接口。
+        val queriesBefore = gateway.releaseQueries.size
+        model.openDetail(oldSeed)
+        waitUntil { !model.state.value.detail.loading }
+        assertEquals("9020000000000000002", model.state.value.detail.series?.id)
+        assertEquals("已有持久化映射时不应重复搜索", queriesBefore, gateway.releaseQueries.size)
+
+        // 详情页此时是正片 ID：取消预约仍要能命中旧 ID 的本机记录。
+        assertTrue(model.state.value.detail.reserved)
+        model.toggleDetailReserve()
+        assertEquals(null, model.library.localReservation("9020000000000000001"))
+        assertFalse(model.state.value.detail.reserved)
+    }
+
+    @Test
+    fun `预约编号对应多个正片ID冲突时不猜测也不写映射`() {
+        val model = vm!!
+        waitUntil { model.library.isLoaded }
+        gateway.seasonAliasFrom = "9022000000000000001"
+        gateway.seasonAliasTo = "9022000000000000002"
+        gateway.releaseConflict = true
+        val oldSeed = Series(id = "9022000000000000001", title = "预约测试剧", badge = "10万人预约")
+        model.library.upsertLocalReservation(oldSeed, publishAt = System.currentTimeMillis() - 1_000L)
+
+        model.openDetail(oldSeed)
+        waitUntil { !model.state.value.detail.loading && model.state.value.detail.detail != null }
+
+        assertEquals("冲突时保持旧 ID，不猜", "9022000000000000001", model.state.value.detail.series?.id)
+        assertEquals("", model.library.localReservation("9022000000000000001")?.resolvedSeriesId)
+    }
+
+    @Test
+    fun `已上线预约在后台按预约编号解析并持久化映射`() {
+        val model = vm!!
+        waitUntil { model.library.isLoaded }
+        gateway.seasonAliasFrom = "9021000000000000001"
+        gateway.seasonAliasTo = "9021000000000000002"
+        gateway.releaseSeriesId = "9021000000000000002"
+        val oldSeed = Series(id = "9021000000000000001", title = "预约测试剧", badge = "10万人预约")
+        model.library.upsertLocalReservation(oldSeed, publishAt = System.currentTimeMillis() - 1_000L)
+
+        model.refreshLibraryState()
+        waitUntil { model.library.localReservation("9021000000000000001")?.resolvedSeriesId == "9021000000000000002" }
+        assertTrue(gateway.releaseQueries.size >= 1)
     }
 
     @Test
@@ -387,5 +497,29 @@ class AppViewModelDetailRefreshTest {
         model.toggleDetailReserve()
         waitUntil { model.library.localReservation("9009") != null }
         assertTrue(model.state.value.detail.reserved)
+    }
+
+    @Test
+    fun `官方已上线预约行同时给出新series_id与旧item_id时点击入口直接得到正确ID`() {
+        val model = vm!!
+        waitUntil { model.library.isLoaded }
+        val oldSeed = Series(id = "9011-old", title = "预约测试剧", badge = "10万人预约")
+        val cloudRow = com.hongguotv.core.CloudReservation(
+            series = Series(id = "9011-real", title = "预约测试剧", badge = "75集"),
+            online = true,
+            publishAt = 0L,
+            reservationId = "9011-old",
+        )
+        AppViewModel::class.java.getDeclaredField("cloudReservations")
+            .apply { isAccessible = true }.set(model, listOf(cloudRow))
+        val flow = AppViewModel::class.java.getDeclaredField("_state")
+            .apply { isAccessible = true }.get(model) as MutableStateFlow<AppState>
+        flow.value = flow.value.copy(account = flow.value.account.copy(syncEnabled = true))
+
+        val canonical = AppViewModel::class.java.getDeclaredMethod("canonicalSeries", Series::class.java)
+            .apply { isAccessible = true }.invoke(model, oldSeed) as Series
+
+        assertEquals("9011-real", canonical.id)
+        assertEquals("75集", canonical.badge)
     }
 }

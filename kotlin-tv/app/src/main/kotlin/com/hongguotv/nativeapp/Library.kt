@@ -593,6 +593,30 @@ class Library(context: Context) {
         return true
     }
 
+    /**
+     * 持久化「旧预约 ID → 正片 series_id」映射（官方搜索预约卡按 item_id 精确解析所得）。
+     * [acknowledge] 为 true 时同时标记上线提醒已读（通常由用户点进详情确认正片时调用）。
+     * 无变化或记录不存在返回 false。
+     */
+    fun updateLocalReservationResolvedSeries(
+        seriesId: String,
+        resolvedSeriesId: String,
+        acknowledge: Boolean = false,
+        now: Long = System.currentTimeMillis(),
+    ): Boolean {
+        val prev = localReservation(seriesId) ?: return false
+        val target = resolvedSeriesId.trim().take(120)
+        if (target.isEmpty() || (target == prev.resolvedSeriesId && !(acknowledge && prev.notifiedAt <= 0L))) return false
+        val next = prev.copy(
+            resolvedSeriesId = target,
+            notifiedAt = if (acknowledge && prev.notifiedAt <= 0L) now else prev.notifiedAt,
+            updatedAt = LocalReservations.nextUpdatedAt(prev.updatedAt, now),
+        )
+        localReservationRows = mergeReservationRows(localReservationRows, next, now)
+        persistReservations(localReservationRows)
+        return true
+    }
+
     /** 标记某条本机预约的上线提醒已确认（用户点开或关闭弹窗），不再重复弹出。 */
     fun acknowledgeLocalReservation(seriesId: String, now: Long = System.currentTimeMillis()): Boolean {
         val prev = localReservation(seriesId) ?: return false

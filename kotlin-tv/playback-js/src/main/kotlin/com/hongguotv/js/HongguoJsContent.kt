@@ -19,6 +19,8 @@ import com.hongguotv.core.JsContentGateway
 import com.hongguotv.core.NewSeriesGender
 import com.hongguotv.core.RankBoard
 import com.hongguotv.core.RankKind
+import com.hongguotv.core.ReservationRelease
+import com.hongguotv.core.ReservationReleaseParser
 import com.hongguotv.core.SearchQuery
 import com.hongguotv.core.SeasonEntry
 import com.hongguotv.core.Series
@@ -174,6 +176,28 @@ class HongguoJsContent(
         // 本次的即时恢复由 VM 侧 enrichDetail 的有限次退避重试负责（见 AppViewModel）。
         if (parsed.isNotEmpty()) cache.put(key, raw, SEASONS_TTL_MS)
         return parsed
+    }
+
+    override fun reservationRelease(title: String, reservationIds: Set<String>): ReservationRelease? {
+        val query = title.trim().take(200)
+        if (query.isEmpty() || reservationIds.isEmpty()) return null
+        // 走脚本导出的官方签名请求：设备身份由 JsEngineHost 持久化注入，Ot() 命中缓存不重新注册。
+        val result = runBlockingCall(
+            "signedRaw",
+            "https://reading.snssdk.com",
+            "/reading/bookapi/search/tab/v",
+            mapOf(
+                "query" to query,
+                "tab_name" to "feed",
+                "search_source" to "1",
+                "offset" to "0",
+                "count" to "10",
+                "use_correct" to "true",
+            ),
+            null,
+        )
+        if (!result.ok) return null
+        return ReservationReleaseParser.parse(result.data, reservationIds)
     }
 
     override fun related(seriesId: String, genre: String, limit: Int): List<Series> {

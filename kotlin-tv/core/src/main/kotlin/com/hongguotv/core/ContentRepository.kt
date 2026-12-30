@@ -81,6 +81,10 @@ open class ContentRepository(
 
     fun detail(id: String): Detail = js.detail(id)
 
+    /** 预约上线精确映射（按官方预约编号 `item_id` 取正片 `series_id`）；未命中/不可用返回 null。 */
+    fun reservationRelease(title: String, reservationIds: Set<String>): ReservationRelease? =
+        js.reservationRelease(title, reservationIds)
+
     /** 同名义的其他季（官方多季数据），含当前季，按季序号升序。 */
     fun seasons(sourceId: String): List<SeasonEntry> = js.seasons(sourceId)
 

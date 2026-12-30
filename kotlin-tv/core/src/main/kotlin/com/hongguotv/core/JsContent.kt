@@ -37,6 +37,13 @@ interface JsContentGateway {
     /** 搜索联想词。 */
     fun suggest(query: String): List<String>
 
+    /**
+     * 预约上线精确映射：用完整剧名搜索官方综合页，在 `subscribe_items` 里只认预约编号
+     * [reservationIds] 完全相等的行，读取官方给出的正片 `series_id` 与上线信息。
+     * 脚本未提供签名导出（旧脚本）或未命中时返回 null；不按剧名猜 ID。
+     */
+    fun reservationRelease(title: String, reservationIds: Set<String>): ReservationRelease? = null
+
     /** 剧集详情：系列信息 + 分集 videoId 列表。 */
     fun detail(id: String): Detail
 

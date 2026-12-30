@@ -249,43 +249,6 @@ object DetailReservationPolicy {
     }
 
     private val PLAYABLE_REMARK_REGEX = Regex("""全\s*\d+\s*集|更新至|已完结|完结""")
-
-    /** 季签角标是「83集」这种裸集数（没有「全」）时，同样代表明确有正片。 */
-    fun hasSeasonEpisodeHint(series: Series): Boolean {
-        if (hasKnownPlayableHint(series)) return true
-        val remark = series.badge.trim()
-        if (remark.isBlank() || remark.contains("预约") || remark.contains("待上线") || remark.contains("上线")) {
-            return false
-        }
-        return Regex("""\d+\s*集""").containsMatchIn(remark)
-    }
-}
-
-/**
- * 预约凭证 ID（item_id）与上线后可播剧集 ID（series_id）不一致时的解析策略。
- *
- * 官方 /plan/v 的每一季都带 `subscribe_item.item_id`（即预约凭证），远端 JS 的
- * `seasons()` 将其作为 `SeasonEntry.reservationId` 透出。预约入口若仍拿着旧的预约
- * 凭证 ID 调 detail()，会得到空分集；而 `seasons(旧 ID)` 中官方已把该凭证绑定到
- * 换号后的在播季。因此只按 `reservationId == currentReservationId` 精确匹配，
- * 完全不依赖剧名：未预约的上一季凭证为空/不同，绝不会被误选。
- */
-object DetailIdResolver {
-    fun resolveFromSeasons(
-        currentId: String,
-        currentReservationId: String,
-        seasons: List<SeasonEntry>,
-    ): SeasonEntry? {
-        val rid = currentReservationId.trim()
-        if (rid.isEmpty()) return null
-        val self = seasons.firstOrNull { it.series.id == currentId }
-        if (self != null && !self.upcoming) return null
-        return seasons.firstOrNull { entry ->
-            !entry.upcoming && entry.series.id != currentId &&
-                entry.reservationId.trim() == rid &&
-                DetailReservationPolicy.hasSeasonEpisodeHint(entry.series)
-        }
-    }
 }
 data class RankPosition(val rank: Int?, val heat: String)
 data class ComicRanking(val positions: Map<String,RankPosition>, val totalPages: Int, val updatedText: String)

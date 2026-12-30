@@ -25,6 +25,11 @@ data class LocalReservation(
     val season: String = "",
     /** 官方预约凭证（subscribe_item.item_id）；仅作为登录后尝试账号预约的参考，本机预约不依赖它。 */
     val reservationId: String = "",
+    /**
+     * 上线后由官方搜索预约卡精确解析出的正片 `series_id`（旧预约 ID → 新剧 ID 的持久化映射）。
+     * 空表示尚未解析；记录本身仍以 [series].id（预约入口 ID）为键，不影响云端取消与本地唯一性。
+     */
+    val resolvedSeriesId: String = "",
     /** 取消墓碑时刻；> 0 表示已取消。 */
     val removedAt: Long = 0L,
     /** 上线弹窗已确认的时刻；0 表示尚未提示。 */
@@ -68,6 +73,7 @@ data class LocalReservation(
         .put("publishText", publishText)
         .put("season", season)
         .put("reservationId", reservationId)
+        .put("resolvedSeriesId", resolvedSeriesId)
         .put("removedAt", removedAt)
         .put("notifiedAt", notifiedAt)
         .put("cloudMirror", cloudMirror)
@@ -90,6 +96,7 @@ data class LocalReservation(
                 publishText = o.optString("publishText", "").take(120),
                 season = o.optString("season", "").take(60),
                 reservationId = o.optString("reservationId", "").take(120),
+                resolvedSeriesId = o.optString("resolvedSeriesId", "").take(120),
                 removedAt = o.optLong("removedAt").coerceAtLeast(0L),
                 notifiedAt = o.optLong("notifiedAt").coerceAtLeast(0L),
                 cloudMirror = o.optBoolean("cloudMirror", false),
@@ -272,6 +279,7 @@ object LocalReservations {
             append(row.publishText).append('\u0001')
             append(row.season).append('\u0001')
             append(row.reservationId).append('\u0001')
+            append(row.resolvedSeriesId).append('\u0001')
             append(row.notifiedAt).append('\u0001')
             append(row.removedAt).append('\u0001')
             append(row.cloudMirror).append('\u0001')
