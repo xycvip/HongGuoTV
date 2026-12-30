@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "fee0ad5518904fc202bf54cfe215d51c3d57e445",
-  "versionCode": 165,
-  "versionName": "0.0.165",
+  "sourceCommit": "6a568418656af8da4f1488fe0d1bd5703351ff27",
+  "versionCode": 166,
+  "versionName": "0.0.166",
   "minSdk": 23,
-  "tag": "hongguotv-bate-v0.0.165",
+  "tag": "hongguotv-bate-v0.0.166",
   "apk": {
-    "name": "HongguoTV-0.0.165.apk",
-    "size": 7653044,
-    "sha256": "ac5a3a1d8756cb00f4134ef6a3e959b65e8e18550d79bdcc67447ef6d4435af6",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.165/HongguoTV-0.0.165.apk"
+    "name": "HongguoTV-0.0.166.apk",
+    "size": 7656037,
+    "sha256": "94d55a638f8eaabc592413d0fb993a8c2102166e30c40aa167461afb0c86b3d0",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.166/HongguoTV-0.0.166.apk"
   },
-  "notes": "【其他功能与问题修复】\n- fix: 预约已上线详情按官方凭证校正并防止加载期误约已上线剧"
+  "notes": "【其他功能与问题修复】\n- fix: 按官方预约编号精确映射上线正片并清理宿主脚本补丁"
 }
