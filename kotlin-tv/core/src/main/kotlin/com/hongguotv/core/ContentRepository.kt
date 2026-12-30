@@ -81,9 +81,12 @@ open class ContentRepository(
 
     fun detail(id: String): Detail = js.detail(id)
 
-    /** 预约上线精确映射（按官方预约编号 `item_id` 取正片 `series_id`）；未命中/不可用返回 null。 */
-    fun reservationRelease(title: String, reservationIds: Set<String>): ReservationRelease? =
-        js.reservationRelease(title, reservationIds)
+    /** 预约上线候选：按完整剧名取官方原始搜索里标题完全相等且有可播分集的剧集（含同名多部）。 */
+    fun searchCandidates(title: String): List<Series> {
+        val clean = title.trim()
+        if (clean.isEmpty()) return emptyList()
+        return js.searchCandidates(clean)
+    }
 
     /** 同名义的其他季（官方多季数据），含当前季，按季序号升序。 */
     fun seasons(sourceId: String): List<SeasonEntry> = js.seasons(sourceId)

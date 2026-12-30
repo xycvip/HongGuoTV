@@ -170,6 +170,11 @@ data class DetailState(
     val online: Boolean = false,
     /** 当前剧的预约凭证（官方 item_id）；来自季条目/日历/新剧预约/云端或本机预约记录，空表示只能本机预约。 */
     val reserveId: String = "",
+    /**
+     * 预约已上线、旧预约 ID 无正片且未登录同名多部时，待用户选择的候选正片；
+     * 非空即弹「选择要看的剧」弹窗（TV/手机共用同一数据），选中后写入映射并进入所选详情。
+     */
+    val reservationChoices: List<com.hongguotv.core.Series> = emptyList(),
 )
 
 /**

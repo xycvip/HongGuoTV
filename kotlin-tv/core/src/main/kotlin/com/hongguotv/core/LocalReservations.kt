@@ -26,7 +26,9 @@ data class LocalReservation(
     /** 官方预约凭证（subscribe_item.item_id）；仅作为登录后尝试账号预约的参考，本机预约不依赖它。 */
     val reservationId: String = "",
     /**
-     * 上线后由官方搜索预约卡精确解析出的正片 `series_id`（旧预约 ID → 新剧 ID 的持久化映射）。
+     * 上线后确认的正片 `series_id`（旧预约 ID → 正片 ID 的持久化映射）：
+     * 来源为登录态云端已上线预约行的 `subscribe_data.series_id`，或未登录时官方季签/原始搜索
+     * 按完整剧名精确匹配并经详情分集验证的目标。
      * 空表示尚未解析；记录本身仍以 [series].id（预约入口 ID）为键，不影响云端取消与本地唯一性。
      */
     val resolvedSeriesId: String = "",

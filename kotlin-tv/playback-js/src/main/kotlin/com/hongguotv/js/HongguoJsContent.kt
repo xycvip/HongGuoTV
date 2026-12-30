@@ -19,8 +19,6 @@ import com.hongguotv.core.JsContentGateway
 import com.hongguotv.core.NewSeriesGender
 import com.hongguotv.core.RankBoard
 import com.hongguotv.core.RankKind
-import com.hongguotv.core.ReservationRelease
-import com.hongguotv.core.ReservationReleaseParser
 import com.hongguotv.core.SearchQuery
 import com.hongguotv.core.SeasonEntry
 import com.hongguotv.core.Series
@@ -178,26 +176,19 @@ class HongguoJsContent(
         return parsed
     }
 
-    override fun reservationRelease(title: String, reservationIds: Set<String>): ReservationRelease? {
+    override fun searchCandidates(title: String): List<Series> {
         val query = title.trim().take(200)
-        if (query.isEmpty() || reservationIds.isEmpty()) return null
-        // 走脚本导出的官方签名请求：设备身份由 JsEngineHost 持久化注入，Ot() 命中缓存不重新注册。
-        val result = runBlockingCall(
-            "signedRaw",
-            "https://reading.snssdk.com",
-            "/reading/bookapi/search/tab/v",
-            mapOf(
-                "query" to query,
-                "tab_name" to "feed",
-                "search_source" to "1",
-                "offset" to "0",
-                "count" to "10",
-                "use_correct" to "true",
-            ),
-            null,
-        )
-        if (!result.ok) return null
-        return ReservationReleaseParser.parse(result.data, reservationIds)
+        if (query.isEmpty()) return emptyList()
+        // 首选脚本的 searchCandidates 导出：走官方原始搜索（标题完全相等 + 有可播分集，同名多部全给）。
+        val result = runBlockingCall("searchCandidates", query)
+        if (result.ok) {
+            parseSearchCandidates(result.data).let { return it }
+        }
+        // 旧脚本（如 1.0.64）没有 searchCandidates 导出：降级到普通搜索，按标题完全相等 + episodeCount 过滤。
+        if (result.code != "MISSING_EXPORT") return emptyList()
+        val fallback = runBlockingCall("search", 1, query)
+        if (!fallback.ok) return emptyList()
+        return parseLegacySearchCandidates(fallback.data, query)
     }
 
     override fun related(seriesId: String, genre: String, limit: Int): List<Series> {
@@ -574,6 +565,58 @@ class HongguoJsContent(
                 // 解析成空列表即可，UI 会自动隐藏演员栏。
                 actors = data.optJSONArray("actors").mapActors(),
             )
+        }
+
+        /**
+         * 脚本 `searchCandidates` 导出结果 → 候选剧列表。
+         * 契约：`{items:[{id,title,cover,description,episodes,badge}]}`，脚本已按标题完全相等且可播过滤。
+         */
+        internal fun parseSearchCandidates(raw: String?): List<Series> {
+            val text = raw?.trim().orEmpty()
+            if (text.isEmpty() || text == "null") return emptyList()
+            val root = runCatching { JSONObject(text) }.getOrNull() ?: return emptyList()
+            val rows = root.optJSONArray("items") ?: return emptyList()
+            val out = ArrayList<Series>(rows.length())
+            for (index in 0 until rows.length()) {
+                val row = rows.optJSONObject(index) ?: continue
+                val id = row.optString("id").trim().removePrefix("hongguo:")
+                if (!id.matches(Regex("[1-9][0-9]{9,29}"))) continue
+                val title = row.optString("title").trim()
+                if (title.isEmpty()) continue
+                out.add(
+                    Series(
+                        id = id,
+                        title = title,
+                        cover = row.optString("cover").trim(),
+                        description = row.optString("description").trim(),
+                        badge = row.optString("badge").ifBlank {
+                            row.optInt("episodes", 0).takeIf { it > 0 }?.let { "${it}集" }.orEmpty()
+                        },
+                        contentType = ContentType.SHORT,
+                    ),
+                )
+            }
+            return out.distinctBy { it.id }
+        }
+
+        /**
+         * 旧脚本（无 searchCandidates 导出）降级：用 `search` 导出结果按「标题完全相等 + episodeCount > 0」过滤。
+         * 旧搜索入口只返回约 10 条且可能漏项，覆盖弱于 searchCandidates，仅作兼容保底。
+         */
+        internal fun parseLegacySearchCandidates(raw: String?, title: String): List<Series> {
+            val query = title.trim()
+            if (query.isEmpty()) return emptyList()
+            val root = runCatching { JSONObject(raw ?: "") }.getOrNull() ?: return emptyList()
+            val rows = root.optJSONArray("items") ?: return emptyList()
+            val out = ArrayList<Series>(rows.length())
+            for (index in 0 until rows.length()) {
+                val drama = rows.optJSONObject(index) ?: continue
+                val name = drama.optString("title").ifBlank { drama.optString("name") }.trim()
+                if (name != query) continue
+                if (drama.optInt("episodeCount", 0) <= 0) continue
+                out.add(dramaToSeries(drama) ?: continue)
+            }
+            return out.distinctBy { it.id }
         }
 
         /**

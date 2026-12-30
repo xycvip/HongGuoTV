@@ -1293,6 +1293,7 @@ private fun MobileAppContent(
     // 避免多个弹层叠加。点某张海报 → 只确认该剧已读并按 ID 加载最新详情；「已读」/「全部已读」不删预约记录。
     val alerts = state.reservationAlerts
     if (
+        state.detail.reservationChoices.isEmpty() &&
         alerts.isNotEmpty() &&
         state.booted &&
         route !is MobileRoute.Player &&
@@ -1310,6 +1311,19 @@ private fun MobileAppContent(
             },
             onAcknowledge = { item -> vm.acknowledgeReservationAlert(item.series.id) },
             onAcknowledgeAll = { vm.acknowledgeReservationAlerts(alerts.map { it.series.id }) },
+        )
+    }
+    // 预约已上线入口遇到多部同名可播剧：用户自己选，不替用户猜（与 TV 端共用状态与选择方法）。
+    val reservationChoices = state.detail.reservationChoices
+    if (reservationChoices.isNotEmpty()) {
+        MobileReservationChoiceDialog(
+            entryTitle = state.detail.series?.title.orEmpty(),
+            candidates = reservationChoices,
+            onSelect = { candidate ->
+                vm.chooseReservationCandidate(candidate)
+                openDetail(candidate)
+            },
+            onDismiss = vm::dismissReservationChoices,
         )
     }
 }

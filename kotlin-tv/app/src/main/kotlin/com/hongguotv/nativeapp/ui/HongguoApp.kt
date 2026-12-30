@@ -37,6 +37,7 @@ import com.hongguotv.nativeapp.ui.components.ApiStatusDialog
 import com.hongguotv.nativeapp.ui.components.LoadingState
 import com.hongguotv.nativeapp.ui.components.LoginPromptDialog
 import com.hongguotv.nativeapp.ui.components.ReservationAlertDialog
+import com.hongguotv.nativeapp.ui.components.ReservationChoiceDialog
 import com.hongguotv.nativeapp.ui.components.ToastHost
 import com.hongguotv.nativeapp.ui.components.UpdateDialog
 import com.hongguotv.nativeapp.ui.components.TopBar
@@ -860,6 +861,7 @@ fun HongguoApp(vm: AppViewModel) {
     // 点某张海报：只确认该剧已读并按 ID 加载最新详情；「已读」/「全部已读」仅写已读，不删预约记录。
     val alerts = state.reservationAlerts
     if (
+        state.detail.reservationChoices.isEmpty() &&
         alerts.isNotEmpty() &&
         state.booted &&
         route !is Route.Player &&
@@ -877,6 +879,20 @@ fun HongguoApp(vm: AppViewModel) {
             },
             onAcknowledge = { item -> vm.acknowledgeReservationAlert(item.series.id) },
             onAcknowledgeAll = { vm.acknowledgeReservationAlerts(alerts.map { it.series.id }) },
+        )
+    }
+    // 预约已上线入口遇到多部同名可播剧：用户自己选，不替用户猜。
+    val reservationChoices = state.detail.reservationChoices
+    if (reservationChoices.isNotEmpty()) {
+        ReservationChoiceDialog(
+            entryTitle = state.detail.series?.title.orEmpty(),
+            candidates = reservationChoices,
+            onSelect = { candidate ->
+                val from = (route as? Route.Detail)?.from
+                vm.chooseReservationCandidate(candidate)
+                route = Route.Detail(candidate.id, candidate, from = from)
+            },
+            onDismiss = vm::dismissReservationChoices,
         )
     }
 }
