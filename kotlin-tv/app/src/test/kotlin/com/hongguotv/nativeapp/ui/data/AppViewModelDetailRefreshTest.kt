@@ -1,0 +1,219 @@
+package com.hongguotv.nativeapp.ui.data
+
+import android.content.Context
+import android.os.Looper
+import com.hongguotv.core.ActorRankBoard
+import com.hongguotv.core.ActorRankPage
+import com.hongguotv.core.ActorWorksPage
+import com.hongguotv.core.CatalogPage
+import com.hongguotv.core.ContentType
+import com.hongguotv.core.DanmakuWindow
+import com.hongguotv.core.Detail
+import com.hongguotv.core.GuessFeedPage
+import com.hongguotv.core.JsContent
+import com.hongguotv.core.JsContentGateway
+import com.hongguotv.core.NewSeriesGender
+import com.hongguotv.core.RankBoard
+import com.hongguotv.core.RankKind
+import com.hongguotv.core.SeasonEntry
+import com.hongguotv.core.Series
+import com.hongguotv.core.TheaterCatalogPage
+import com.hongguotv.core.TheaterFilterGroup
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows
+import org.robolectric.annotation.Config
+import java.util.concurrent.atomic.AtomicInteger
+
+/** 预约剧集上线后，同一部剧再次进入详情必须刷新空分集旧详情；已有真实分集仍快速复用。 */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class AppViewModelDetailRefreshTest {
+
+    private val app get() = RuntimeEnvironment.getApplication()
+    private var vm: AppViewModel? = null
+    private lateinit var gateway: FakeGateway
+    private val previousGateway = JsContent.gateway
+
+    private class FakeGateway : JsContentGateway {
+        @Volatile var online = false
+        @Volatile var failDetail = false
+        val detailCalls = AtomicInteger()
+
+        override fun detail(id: String): Detail {
+            detailCalls.incrementAndGet()
+            if (failDetail) throw java.io.IOException("网络异常")
+            return Detail(
+                series = Series(id = id, title = "预约测试剧"),
+                episodes = if (online) listOf("10001", "10002", "10003") else emptyList(),
+            )
+        }
+
+        override fun seasons(sourceId: String): List<SeasonEntry> = emptyList()
+        override fun related(seriesId: String, genre: String, limit: Int): List<Series> = emptyList()
+        override fun home(page: Int, type: ContentType): CatalogPage = CatalogPage(emptyList(), false)
+        override fun search(keyword: String, page: Int, type: ContentType?): CatalogPage = CatalogPage(emptyList(), false)
+        override fun suggest(query: String): List<String> = emptyList()
+        override fun rankingPage(board: RankBoard, kind: RankKind, page: Int): CatalogPage = CatalogPage(emptyList(), false)
+        override fun newSeriesPage(gender: NewSeriesGender, page: Int): CatalogPage = CatalogPage(emptyList(), false)
+        override fun danmakuWindow(seriesId: String, vid: String, durationMs: Long, startMs: Long): DanmakuWindow =
+            DanmakuWindow(emptyList(), 0L)
+        override fun theater(page: Int, type: ContentType?, selected: Map<String, String>): TheaterCatalogPage =
+            TheaterCatalogPage(CatalogPage(emptyList(), false), emptyList(), null, "")
+        override fun theaterFilters(type: ContentType): List<TheaterFilterGroup> = emptyList()
+        override fun actorWorks(actorId: String, offset: Int, count: Int): ActorWorksPage =
+            ActorWorksPage(emptyList(), false, 0, 0)
+        override fun actorRank(board: ActorRankBoard, offset: Int, sessionId: String): ActorRankPage =
+            ActorRankPage(emptyList(), 0, false)
+        override fun feed(page: Int, scope: String): CatalogPage = CatalogPage(emptyList(), false)
+        override fun guessFeed(page: Int, seen: List<String>): GuessFeedPage =
+            GuessFeedPage(emptyList(), false, 1, 0)
+        override fun guessFeedPersonalized(stateJson: String): GuessFeedPage =
+            GuessFeedPage(emptyList(), false, 1, 0, "", stateJson)
+    }
+
+    @Before
+    fun setUp() {
+        app.getSharedPreferences("native-library-v1", Context.MODE_PRIVATE)
+            .edit().putBoolean("jsBootstrappedOnce", true).commit()
+        gateway = FakeGateway()
+        JsContent.gateway = gateway
+        vm = AppViewModel(app)
+    }
+
+    @After
+    fun tearDown() {
+        val model = vm
+        vm = null
+        if (model != null) runCatching {
+            AppViewModel::class.java.getDeclaredMethod("onCleared").apply { isAccessible = true }.invoke(model)
+        }
+        // init 中的恢复备份检查在 IO 线程运行，结束前可能消费全局恢复通知；
+        // 等其收尾并清空静态残留，避免干扰同进程其他 ViewModel 测试。
+        Thread.sleep(200L)
+        idleMain()
+        runCatching {
+            com.hongguotv.nativeapp.AppUpdateInstaller::class.java.getDeclaredField("lastRestoreNotice")
+                .apply { isAccessible = true }.set(com.hongguotv.nativeapp.AppUpdateInstaller, null)
+        }
+        JsContent.gateway = previousGateway
+    }
+
+    private fun idleMain() {
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    private fun waitUntil(timeoutMs: Long = 5_000L, condition: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            idleMain()
+            if (condition()) return
+            Thread.sleep(20L)
+        }
+        idleMain()
+        assertTrue("等待条件超时", condition())
+    }
+
+    private fun generation(): Long =
+        AppViewModel::class.java.getDeclaredField("detailGeneration")
+            .apply { isAccessible = true }.getLong(vm)
+
+    /** 模拟三个入口的统一路径：按 ID 解析最新种子，再进入详情。 */
+    private fun enterDetailFromAnyEntrance(seed: Series) {
+        val model = vm!!
+        waitUntil { model.library.isLoaded }
+        val resolved = model.detailSeed(seed.id, seed)
+        model.openDetail(resolved)
+        waitUntil { !model.state.value.detail.loading && model.state.value.detail.detail != null }
+    }
+
+    @Test
+    fun `空分集详情上线后再次从三个入口进入会刷新出真实集数并优先显示上线态`() {
+        val model = vm!!
+        waitUntil { model.library.isLoaded }
+        val seed = Series(id = "9001", title = "预约测试剧", badge = "10万人预约")
+        model.library.upsertLocalReservation(seed, publishAt = System.currentTimeMillis() + 3_600_000L)
+
+        // 第一次打开：详情接口返回空分集，旧逻辑会把这个空 Detail 缓存进复用分支。
+        enterDetailFromAnyEntrance(seed)
+        val first = model.state.value.detail
+        assertTrue(first.detail!!.episodes.isEmpty())
+        assertFalse(first.online)
+        assertTrue(first.reserved)
+        assertTrue(first.reservable)
+        assertEquals(1, gateway.detailCalls.get())
+
+        // 剧集上线：预约上线时间到点，且详情接口开始返回真实分集。
+        assertTrue(model.library.updateLocalReservationMeta(seed.id, System.currentTimeMillis() - 1_000L))
+        gateway.online = true
+
+        // 预约弹窗、电视追剧页、手机「我的」页三次进入：第一次必须刷新，后两次直接复用。
+        enterDetailFromAnyEntrance(seed)
+        val refreshed = model.state.value.detail
+        assertEquals(listOf("10001", "10002", "10003"), refreshed.detail!!.episodes)
+        assertTrue(refreshed.online)
+        assertFalse("已上线后不能再显示预约入口", refreshed.reservable)
+        assertTrue("本地预约记录仍应保留", refreshed.reserved)
+        assertEquals(2, gateway.detailCalls.get())
+        val generationAfterRefresh = generation()
+
+        enterDetailFromAnyEntrance(seed)
+        enterDetailFromAnyEntrance(seed)
+        assertEquals("已有真实分集时不应重复请求详情", 2, gateway.detailCalls.get())
+        assertEquals("复用时不应推进 generation", generationAfterRefresh, generation())
+    }
+
+    @Test
+    fun `已有真实分集的详情再次进入直接复用不重复请求`() {
+        val model = vm!!
+        gateway.online = true
+        val seed = Series(id = "9002", title = "在播测试剧")
+
+        enterDetailFromAnyEntrance(seed)
+        assertEquals(3, model.state.value.detail.detail!!.episodes.size)
+        assertEquals(1, gateway.detailCalls.get())
+        val generation = generation()
+
+        enterDetailFromAnyEntrance(seed)
+        assertEquals(1, gateway.detailCalls.get())
+        assertEquals(generation, generation())
+    }
+
+    @Test
+    fun `详情仍返回空集数或接口失败时不伪造集数且已上线优先于预约态`() {
+        val model = vm!!
+        waitUntil { model.library.isLoaded }
+        val seed = Series(id = "9003", title = "上线暂无正片剧")
+        model.library.upsertLocalReservation(seed, publishAt = System.currentTimeMillis() + 3_600_000L)
+
+        enterDetailFromAnyEntrance(seed)
+        assertTrue(model.state.value.detail.reservable)
+        assertTrue(model.state.value.detail.detail!!.episodes.isEmpty())
+
+        // 已上线但详情接口仍空：刷新后集数仍为空（绝不伪造），预约入口收回。
+        assertTrue(model.library.updateLocalReservationMeta(seed.id, System.currentTimeMillis() - 1_000L))
+        enterDetailFromAnyEntrance(seed)
+        val emptyOnline = model.state.value.detail
+        assertTrue(emptyOnline.detail!!.episodes.isEmpty())
+        assertTrue(emptyOnline.online)
+        assertFalse(emptyOnline.reservable)
+        assertEquals(null, emptyOnline.error)
+        assertEquals(2, gateway.detailCalls.get())
+
+        // 接口失败：保留已有信息并展示错误，不伪造集数，不回退到预约按钮。
+        gateway.failDetail = true
+        enterDetailFromAnyEntrance(seed)
+        val failed = model.state.value.detail
+        assertTrue(failed.detail!!.episodes.isEmpty())
+        assertTrue(failed.online)
+        assertFalse(failed.reservable)
+        assertTrue(failed.error.orEmpty().contains("网络异常"))
+    }
+}

@@ -4793,7 +4793,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun openDetail(series: Series) {
         val current = _state.value.detail
-        if (current.series?.id == series.id && current.detail != null && !current.loading) {
+        // 只有已拿到真实分集的详情才能快速复用；空分集详情可能是待上线时的旧结果，
+        // 剧集上线后再次进入必须按 ID 重新拉取，不能让旧 Detail 对象拦住刷新。
+        val hasRealEpisodes = current.detail?.let {
+            DetailReservationPolicy.playableEpisodeCount(it.episodes, it.series.id) > 0
+        } == true
+        if (current.series?.id == series.id && current.detail != null && !current.loading && hasRealEpisodes) {
             // 从其他页面重新进入同一部剧时，先恢复当前详情上下文，避免路由 effect
             // 把刚续跑的补充任务当成旧上下文再次取消。
             if (activeDetailId != series.id) {
@@ -4818,6 +4823,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             return
         }
+        // 同一部剧的详情正在加载：保留当前请求与 generation，避免入口和路由 effect 重复拉取。
+        if (current.series?.id == series.id && current.loading && detailJob?.isActive == true) return
         detailJob?.cancel()
         val generation = ++detailGeneration
         activeDetailId = series.id
@@ -4826,13 +4833,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         detailPrefetchAttemptedId = null
         clearDetailSocial()
         val initialOnline = isSeriesOnline(series.id)
-        _state.update {
-            it.copy(detail = DetailState(
-                loading = true, series = series,
-                favorite = library.favorite(series.id),
+        val initialReservable = !initialOnline && DetailReservationPolicy.reservable(0, null, series)
+        // 同剧空分集刷新时保留已展示的种子/海报与播放进度，只置 loading，避免闪成空白详情。
+        val refreshingSame = current.series?.id == series.id && current.detail != null
+        _state.update { st ->
+            val base = if (refreshingSame) st.detail.copy(series = series, error = null)
+            else DetailState(series = series, favorite = library.favorite(series.id))
+            st.copy(detail = base.copy(
+                loading = true,
                 reserved = isReserved(series.id),
                 reserveId = reservationIdFor(series.id),
-                reservable = !initialOnline && DetailReservationPolicy.reservable(0, null, series),
+                reservable = initialReservable,
                 online = initialOnline,
             ))
         }

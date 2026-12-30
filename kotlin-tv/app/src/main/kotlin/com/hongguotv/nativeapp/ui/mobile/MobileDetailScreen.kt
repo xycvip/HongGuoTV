@@ -99,7 +99,8 @@ fun MobileDetailScreen(
     }
 
     LaunchedEffect(seed.id) {
-        if (detailState.series?.id != seed.id) vm.openDetail(seed)
+        // 同剧详情可能只是待上线时留下的空分集旧结果：统一走 openDetail 判定快速复用或重新拉取。
+        vm.openDetail(seed)
         vm.refreshDetailResume()
     }
 
