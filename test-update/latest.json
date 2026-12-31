@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "6a568418656af8da4f1488fe0d1bd5703351ff27",
-  "versionCode": 166,
-  "versionName": "0.0.166",
+  "sourceCommit": "45b751ce2993c74be6b21e1a9d6bc0361c7cb4ac",
+  "versionCode": 167,
+  "versionName": "0.0.167",
   "minSdk": 23,
-  "tag": "hongguotv-bate-v0.0.166",
+  "tag": "hongguotv-bate-v0.0.167",
   "apk": {
-    "name": "HongguoTV-0.0.166.apk",
-    "size": 7656037,
-    "sha256": "94d55a638f8eaabc592413d0fb993a8c2102166e30c40aa167461afb0c86b3d0",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.166/HongguoTV-0.0.166.apk"
+    "name": "HongguoTV-0.0.167.apk",
+    "size": 7664847,
+    "sha256": "b93d764d8083b530c78cc6e75a8efdb38be430914dc1b8372b145e7c27821d72",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.167/HongguoTV-0.0.167.apk"
   },
-  "notes": "【其他功能与问题修复】\n- fix: 按官方预约编号精确映射上线正片并清理宿主脚本补丁"
+  "notes": "【界面与交互】\n- fix: 预约上线剧按精确云端行/季签/同名候选进入正片并支持 TV 与手机选择弹窗\n【其他功能与问题修复】\n- feat: 测试版名称改为红果TV并切换到 k 图标（含应用内图标联动）\n- fix: 整改 AppLaunchTest OOM 并建立测试进程级状态隔离\n- fix: 预约上线提醒改为合并 toast 通知并修复审计问题\n- fix: 云端取消同步清除本机预约残留并统一即时/后台映射验证标准"
 }
