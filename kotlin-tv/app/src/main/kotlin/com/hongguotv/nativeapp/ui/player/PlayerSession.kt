@@ -2762,8 +2762,9 @@ class PlayerSession(
         if (!isTvDevice()) {
             // 弱网档位下按档位收敛邻集预载并发：720（轻度受限）2 路，≤540（更严档）1 路，
             // 绝不在弱网下开满 5 路去和主路抢带宽（日志里切集瞬间 5 路邻槽同时拉流）。
+            // 低内存设备仍压到 1 路：2 路是弱网并发上限，不是给低内存机放开解码器的许可。
             val weakLimit = WeakNetworkPolicy.auxPreloadSlotLimit(weakNetQualityCap)
-            if (weakLimit > 0) return weakLimit
+            if (weakLimit > 0) return if (lowRamDevice()) 1 else weakLimit
             // 未降档但刚发生过重缓冲或带宽受限：只预热最近 1 集。
             val recentBuffer = weakNetLastMainBufferAtMs > 0L &&
                 SystemClock.elapsedRealtime() - weakNetLastMainBufferAtMs < AUX_SHRINK_WINDOW_AFTER_STALL_MS
@@ -3279,17 +3280,9 @@ class PlayerSession(
                 weakNetSmoothedBps
             }
             slowFresh -> WeakNetworkPolicy.SLOW_CHUNK_FALLBACK_BPS
-            else -> {
-                // 无新鲜带宽样本：绝不伪造带宽。没有重缓冲时保持当前档位（清掉未完成的确认）；
-                // 正在缓冲时把 stalled=true 交给检测器——测速无法验证，最多保守收紧一档，仍需确认。
-                weakNetDetector.onTick(
-                    now, 0L, stalled = buffering,
-                    streamBitrateBps = videoBitrate.toLong(),
-                    currentShortSide = currentShortSide,
-                    fullQualityBitrateBps = weakNetFullQualityBitrate,
-                )
-                return
-            }
+            // 无新鲜带宽样本：绝不伪造带宽。交给检测器按真实重缓冲做保守评估
+            // （没有重缓冲时保持当前档位；正在重缓冲且无法测速验证时最多收紧一档，仍需 3s 确认）。
+            else -> 0L
         }
         if (now - weakNetLastApplyAtMs < WEAK_NET_APPLY_COOLDOWN_MS) return
         // 真实重缓冲：正在缓冲（buffering）或最近窗口内持续重缓冲（weakNetworkStalled）。
