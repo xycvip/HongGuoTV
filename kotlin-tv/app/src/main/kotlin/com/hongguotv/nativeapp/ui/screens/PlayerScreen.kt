@@ -129,6 +129,7 @@ import com.hongguotv.core.PlaybackQuality
 import com.hongguotv.core.PlaybackSpeed
 import com.hongguotv.nativeapp.ui.components.animatedPlaybackProgress
 import com.hongguotv.nativeapp.ui.components.AppDialog
+import com.hongguotv.nativeapp.ui.components.appCapsulePainter
 import com.hongguotv.nativeapp.ui.components.ButtonTone
 import com.hongguotv.nativeapp.ui.components.Choice
 import com.hongguotv.nativeapp.ui.components.ChoiceDialog
@@ -158,7 +159,6 @@ import com.hongguotv.nativeapp.ui.data.StartupCategory
 import com.hongguotv.nativeapp.ui.theme.d
 import com.hongguotv.nativeapp.ui.theme.ui
 import androidx.compose.foundation.Image
-import androidx.compose.ui.res.painterResource
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
@@ -2569,13 +2569,12 @@ private fun EnterInfoCapsule(session: PlayerSession) {
             .border(d(1f), Color(0x1FFFFFFF), RoundedCornerShape(d(20)))
             .padding(horizontal = d(14), vertical = d(10)),
     ) {
-        // 应用图标：直接用合成好的完整启动器图标 webp（深色圆底 + 白色播放键 + 红点）。
-        // 不能直接用 R.mipmap.ic_launcher_i（adaptive-icon XML）或 ic_launcher_fg_i_safe
+        // 应用图标：用预合成的启动器图标 webp，跟随正式版 i / 测试版 k 变体切换。
+        // 不能直接用 R.mipmap.ic_launcher_*（adaptive-icon XML）或 *_safe
         //（<inset> 包装 XML）——Compose 的 painterResource 只支持 VectorDrawable/PNG/JPG/WEBP，
         // 加载这类包装 Drawable 会在首帧后抛 IllegalArgumentException 闪退。
-        // 启动时系统能把 adaptive-icon 两层合成显示，但像素图拿不到；这里预合成一张 webp 即可。
         Image(
-            painter = painterResource(R.drawable.ic_launcher_capsule),
+            painter = appCapsulePainter(),
             contentDescription = null,
             modifier = Modifier.size(d(44)).clip(CircleShape),
         )

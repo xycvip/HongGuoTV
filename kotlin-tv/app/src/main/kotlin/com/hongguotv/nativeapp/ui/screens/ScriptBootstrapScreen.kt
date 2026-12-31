@@ -9,6 +9,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -23,6 +24,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -43,7 +45,9 @@ import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.hongguotv.nativeapp.BuildConfig
 import com.hongguotv.nativeapp.ui.components.AmbientBackground
+import com.hongguotv.nativeapp.ui.components.appCapsulePainter
 import com.hongguotv.nativeapp.ui.components.PulseDots
 import com.hongguotv.nativeapp.ui.components.TvButton
 import com.hongguotv.nativeapp.ui.components.tryRequestFocus
@@ -100,12 +104,21 @@ fun ScriptBootstrapScreen(
 @Composable
 private fun BrandMark() {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Box(
-            Modifier
-                .size(d(9))
-                .clip(RoundedCornerShape(d(999)))
-                .background(Brush.linearGradient(listOf(Rouge.Bright, Rouge.Core))),
-        )
+        // 正式版保持原有品牌圆点；测试版展示 k 启动器图标，与桌面图标一致。
+        if (BuildConfig.USE_K_APP_ICON) {
+            Image(
+                painter = appCapsulePainter(),
+                contentDescription = null,
+                modifier = Modifier.size(d(30)).clip(CircleShape),
+            )
+        } else {
+            Box(
+                Modifier
+                    .size(d(9))
+                    .clip(RoundedCornerShape(d(999)))
+                    .background(Brush.linearGradient(listOf(Rouge.Bright, Rouge.Core))),
+            )
+        }
         Spacer(Modifier.width(d(12)))
         Text(
             text = "红果",

@@ -27,10 +27,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.hongguotv.nativeapp.BuildConfig
+import com.hongguotv.nativeapp.R
 import com.hongguotv.nativeapp.ui.data.ApiStatusState
 import com.hongguotv.nativeapp.ui.data.tint
 import com.hongguotv.nativeapp.ui.theme.Gold
@@ -214,3 +218,13 @@ fun ApiStatusBrandMark(
         }
     }
 }
+
+/**
+ * 应用内使用的启动器图标合成图（深色圆底 + 前景），与桌面图标变体保持一致：
+ * 正式版 i、测试版 k，由构建参数 [BuildConfig.USE_K_APP_ICON] 决定。
+ * 用已合成的 WEBP 而非 adaptive-icon XML：Compose 的 painterResource 不支持 <adaptive-icon>/<inset> 包装。
+ */
+@Composable
+fun appCapsulePainter(): Painter = painterResource(
+    if (BuildConfig.USE_K_APP_ICON) R.drawable.ic_launcher_capsule_k else R.drawable.ic_launcher_capsule,
+)

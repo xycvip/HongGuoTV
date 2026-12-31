@@ -172,7 +172,9 @@ jobs:
         shell: bash
         env:
           HONGGUOTV_APPLICATION_ID: com.x.hongguotv.bate
-          HONGGUOTV_APP_LABEL: 红果测试版
+          HONGGUOTV_APP_LABEL: 红果TV
+          HONGGUOTV_APP_ICON: "@mipmap/ic_launcher_k"
+          HONGGUOTV_APP_BANNER: "@drawable/tv_banner_k"
           HONGGUOTV_STORE_PASSWORD: ${{ secrets.HONGGUOTV_STORE_PASSWORD }}
           HONGGUOTV_KEY_ALIAS: ${{ secrets.HONGGUOTV_KEY_ALIAS }}
           HONGGUOTV_KEY_PASSWORD: ${{ secrets.HONGGUOTV_KEY_PASSWORD }}

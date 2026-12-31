@@ -21,6 +21,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -73,6 +74,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
@@ -107,6 +109,7 @@ import com.hongguotv.nativeapp.DeviceFormDetector
 import com.hongguotv.nativeapp.DeviceFormPrefs
 import com.hongguotv.nativeapp.DisplayMode
 import com.hongguotv.nativeapp.BuildConfig
+import com.hongguotv.nativeapp.ui.components.appCapsulePainter
 import com.hongguotv.nativeapp.ui.data.AppState
 import com.hongguotv.nativeapp.ui.data.AppViewModel
 import com.hongguotv.nativeapp.ui.data.ScriptSetupState
@@ -1313,12 +1316,18 @@ private fun MobileAppContent(
 // ── 启动引导 ────────────────────────────────────────────────────────────────
 
 /**
- * 首次拉取远端 JS 时的品牌动画图标：以白线从无到有描出「圆环 → 左上开放弧 → 播放三角 → 右下金点」，
- * 严格对应本机 app 图标前景 drawable-nodpi/ic_launcher_fg_i.webp 的造型。
+ * 首次拉取远端 JS 时的品牌动画图标：
+ * - 正式版（i）：以白线从无到有描出「圆环 → 左上开放弧 → 播放三角 → 右下金点」，
+ *   严格对应本机 app 图标前景 drawable-nodpi/ic_launcher_fg_i.webp 的造型。
+ * - 测试版（k）：直接用与桌面 k 图标同源的合成 WEBP，淡入后缓慢呼吸。
  * 描画只播放一次，完成后整体做缓慢呼吸（Scale 循环），主打高级感。
  */
 @Composable
 private fun AnimatedAppMark(size: androidx.compose.ui.unit.Dp = 88.dp) {
+    if (BuildConfig.USE_K_APP_ICON) {
+        AppCapsuleBootstrapMark(size)
+        return
+    }
     val gold = MobileColors.Gold
 
     // 描画进度：0 → 1 只走一次，停在 1f（不再循环重绘）。
@@ -1417,6 +1426,33 @@ private fun AnimatedAppMark(size: androidx.compose.ui.unit.Dp = 88.dp) {
             )
         }
     }
+}
+
+/** 测试版 k 图标的首次拉脚本动画：与桌面图标同一张合成 WEBP，淡入 + 缓慢呼吸。 */
+@Composable
+private fun AppCapsuleBootstrapMark(size: androidx.compose.ui.unit.Dp) {
+    var appeared by remember { mutableStateOf(0f) }
+    LaunchedEffect(Unit) { appeared = 1f }
+    val fade by animateFloatAsState(
+        targetValue = appeared,
+        animationSpec = tween(durationMillis = 700),
+        label = "bootstrap-fade-in",
+    )
+    val breathTransition = rememberInfiniteTransition(label = "bootstrap-breath")
+    val breath by breathTransition.animateFloat(
+        initialValue = 1f,
+        targetValue = 1.045f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1500),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "bootstrap-breath-scale",
+    )
+    Image(
+        painter = appCapsulePainter(),
+        contentDescription = null,
+        modifier = Modifier.size(size).scale(1f + (breath - 1f) * fade).alpha(fade),
+    )
 }
 
 /** 按进度沿折线依次描边（用于播放三角的「写出来」效果）。 */

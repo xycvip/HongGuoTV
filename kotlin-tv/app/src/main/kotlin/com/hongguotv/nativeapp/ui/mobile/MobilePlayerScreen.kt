@@ -119,7 +119,6 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
@@ -152,6 +151,7 @@ import com.hongguotv.nativeapp.LandscapeVerticalGesture
 import com.hongguotv.nativeapp.TapGestureAction
 import com.hongguotv.nativeapp.R
 import com.hongguotv.nativeapp.ui.components.animatedPlaybackProgress
+import com.hongguotv.nativeapp.ui.components.appCapsulePainter
 import com.hongguotv.nativeapp.ui.components.PlayerBufferingIndicator
 import com.hongguotv.nativeapp.ui.components.PulseDots
 import com.hongguotv.nativeapp.ui.player.BackgroundPlaybackBridge
@@ -1573,7 +1573,7 @@ private fun MobileEpisodeVideoPage(session: PlayerSession, page: Int) {
         if (!hasFrame && !switchOverlay) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Image(
-                    painter = painterResource(R.drawable.ic_launcher_capsule),
+                    painter = appCapsulePainter(),
                     contentDescription = null,
                     modifier = Modifier.size(72.dp).alpha(0.22f),
                 )

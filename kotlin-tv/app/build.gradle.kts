@@ -21,6 +21,12 @@ android {
     defaultConfig {
         applicationId = System.getenv("HONGGUOTV_APPLICATION_ID") ?: "com.x.hongguotv"
         manifestPlaceholders["appLabel"] = System.getenv("HONGGUOTV_APP_LABEL") ?: "红果TV"
+        // 正式版默认 i 图标；测试版由构建参数切换到另一套已备好的图标。
+        val appIcon = System.getenv("HONGGUOTV_APP_ICON") ?: "@mipmap/ic_launcher_i"
+        manifestPlaceholders["appIcon"] = appIcon
+        manifestPlaceholders["appBanner"] = System.getenv("HONGGUOTV_APP_BANNER") ?: "@drawable/tv_banner_i"
+        // 应用内手绘/合成图标（首次拉脚本动画、播放器加载占位）跟随启动器图标切换。
+        buildConfigField("boolean", "USE_K_APP_ICON", (appIcon == "@mipmap/ic_launcher_k").toString())
         minSdk = 23 // Android 6.0；API 26+ 的 API 已通过 Desugaring + 版本判断兼容
         // targetSdk 34：兼容 Play 2024 起的最低要求。本项目没有 Service/通知，
         // 主要适配点是 Scoped Storage（备份目录已迁到应用专属存储）与导出组件声明。
