@@ -97,4 +97,18 @@ class GreenDowngradeDefaultTest {
         assertFalse(Library(context()).autoDowngradeNonAligned)
         library.close()
     }
+
+    @Test
+    fun `手机端即使旧偏好为开启也不生效且不允许写入开启`() {
+        DeviceFormPrefs.writeMode(context(), DisplayMode.PHONE)
+        context().getSharedPreferences("native-library-v1", Context.MODE_PRIVATE)
+            .edit().putBoolean("autoDowngradeNonAligned", true)
+            .putBoolean("autoDowngradeNonAlignedMigrated", true).commit()
+        val library = Library(context())
+        assertFalse(library.autoDowngradeNonAligned)
+        assertFalse(Library(context()).autoDowngradeNonAligned)
+        library.autoDowngradeNonAligned = true
+        assertFalse(library.autoDowngradeNonAligned)
+        library.close()
+    }
 }

@@ -67,8 +67,12 @@ class Library(context: Context) {
     }
 
     private val app = context.applicationContext
-    /** 电视端新安装默认开启绿屏降档；手机端维持原默认关闭，不受本次调整影响。 */
-    private val defaultAutoDowngradeNonAligned = DeviceFormDetector.detect(app) == DeviceForm.TV
+    /**
+     * 绿屏降档是电视硬解驱动专属功能：仅电视端形态允许启用，手机端任何情况下都为关闭
+     * （即使旧偏好/迁移残留了 true 也不生效）。
+     */
+    private val defaultAutoDowngradeNonAligned: Boolean
+        get() = DeviceFormDetector.detect(app) == DeviceForm.TV
     private val persistence = persistenceFor(app)
 
     /** 观看时长账本（按天+剧累加真实秒数），与观看历史解耦，供「观看统计」页使用。 */
@@ -791,7 +795,7 @@ class Library(context: Context) {
     }
     /**
      * 自动降低分辨率：检测到长边非 8 倍数对齐的 1080p 档（部分设备会顶部绿屏并卡死）时，
-     * 自动降到低分辨率播放。设备本地偏好，电视端默认开启、手机端默认关闭。
+     * 自动降到低分辨率播放。电视端专属功能：仅电视端形态可启用，手机端默认关闭且硬关闭。
      *
      * 旧版本升级迁移：单个 boolean 无法区分「从未设置」与「主动关闭」，用一次性迁移标记区分——
      * 电视端从未设置过（旧 key 不存在）→ 默认开启；之前明确关闭过（旧 key 为 false）→ 保持关闭。
@@ -799,7 +803,9 @@ class Library(context: Context) {
      */
     var autoDowngradeNonAligned: Boolean
         get() {
-            if (defaultAutoDowngradeNonAligned && !prefs.getBoolean(KEY_AUTO_DOWNGRADE_MIGRATED, false)) {
+            // 手机端硬关闭：不吃旧偏好、不吃迁移结果，播放器读取时永远返回 false。
+            if (!defaultAutoDowngradeNonAligned) return false
+            if (!prefs.getBoolean(KEY_AUTO_DOWNGRADE_MIGRATED, false)) {
                 val initial = if (prefs.contains(KEY_AUTO_DOWNGRADE)) {
                     prefs.getBoolean(KEY_AUTO_DOWNGRADE, false)
                 } else true
@@ -808,9 +814,11 @@ class Library(context: Context) {
                     .putBoolean(KEY_AUTO_DOWNGRADE, initial).apply()
                 return initial
             }
-            return prefs.getBoolean(KEY_AUTO_DOWNGRADE, defaultAutoDowngradeNonAligned)
+            return prefs.getBoolean(KEY_AUTO_DOWNGRADE, true)
         }
         set(value) {
+            // 非电视端不允许写入开启状态，避免设备形态切换/备份恢复把该功能带到手机端。
+            if (!defaultAutoDowngradeNonAligned) return
             prefs.edit()
                 .putBoolean(KEY_AUTO_DOWNGRADE_MIGRATED, true)
                 .putBoolean(KEY_AUTO_DOWNGRADE, value).apply()
