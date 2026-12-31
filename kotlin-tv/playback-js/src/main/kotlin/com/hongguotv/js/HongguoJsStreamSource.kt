@@ -10,6 +10,57 @@ import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.util.concurrent.CountDownLatch
+
+/**
+ * 单飞等待槽：一次完成/异常完成 + 阻塞等待。
+ *
+ * 代替 `CompletableFuture`（Android API 24 才提供，而 project minSdk 为 23；
+ * desugar_jdk_libs_nio 2.1.5 的配置里没有它的重写项，不会回补）。
+ * 只保留单飞原有语义：先完成者生效、重复完成忽略、异常按原样抛出、
+ * 等待被中断时恢复中断标记并抛 [InterruptedIOException]。
+ */
+internal class FlightResult<T> {
+    private val done = CountDownLatch(1)
+    private val lock = Any()
+    @Volatile private var value: T? = null
+    @Volatile private var failure: Throwable? = null
+
+    fun complete(value: T) {
+        synchronized(lock) {
+            if (done.count == 0L) return
+            this.value = value
+            done.countDown()
+        }
+    }
+
+    fun completeExceptionally(failure: Throwable) {
+        synchronized(lock) {
+            if (done.count == 0L) return
+            this.failure = failure
+            done.countDown()
+        }
+    }
+
+    fun await(): T {
+        try {
+            done.await()
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw InterruptedIOException("取流等待被中断")
+        }
+        val cause = failure
+        if (cause != null) {
+            when (cause) {
+                is IOException -> throw cause
+                is RuntimeException -> throw cause
+                else -> throw InterruptedIOException(cause.message ?: "取流等待失败")
+            }
+        }
+        @Suppress("UNCHECKED_CAST")
+        return (value ?: throw InterruptedIOException("取流等待失败")) as T
+    }
+}
 
 /**
  * 热更新 JS 播放线路：StreamSource 的 JS 实现。
@@ -69,7 +120,7 @@ class HongguoJsStreamSource(
         // 拉分片校验/签名，一次 0.8~1.5 秒），不仅白耗流量，还互相拖慢首帧。
         // 后到的调用共享在途结果（仍按自己的优先级等待，不重复触发脚本）。
         if (fresh) return resolveRemote(id, maxQuality, avoidUrl, interactive)
-        val mine = Flight(java.util.concurrent.CompletableFuture(), interactive)
+        val mine = Flight(interactive)
         val prior = inFlight.putIfAbsent(cacheKey, mine)
         if (prior != null) {
             // 交互取流遇到后台预热在飞：绝不 awaitFlight 等它跑完。
@@ -81,10 +132,10 @@ class HongguoJsStreamSource(
                 if (inFlight.replace(cacheKey, prior, mine)) {
                     return try {
                         val info = resolveRemote(id, maxQuality, null, true)
-                        mine.future.complete(info)
+                        mine.result.complete(info)
                         info
                     } catch (failure: Throwable) {
-                        mine.future.completeExceptionally(failure)
+                        mine.result.completeExceptionally(failure)
                         throw failure
                     } finally {
                         inFlight.remove(cacheKey, mine)
@@ -93,47 +144,30 @@ class HongguoJsStreamSource(
                 // prior 刚好结束并已移除：直接按交互解析（缓存若已写好会立即命中）。
                 return resolveRemote(id, maxQuality, null, true)
             }
-            return awaitFlight(prior)
+            return prior.result.await()
         }
         try {
             // 抢到单飞权后再查一次缓存：可能刚被上一个同 key 调用写入。
             cache[cacheKey]?.let { entry ->
                 if (System.currentTimeMillis() - entry.at < CACHE_TTL_MS) {
-                    mine.future.complete(entry.info)
+                    mine.result.complete(entry.info)
                     return entry.info
                 }
             }
             val info = resolveRemote(id, maxQuality, avoidUrl, interactive)
-            mine.future.complete(info)
+            mine.result.complete(info)
             return info
         } catch (failure: Throwable) {
-            mine.future.completeExceptionally(failure)
+            mine.result.completeExceptionally(failure)
             throw failure
         } finally {
             inFlight.remove(cacheKey, mine)
         }
     }
 
-    private fun awaitFlight(flight: Flight): StreamInfo {
-        return try {
-            flight.future.get()
-        } catch (failure: java.util.concurrent.ExecutionException) {
-            val cause = failure.cause
-            when (cause) {
-                is IOException -> throw cause
-                is RuntimeException -> throw cause
-                else -> throw InterruptedIOException(cause?.message ?: "取流等待失败")
-            }
-        } catch (failure: InterruptedException) {
-            Thread.currentThread().interrupt()
-            throw InterruptedIOException("取流等待被中断")
-        }
+    private class Flight(val interactive: Boolean) {
+        val result = FlightResult<StreamInfo>()
     }
-
-    private class Flight(
-        val future: java.util.concurrent.CompletableFuture<StreamInfo>,
-        val interactive: Boolean,
-    )
 
     private fun resolveRemote(id: String, maxQuality: Int, avoidUrl: String?, interactive: Boolean): StreamInfo {
         val startedAt = System.currentTimeMillis()
