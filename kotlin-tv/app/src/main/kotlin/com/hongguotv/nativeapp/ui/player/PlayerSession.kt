@@ -1428,9 +1428,10 @@ class PlayerSession(
             playing = false
             val decodeIssue = isDecodeIssue(playerError)
             val sourceIssue = !decodeIssue && isSourceIssue(playerError)
+            val malformedContainer = isMalformedContainer(playerError)
             PlayerLog.error(
                 "onPlayerError code=${playerError.errorCode}(${playerError.errorCodeName})" +
-                    " decode=$decodeIssue source=$sourceIssue soft=$softwareDecoderForced" +
+                    " decode=$decodeIssue source=$sourceIssue malformed=$malformedContainer soft=$softwareDecoderForced" +
                     " quality=$qualityLabel/${PlaybackQuality.label(effectiveQuality)}" +
                     " at=$position size=${videoWidth}x$videoHeight" +
                     " cause=${playerError.cause?.let { it::class.java.simpleName + ":" + (it.message ?: "") }?.take(200)}",
@@ -1451,8 +1452,11 @@ class PlayerSession(
                     errorKind = ""
                     buffering = true
                     position = resumeAt
-                    loadingLabel = "播放地址已失效，正在重新获取"
-                    PlayerLog.warn("source retry ${sourceRetries}/$MAX_SOURCE_RETRIES at=$resumeAt episode=$index")
+                    loadingLabel = if (malformedContainer) "播放数据异常，正在重新获取" else "播放地址已失效，正在重新获取"
+                    PlayerLog.warn(
+                        "source retry ${sourceRetries}/$MAX_SOURCE_RETRIES at=$resumeAt episode=$index" +
+                            " malformed=$malformedContainer",
+                    )
                     invalidateStreamAddress()
                     mainHandler.postDelayed({
                         if (released || recoveryToken != token) return@postDelayed
@@ -1465,6 +1469,7 @@ class PlayerSession(
                     playerError.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
                         playerError.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
                         "网络连接中断，请检查网络后重试"
+                    sourceIssue && malformedContainer -> "播放数据异常，请重新获取地址后重试"
                     sourceIssue -> "播放地址已失效，请重新获取地址后重试"
                     else -> friendlyError(playerError)
                 }
@@ -1530,10 +1535,13 @@ class PlayerSession(
         }
 
         /**
-         * 取流/分段类故障：地址失效、CDN 拒绝、Range 不匹配。
+         * 取流/分段类故障：地址失效、CDN 拒绝、Range 不匹配、容器解析失败。
          *
          * 这类错误和分辨率、解码器都无关，重新取一条地址往往就恢复了；
          * 但必须先让地址缓存失效，否则重试拿回的还是同一条。
+         *
+         * 容器解析失败（3001，如 Invalid NAL length）通常是某条 CDN 分片损坏或低清片源坏样本，
+         * 换一条地址/线路或换档重新取流即可恢复；与解码能力无关，不能按解码错误降档/换软解。
          */
         private fun isSourceIssue(playerError: PlaybackException): Boolean {
             val raw = (playerError.cause?.message ?: playerError.message).orEmpty()
@@ -1547,10 +1555,15 @@ class PlayerSession(
                 PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
                 PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND,
                 PlaybackException.ERROR_CODE_IO_NO_PERMISSION,
+                PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
                 -> true
                 else -> raw.contains("分段") || raw.contains("资源已变化")
             }
         }
+
+        /** 容器/码流结构损坏（解析阶段读到的 NAL 长度非法等），用于区分提示文案与重试原因。 */
+        private fun isMalformedContainer(playerError: PlaybackException): Boolean =
+            playerError.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED
 
         /** 首帧真正出画：记录渲染事实，与诊断事件同源。 */
         override fun onRenderedFirstFrame() {
