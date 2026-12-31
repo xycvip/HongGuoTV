@@ -162,10 +162,18 @@ class HongguoJsContent(
         return detail
     }
 
-    override fun seasons(sourceId: String): List<SeasonEntry> {
+    override fun seasons(sourceId: String): List<SeasonEntry> = seasons(sourceId, interactive = false)
+
+    override fun seasonsInteractive(sourceId: String): List<SeasonEntry> = seasons(sourceId, interactive = true)
+
+    private fun seasons(sourceId: String, interactive: Boolean): List<SeasonEntry> {
         val key = "seasons|$sourceId"
         cache.get(key)?.let { return parseSeasons(it) }
-        val result = runBlockingCall("seasons", sourceId)
+        // 预约入口实时解析（interactive）追加「resolve」模式：告知脚本这是解析候选目标，
+        // 空季签时不必再回退查本剧详情（旧预约 ID 的详情必定为空，白等二十多次兜底请求）。
+        // 旧脚本没有这个第二参契约，多传的实参会被忽略，行为与升级前一致，可安全降级。
+        val result = if (interactive) runInteractiveBlockingCall("seasons", sourceId, SEASONS_RESOLVE_MODE)
+        else runBlockingCall("seasons", sourceId)
         if (!result.ok) return emptyList()
         val raw = result.data ?: ""
         val parsed = parseSeasons(raw)
@@ -177,17 +185,23 @@ class HongguoJsContent(
         return parsed
     }
 
-    override fun searchCandidates(title: String): List<Series> {
+    override fun searchCandidates(title: String): List<Series> = searchCandidates(title, interactive = false)
+
+    override fun searchCandidatesInteractive(title: String): List<Series> = searchCandidates(title, interactive = true)
+
+    private fun searchCandidates(title: String, interactive: Boolean): List<Series> {
         val query = title.trim().take(200)
         if (query.isEmpty()) return emptyList()
         // 首选脚本的 searchCandidates 导出：走官方原始搜索（标题完全相等 + 有可播分集，同名多部全给）。
-        val result = runBlockingCall("searchCandidates", query)
+        val result = if (interactive) runInteractiveBlockingCall("searchCandidates", query)
+        else runBlockingCall("searchCandidates", query)
         if (result.ok) {
             parseSearchCandidates(result.data).let { return it }
         }
         // 旧脚本（如 1.0.64）没有 searchCandidates 导出：降级到普通搜索，按标题完全相等 + episodeCount 过滤。
         if (result.code != "MISSING_EXPORT") return emptyList()
-        val fallback = runBlockingCall("search", 1, query)
+        val fallback = if (interactive) runInteractiveBlockingCall("search", 1, query)
+        else runBlockingCall("search", 1, query)
         if (!fallback.ok) return emptyList()
         return parseLegacySearchCandidates(fallback.data, query)
     }
@@ -369,6 +383,10 @@ class HongguoJsContent(
     private fun runBlockingCall(function: String, vararg args: Any?): JsCallResult =
         kotlinx.coroutines.runBlocking { js.call(function, *args) }
 
+    /** 用户点击预约入口时的实时解析：走交互优先级，占预留运行位并绕开首帧/后台闸门。 */
+    private fun runInteractiveBlockingCall(function: String, vararg args: Any?): JsCallResult =
+        kotlinx.coroutines.runBlocking(JsPriority.INTERACTIVE) { js.call(function, *args) }
+
     companion object {
         private const val WINDOW_MS = 30_000L
 
@@ -381,6 +399,8 @@ class HongguoJsContent(
         /** 详情里的分集与剧集信息短时间稳定；2 分钟足够覆盖「详情 → 返回 → 再进」。 */
         private const val DETAIL_TTL_MS = 2 * 60 * 1000L
         private const val SEASONS_TTL_MS = 10 * 60 * 1000L
+        /** 预约入口解析场景的 seasons 调用模式（脚本侧据此跳过「空季签回退查本剧详情」）。 */
+        private const val SEASONS_RESOLVE_MODE = "resolve"
         private const val RELATED_TTL_MS = 10 * 60 * 1000L
         /** 演员作品列表变动很慢，翻回上一页时直接命中，不必重跑一次脚本运行时。 */
         private const val ACTOR_WORKS_TTL_MS = 5 * 60 * 1000L

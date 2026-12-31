@@ -43,11 +43,20 @@ interface JsContentGateway {
      */
     fun searchCandidates(title: String): List<Series> = emptyList()
 
+    /**
+     * 与 [searchCandidates] 同契约，但用于用户主动点击预约入口时的实时解析：
+     * 实现层走交互优先级，避免被后台预热/批量映射排队阻塞。默认回退普通入口（测试 mock 无需实现）。
+     */
+    fun searchCandidatesInteractive(title: String): List<Series> = searchCandidates(title)
+
     /** 剧集详情：系列信息 + 分集 videoId 列表。 */
     fun detail(id: String): Detail
 
     /** 同名义的其他季（官方多季数据），含当前季，按季序号升序。 */
     fun seasons(sourceId: String): List<SeasonEntry>
+
+    /** 与 [seasons] 同契约，交互优先级版本，供点击预约入口时实时解析。 */
+    fun seasonsInteractive(sourceId: String): List<SeasonEntry> = seasons(sourceId)
 
     /**
      * 相关推荐：官方推荐位上与当前剧同类型的剧集，已剔除当前剧。

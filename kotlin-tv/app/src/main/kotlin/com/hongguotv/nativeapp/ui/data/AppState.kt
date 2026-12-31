@@ -175,6 +175,11 @@ data class DetailState(
      * 非空即弹「选择要看的剧」弹窗（TV/手机共用同一数据），选中后写入映射并进入所选详情。
      */
     val reservationChoices: List<com.hongguotv.core.Series> = emptyList(),
+    /**
+     * 本次详情由哪个预约入口 ID 解析而来（仅「预约已上线」解析切换到正片 ID 时非空）。
+     * 手机详情页只在命中该标记时允许展示与点击 seed 不同 ID 的详情，正常详情流程保持原状。
+     */
+    val reservationEntryId: String = "",
 )
 
 /**

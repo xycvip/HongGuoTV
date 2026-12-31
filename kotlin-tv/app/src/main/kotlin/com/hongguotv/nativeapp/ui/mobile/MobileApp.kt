@@ -1162,15 +1162,16 @@ private fun MobileAppContent(
 
         // 本集评论弹框（第一层 + 其它调用方共用）：盖住底部导航栏；触发登录时账号面板再盖其上。
         // 单一 state：commentSheet 非 null 即挂载；置位与读取同源，不再有跨状态不一致窗口。
-        PlaybackDiagnostics.event(
-            "COMMENT_UI",
-            "根层组合 commentSheetNull=${commentSheet == null}",
-        )
-        commentSheet?.let { target ->
+        // 只在 commentSheet 真正变化时记一次：打进组合体每次重组写盘会造成 IO 风暴与日志噪音。
+        LaunchedEffect(commentSheet) {
+            val target = commentSheet
             PlaybackDiagnostics.event(
                 "COMMENT_UI",
-                "挂载评论Sheet series=${target.series.id} ep=${target.episodeId} total=${target.total}",
+                if (target == null) "根层 commentSheet 关闭"
+                else "挂载评论Sheet series=${target.series.id} ep=${target.episodeId} total=${target.total}",
             )
+        }
+        commentSheet?.let { target ->
             MobileCommentsSheet(
                 vm = vm,
                 series = target.series,

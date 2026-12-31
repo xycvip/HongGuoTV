@@ -63,6 +63,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hongguotv.core.Creator
+import com.hongguotv.core.Detail
 import com.hongguotv.core.Review
 import com.hongguotv.core.SeasonEntry
 import com.hongguotv.core.Series
@@ -71,8 +72,32 @@ import com.hongguotv.nativeapp.ui.components.heatLabel
 import com.hongguotv.nativeapp.ui.data.AppState
 import com.hongguotv.nativeapp.ui.data.AppViewModel
 import com.hongguotv.nativeapp.ui.data.CreatorState
+import com.hongguotv.nativeapp.ui.data.DetailState
 import com.hongguotv.nativeapp.ui.data.ReviewState
 import kotlinx.coroutines.launch
+
+/**
+ * 从 ViewModel 详情状态里取出本详情路由要展示的剧与分集。
+ *
+ * 仅「预约已上线」这一条链路：入口可能是旧预约 ID，openDetail 解析成功后会切到正片 ID，
+ * DetailState 里的 series/detail 都是新 ID，而路由 seed 仍是旧 ID。此时再要求 id == seed.id
+ * 会把解析成功的分集过滤掉（表现为无选集、立即播放不可点、只剩其他季）。
+ * ViewModel 用 reservationEntryId 显式标记「本页由该预约入口解析而来」，只在这里放行；
+ * 其余正常详情流程仍走原来的严格 ID 匹配，不受影响。
+ */
+internal fun detailForRoute(
+    detailState: DetailState,
+    seed: Series,
+): Pair<Series, Detail?> {
+    if (detailState.reservationEntryId == seed.id) {
+        val series = detailState.series ?: seed
+        val detail = detailState.detail?.takeIf { it.series.id == series.id || it.series.id == seed.id }
+        return series to detail
+    }
+    val detail = detailState.detail?.takeIf { it.series.id == seed.id || detailState.series?.id == seed.id }
+    val series = detailState.series?.takeIf { it.id == seed.id } ?: seed
+    return series to detail
+}
 
 @Composable
 fun MobileDetailScreen(
@@ -84,8 +109,7 @@ fun MobileDetailScreen(
     onOpenSeries: (Series) -> Unit,
 ) {
     val detailState = state.detail
-    val detail = detailState.detail?.takeIf { it.series.id == seed.id || detailState.series?.id == seed.id }
-    val series = detailState.series?.takeIf { it.id == seed.id } ?: seed
+    val (series, detail) = detailForRoute(detailState, seed)
     var synopsisExpanded by remember(seed.id) { mutableStateOf(false) }
 
     // 出品方 / 剧评弹层（数据由 openDetail 并发加载，见 AppViewModel.loadDetailSocial）。
@@ -310,8 +334,10 @@ fun MobileDetailScreen(
             }
 
             // ── 加载 / 错误 ───────────────────────────────────────────────
-            if (detail == null && detailState.loading) {
-                item { MobileLoading("正在获取剧集详情…") }
+            // 同剧空分集刷新会保留旧 Detail 对象（非 null 但无分集）：旧条件只判 detail == null，
+            // 此时既不显示加载态也不显示选集，看起来就是「点进去没剧集」。loading 且无分集一律给出提示。
+            if (detailState.loading && detail?.episodes.isNullOrEmpty()) {
+                item { MobileLoading("正在解析已上线剧集…") }
             } else if (detail == null && detailState.error != null) {
                 item { MobileError(detailState.error, onRetry = { vm.openDetail(seed) }) }
             }

@@ -107,9 +107,22 @@ internal object PlaybackDiagnostics {
         val dir = appContext?.let { File(it.filesDir, "playback-diagnostics") } ?: return@synchronized "暂无播放诊断记录"
         val files = dir.listFiles()?.filter { it.isFile && it.name.endsWith(".log") }?.sortedByDescending { it.lastModified() }.orEmpty()
         if (files.isEmpty()) return@synchronized "暂无播放诊断记录"
-        files.joinToString("\n\n") { file ->
-            runCatching { file.readText(Charsets.UTF_8) }.getOrDefault("[读取失败：${file.name}]")
-        }.take(120_000)
+        // 按最新文件优先、每个文件只取尾部：旧实现先拼全集再 take 头部，
+        // 一旦最新日志超过上限（例如历史 UI 事件刷屏），页面展示的永远是文件开头的旧内容，
+        // 刚点出来的诊断事件完全看不到。现在保证最新写入必然在结果里。
+        val budget = 120_000
+        val parts = ArrayList<String>()
+        var used = 0
+        for (file in files) {
+            if (used >= budget) break
+            val text = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: continue
+            if (text.isEmpty()) continue
+            val room = budget - used
+            val chunk = if (text.length > room) text.takeLast(room) else text
+            parts += chunk
+            used += chunk.length
+        }
+        parts.reversed().joinToString("\n\n")
     }
 
     fun clear() {
@@ -137,6 +150,7 @@ internal object PlaybackDiagnostics {
         // SYNC_UPSTREAM* 也要无会话落盘：同步队列在播放页之外（账号页/我的页）触发，
         // 没有活跃播放会话时若被丢弃，就无法定位「删除/收藏点了云端没反应」到底有没有入队/发送。
         val uiEvent = name == "COMMENT_UI" || name == "ACCOUNT_UI" || name == "MINE_UI"
+            || name == "RESERVATION_UI"
             || name == "SYNC_UPSTREAM" || name == "SYNC_UPSTREAM_OK" || name == "SYNC_UPSTREAM_FAIL"
         val file = sessionFile ?: if (uiEvent) {
             val dir = File(context.filesDir, "playback-diagnostics")

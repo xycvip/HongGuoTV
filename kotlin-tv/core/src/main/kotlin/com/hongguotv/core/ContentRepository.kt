@@ -91,6 +91,12 @@ open class ContentRepository(
     /** 同名义的其他季（官方多季数据），含当前季，按季序号升序。 */
     fun seasons(sourceId: String): List<SeasonEntry> = js.seasons(sourceId)
 
+    /** 预约入口实时解析用（交互优先级）：多季季签。 */
+    fun seasonsInteractive(sourceId: String): List<SeasonEntry> = js.seasonsInteractive(sourceId)
+
+    /** 预约入口实时解析用（交互优先级）：单剧候选搜索。 */
+    fun searchCandidatesInteractive(title: String): List<Series> = js.searchCandidatesInteractive(title)
+
     /** 相关推荐：官方推荐位同类型剧集，剔除当前剧。 */
     fun related(seriesId: String, genre: String = "short_play", limit: Int = 12): List<Series> =
         js.related(seriesId, genre, limit)
