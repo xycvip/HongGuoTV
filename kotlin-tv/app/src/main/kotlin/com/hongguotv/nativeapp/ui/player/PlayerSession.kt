@@ -1041,6 +1041,23 @@ class PlayerSession(
     private val effectiveQuality: Int get() =
         WeakNetworkPolicy.effectiveQuality(qualityOverride ?: library.maxQuality, weakNetQualityCap)
 
+    /**
+     * 邻集预载（预渲染槽 / 深集预取）的取流清晰度上限：跟随当前弱网档位；
+     * 尚未降档但网络受限或刚重缓冲过时至少压到 720，**弱网下绝不预载 1080P**。
+     */
+    private fun auxPreloadCap(): Int {
+        val recentBuffer = weakNetLastMainBufferAtMs > 0L &&
+            SystemClock.elapsedRealtime() - weakNetLastMainBufferAtMs < AUX_SHRINK_WINDOW_AFTER_STALL_MS
+        return WeakNetworkPolicy.auxPreloadQualityCap(
+            weakNetQualityCap,
+            constrained = recentBuffer || constrainedNetwork(),
+        )
+    }
+
+    /** 邻集预载实际取流档位（与 [auxCacheKey] 的缓存键口径必须一致）。 */
+    private val auxStreamQuality: Int get() =
+        WeakNetworkPolicy.effectiveQuality(qualityOverride ?: library.maxQuality, auxPreloadCap())
+
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -2743,10 +2760,14 @@ class PlayerSession(
      */
     private fun auxSlotLimit(): Int {
         if (!isTvDevice()) {
-            // 弱网/带宽紧张或刚发生过重缓冲：只预热最近 1 集（+1），绝不同时开 5 路 1080P 抢主路带宽。
+            // 弱网档位下按档位收敛邻集预载并发：720（轻度受限）2 路，≤540（更严档）1 路，
+            // 绝不在弱网下开满 5 路去和主路抢带宽（日志里切集瞬间 5 路邻槽同时拉流）。
+            val weakLimit = WeakNetworkPolicy.auxPreloadSlotLimit(weakNetQualityCap)
+            if (weakLimit > 0) return weakLimit
+            // 未降档但刚发生过重缓冲或带宽受限：只预热最近 1 集。
             val recentBuffer = weakNetLastMainBufferAtMs > 0L &&
                 SystemClock.elapsedRealtime() - weakNetLastMainBufferAtMs < AUX_SHRINK_WINDOW_AFTER_STALL_MS
-            if (weakNetQualityCap > WeakNetworkPolicy.CAP_NONE || recentBuffer || constrainedNetwork()) return 1
+            if (recentBuffer || constrainedNetwork()) return 1
             // 低内存设备：第二层并行路数减半（而非一刀切关闭），缓解多实例解码器与内存压力。
             return if (lowRamDevice()) (AUX_SLOT_COUNT + 1) / 2 else AUX_SLOT_COUNT
         }
@@ -2959,8 +2980,8 @@ class PlayerSession(
         oldRemote?.let(::releaseSoon)
     }
 
-    /** 集预取缓存键：集 + 当前有效清晰度（手动/自动换档后旧地址缓存不再命中）。 */
-    private fun auxCacheKey(id: String): String = "${episodeKey(id)}@$effectiveQuality"
+    /** 集预取缓存键：集 + 当前邻集预载档位（手动/自动换档后旧地址缓存不再命中）。 */
+    private fun auxCacheKey(id: String): String = "${episodeKey(id)}@$auxStreamQuality"
 
     private fun auxSlotHolds(index: Int, id: String, requireRemote: Boolean): Boolean =
         auxSlots.any {
@@ -3062,6 +3083,7 @@ class PlayerSession(
                         // 预取只为首帧服务：弱网首块 128KB、强网 256KB，不铺任何 ahead。
                         createPreparedStream(
                             repository.http, id, aheadBytes = 0L,
+                            qualityHint = auxStreamQuality,
                             firstChunkBytes = auxFirstChunkBytes(),
                             cancelCheck = { selfJob?.isActive == false },
                             onVideoCreated = { creating.set(it) },
@@ -3206,11 +3228,10 @@ class PlayerSession(
 
     /**
      * 弱网判定与自动降档（400ms 心跳驱动），仅在默认清晰度为「自动」时生效：
-     * - 新鲜实测带宽按档位映射清晰度上限；无样本但首块超慢时用保守兜底值；
-     * - 播放中持续重缓冲且带宽本身不足时再收紧一档；
-     * - 降档 1.2s 确认；升档/恢复：有新样本直接按证据升（带 30% 余量），
-     *   没有新样本时靠稳定播放逐档恢复，每档 6s；
-     * - 暂停时冻结计时（不清零也不推进）；已降档且无自然下载样本时主动测速抢证据。
+     * - **降档的唯一触发信号是真实重缓冲**（正在缓冲，或最近窗口内 ≥2 次/累计 ≥3s 重缓冲）；
+     *   实测带宽只用于验证这次重缓冲是不是带宽撑不住当前码率造成的，撑得住就不降档；
+     * - 无重缓冲时带宽证据只能用于放宽/升档（带 30% 余量），不伪造带宽促升档；
+     * - 降档仍需连续确认；暂停时冻结计时（不清零也不推进）。
      */
     private fun maybeAutoAdjustQualityForWeakNetwork() {
         // 弱网自动换挡仅手机端启用；电视端绝不自动降档/重建，避免电视端画面被降档打断卡顿。
@@ -3249,6 +3270,7 @@ class PlayerSession(
         val slowFresh = slowFirstChunkAt > 0L && now - slowFirstChunkAt < AUX_SLOW_WINDOW_MS
         val steadyPlay = !buffering && exo.playbackState == Player.STATE_READY &&
             runCatching { exo.isPlaying }.getOrDefault(false)
+        val currentShortSide = if (videoWidth > 0 && videoHeight > 0) minOf(videoWidth, videoHeight) else 0
         var freshEvidence = false
         val bps = when {
             // 用平滑带宽而非 max(smoothed, raw)：单次小分块爆发测得的尖峰不能当成持续带宽直接升档。
@@ -3257,24 +3279,26 @@ class PlayerSession(
                 weakNetSmoothedBps
             }
             slowFresh -> WeakNetworkPolicy.SLOW_CHUNK_FALLBACK_BPS
-            weakNetQualityCap > WeakNetworkPolicy.CAP_NONE -> {
-                // 无新鲜带宽样本时不再伪造 4Mbps 促升档：那会让档位在集末被「恢复」，
-                // 下一集按高清起播又立刻降档，形成每集固定的卡顿节律。
-                // 保持当前档位，只把缓冲状态告诉检测器（stalled 时绝不升档）；等真实样本再评估。
-                weakNetDetector.onTick(now, 0L, stalled = !steadyPlay)
+            else -> {
+                // 无新鲜带宽样本：绝不伪造带宽。没有重缓冲时保持当前档位（清掉未完成的确认）；
+                // 正在缓冲时把 stalled=true 交给检测器——测速无法验证，最多保守收紧一档，仍需确认。
+                weakNetDetector.onTick(
+                    now, 0L, stalled = buffering,
+                    streamBitrateBps = videoBitrate.toLong(),
+                    currentShortSide = currentShortSide,
+                    fullQualityBitrateBps = weakNetFullQualityBitrate,
+                )
                 return
             }
-            else -> return // 未降档且无新鲜带宽证据：保持现状。
         }
         if (now - weakNetLastApplyAtMs < WEAK_NET_APPLY_COOLDOWN_MS) return
-        // 非稳定播放（仍在缓冲/加载）一律视为 stalled 传给检测器：
-        // 检测器内部约定 stalled=true 时绝不升档，只按真实带宽评估是否继续降档。
-        val stalled = !steadyPlay || weakNetworkStalled(now)
+        // 真实重缓冲：正在缓冲（buffering）或最近窗口内持续重缓冲（weakNetworkStalled）。
+        // 检测器只在 stalled=true 时允许收紧档位；此时带宽证据只用于验证是否真的带宽不足。
+        val stalled = buffering || weakNetworkStalled(now)
         val referenceBitrate = if (weakNetFullQualityBitrate > 0L) weakNetFullQualityBitrate else videoBitrate.toLong()
         val marginNum = if (weakNetMisjudgeCount >= 2) WEAK_NET_CAUTIOUS_MARGIN_NUM else WEAK_NET_BITRATE_MARGIN_NUM
         // 码率余量仅作诊断参考（参照未降档前的高清码率，而非已降低档后的低码率）：
         // 不再把有效带宽伪造成固定 5.6Mbps 喂给检测器——那会把 480P 一步直放到 1080P 不限档，引发「降档→误判升回→再卡→再降」死循环。
-        val currentShortSide = if (videoWidth > 0 && videoHeight > 0) minOf(videoWidth, videoHeight) else 0
         val bandwidthEnough = referenceBitrate > 0L && bps > 0L && bps >= referenceBitrate * marginNum / 10L
         val cap = weakNetDetector.onTick(
             now, bps, stalled,
@@ -3515,6 +3539,7 @@ class PlayerSession(
         refreshPagePlayers()
         PlaybackDiagnostics.event("AUX_LOAD_BEGIN", "preload neighbor episode", mapOf(
             "targetIndex" to target, "episodeId" to id, "staggerMs" to staggerMs,
+            "quality" to auxStreamQuality, "slotLimit" to auxSlotLimit(),
         ))
         slot.job = scope.launch {
             // 按池内优先级错峰起跑：+1 立刻，+2/+3/-1 依次启动；
@@ -3582,6 +3607,7 @@ class PlayerSession(
                             // 只准备首块（moov + 第 0 块），不扩大预读窗口：槽位只需要首帧。
                             createPreparedStream(
                                 repository.http, id, aheadBytes = 0L,
+                                qualityHint = auxStreamQuality,
                                 firstChunkBytes = auxFirstChunkBytes(),
                                 cancelCheck = { selfJob?.isActive == false },
                                 onVideoCreated = { creating.set(it) },

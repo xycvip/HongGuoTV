@@ -4,14 +4,13 @@ package com.hongguotv.core
 /**
  * 弱网自动降清晰度策略（纯函数，便于单测）。
  *
- * 用实测下载带宽映射「清晰度上限」：
- *  - < 0.7 Mbps → 360P
- *  - < 1.3 Mbps → 480P
- *  - < 2.3 Mbps → 540P
- *  - < 4.0 Mbps → 720P
- *  - 其余不限制
+ * 降档的**唯一触发信号是真实重缓冲（stall）**：持续重缓冲窗口内的播放（≥2 次 ≥700ms 的
+ * re-buffer，或累计 ≥3s）才允许收紧清晰度上限。实测下载带宽只用来**验证**这次重缓冲
+ * 是不是带宽不够造成的（带宽低于当前流码率的 1.3 倍才确认降档）；带宽充足却仍重缓冲时
+ * 不再降档——那种卡顿降分辨率也救不了，只是白白清空当前流重建黑屏。
  *
- * 正在播放却持续重缓冲时再收紧一档；用户手动固定到更低档时不会反向升档。
+ * 带宽档位（< 0.7/1.3/2.3/4.0 Mbps → 360/480/540/720）只在缺少码率与分辨率证据时兜底；
+ * 有实测码率时用 [capForStream] 做相对判定。没有重缓冲时带宽证据只能用于**放宽/升档**。
  */
 object WeakNetworkPolicy {
     /** 0 表示带宽充足，不做限制。 */
@@ -119,6 +118,26 @@ object WeakNetworkPolicy {
     }
 
     /**
+     * 手机端弱网档位 → 邻集预载并发上限：720（轻度受限）2 路，≤540（更严档）1 路；
+     * 未降档返回 0（表示不按弱网收敛，由设备/内存策略决定）。弱网下不再开满 5 路抢主路带宽。
+     */
+    fun auxPreloadSlotLimit(weakCap: Int): Int = when {
+        weakCap <= CAP_NONE -> 0
+        weakCap >= 720 -> 2
+        else -> 1
+    }
+
+    /**
+     * 邻集预载取流档位上限：已降档时跟随当前弱网档位；尚未降档但网络受限（带宽低或刚重缓冲）
+     * 时至少压到 720，弱网下绝不预载 1080P；其余返回 [CAP_NONE] 不额外限制。
+     */
+    fun auxPreloadQualityCap(weakCap: Int, constrained: Boolean): Int = when {
+        weakCap > CAP_NONE -> weakCap
+        constrained -> 720
+        else -> CAP_NONE
+    }
+
+    /**
      * 用户基准档位叠加弱网上限后的实际取流档位。
      * 自动（高清优先/兼容）按 1080 上限计算；基准本来就更低时保持用户档位。
      */
@@ -155,7 +174,8 @@ object WeakNetworkPolicy {
 /**
  * 弱网档位状态机：负责去抖、分级恢复与回滞，不直接碰播放器。
  *
- *  - 降档：连续 [confirmMs] 命中比当前更严格的目标才生效，避免单次抖动误杀。
+ *  - 降档：**只有 [stalled]（真实重缓冲）才触发**。连续 [confirmMs] 命中比当前更严格的目标才生效，
+ *    避免单次抖动误杀；带宽/码率证据只用于验证这次重缓冲是否带宽不足，无重缓冲时绝不降档。
  *  - 升档：
  *    - [freshSample] 为 true（拿到新鲜实测带宽样本）时直接升到证据支撑的档位，
  *      但带宽需达到目标门槛的 1.3 倍（升档余量），防止在阈值边缘来回横跳；
@@ -239,35 +259,65 @@ class WeakNetworkDetector(
         return TIERS[(cur + 1).coerceAtMost(tgt)]
     }
 
+    /**
+     * 本次 tick 的目标档位。
+     *
+     * 降档只由 [stalled]（真实重缓冲）触发；没有重缓冲时，带宽/码率证据只能用来放宽档位
+     * （结果绝不会比 [currentCap] 更严）。重缓冲发生时，带宽证据只做验证：确认带宽撑不住
+     * 当前码率才按证据降档，带宽充足则保持原档（这种卡顿不是降分辨率能解决的）。
+     */
     private fun targetFor(
+        currentCap: Int,
         bandwidthBps: Long,
         stalled: Boolean,
         streamBitrateBps: Long = 0L,
         currentShortSide: Int = 0,
         fullQualityBitrateBps: Long = 0L,
     ): Int {
-        // 有码率与分辨率证据时走相对判定；否则退回旧的绝对带宽阈值。
-        if (streamBitrateBps > 0L && currentShortSide > 0) {
+        val hasBandwidth = bandwidthBps > 0L
+        val hasStreamEvidence = streamBitrateBps > 0L && currentShortSide > 0
+        if (!stalled) {
+            if (!hasBandwidth) return currentCap
+            // 有码率与分辨率证据时走相对判定；否则退回绝对带宽阈值兜底。
+            val byEvidence = if (hasStreamEvidence) {
+                WeakNetworkPolicy.capForStream(
+                    bandwidthBps, streamBitrateBps, currentShortSide, fullQualityBitrateBps,
+                )
+            } else {
+                WeakNetworkPolicy.capForBandwidth(bandwidthBps)
+            }
+            // 无重缓冲：测速只允许放宽/升档，绝不据此收紧档位。
+            return if (isTighter(byEvidence, currentCap)) currentCap else byEvidence
+        }
+        // 真实重缓冲：测速仅用于验证「带宽是否真的撑不住」。
+        if (hasStreamEvidence) {
+            if (!hasBandwidth) {
+                // 没有测速样本可验证：在当前实际画面上保守收紧一档（保证确实更严）。
+                val candidate = WeakNetworkPolicy.tightenCap(WeakNetworkPolicy.capForShortSide(currentShortSide))
+                return if (isTighter(candidate, currentCap)) candidate else currentCap
+            }
             val byStream = WeakNetworkPolicy.capForStream(
                 bandwidthBps, streamBitrateBps, currentShortSide, fullQualityBitrateBps,
             )
-            if (!stalled) return byStream
-            // 带宽相对当前码率仍有余量、判定无需收紧时，重缓冲不是带宽不足造成的，不因重缓冲继续降档。
-            val currentTier = WeakNetworkPolicy.capForShortSide(currentShortSide)
-            return if (isTighter(byStream, currentTier)) WeakNetworkPolicy.tightenCap(byStream) else byStream
+            // 带宽相对当前码率仍有余量：这次重缓冲不是带宽不足造成的，不降档。
+            return if (isTighter(byStream, currentCap)) byStream else currentCap
         }
-        val byBandwidth = WeakNetworkPolicy.capForBandwidth(bandwidthBps)
-        val stallCap = if (stalled) WeakNetworkPolicy.capForStall(bandwidthBps) else WeakNetworkPolicy.CAP_NONE
-        return when {
-            byBandwidth == WeakNetworkPolicy.CAP_NONE -> stallCap
-            stallCap == WeakNetworkPolicy.CAP_NONE -> byBandwidth
-            else -> minOf(byBandwidth, stallCap)
+        if (hasBandwidth) {
+            val byBandwidth = WeakNetworkPolicy.capForBandwidth(bandwidthBps)
+            val stallCap = WeakNetworkPolicy.capForStall(bandwidthBps)
+            val candidate = when {
+                byBandwidth == WeakNetworkPolicy.CAP_NONE -> stallCap
+                stallCap == WeakNetworkPolicy.CAP_NONE -> byBandwidth
+                else -> minOf(byBandwidth, stallCap)
+            }
+            return if (isTighter(candidate, currentCap)) candidate else currentCap
         }
+        return WeakNetworkPolicy.tightenCap(currentCap)
     }
 
     /**
-     * @param bandwidthBps 平滑后的实测带宽；<=0 表示暂无新样本（保持当前档位）
-     * @param stalled 最近窗口内是否持续重缓冲
+     * @param bandwidthBps 平滑后的实测带宽；<=0 表示暂无新样本（无重缓冲时保持当前档位；重缓冲时按 stall 保守收紧）
+     * @param stalled 是否正在真实重缓冲（降档的唯一触发信号）
      * @param paused 用户已暂停：冻结恢复/降档计时，不推进也不清零
      * @param freshSample bandwidthBps 是否来自新鲜实测样本（可立即支撑升档）
      * @param streamBitrateBps 当前播放流的实测码率；<=0 时退回绝对带宽阈值
@@ -305,13 +355,21 @@ class WeakNetworkDetector(
             clearGood()
         }
         lastTickMs = nowMs
-        if (bandwidthBps <= 0L || bandwidthBps > MAX_BANDWIDTH_BPS) {
+        // 无重缓冲且没有可用样本（或样本明显异常）：什么都不做，也清掉未完成的确认，
+        // 避免陈旧/异常测速在空窗期凑够确认而误降档。重缓冲时即使没有测速样本也继续
+        // 走 targetFor（按 stall 保守收紧一档，仍需 confirmMs 确认）。
+        if (bandwidthBps > MAX_BANDWIDTH_BPS || (bandwidthBps <= 0L && !stalled)) {
             clearPending()
             clearGood()
             return currentCap
         }
         val target = targetFor(
-            bandwidthBps, stalled, streamBitrateBps, currentShortSide, fullQualityBitrateBps,
+            currentCap = currentCap,
+            bandwidthBps = bandwidthBps.coerceAtLeast(0L),
+            stalled = stalled,
+            streamBitrateBps = streamBitrateBps,
+            currentShortSide = currentShortSide,
+            fullQualityBitrateBps = fullQualityBitrateBps,
         )
         if (target == currentCap) {
             clearPending()
@@ -345,11 +403,12 @@ class WeakNetworkDetector(
         if (freshSample) {
             // 硬证据：单次实测样本即可升档，但带 1.3 倍余量，防止阈值边缘反复横跳。
             val finalTarget = targetFor(
-                bandwidthBps * UPGRADE_DEN / UPGRADE_NUM,
-                false,
-                streamBitrateBps,
-                currentShortSide,
-                fullQualityBitrateBps,
+                currentCap = currentCap,
+                bandwidthBps = bandwidthBps * UPGRADE_DEN / UPGRADE_NUM,
+                stalled = false,
+                streamBitrateBps = streamBitrateBps,
+                currentShortSide = currentShortSide,
+                fullQualityBitrateBps = fullQualityBitrateBps,
             )
             if (isTighter(finalTarget, currentCap)) {
                 clearGood()

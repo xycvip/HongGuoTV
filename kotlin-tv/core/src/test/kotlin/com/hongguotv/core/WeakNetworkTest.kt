@@ -38,12 +38,17 @@ class WeakNetworkTest {
         assertEquals(480, WeakNetworkPolicy.effectiveQuality(480, 540))
     }
 
-    @Test fun `detector requires sustained weak samples before downgrading`() {
+    @Test fun `仅有低带宽样本不会降档-降档必须由真实重缓冲触发`() {
         val d = WeakNetworkDetector(confirmMs = 1_000L, recoverMs = 10_000L)
+        // 没有重缓冲：带宽再低持续再久也不收紧档位
         assertEquals(0, d.onTick(1_000L, 2_000_000L, false))
         assertEquals(0, d.onTick(1_500L, 2_000_000L, false))
-        assertEquals(0, d.onTick(1_999L, 2_000_000L, false))
-        assertEquals(540, d.onTick(2_000L, 2_000_000L, false))
+        assertEquals(0, d.onTick(10_000L, 2_000_000L, false))
+        assertEquals(0, d.onTick(30_000L, 500_000L, false))
+        // 真实重缓冲出现后，才按带宽证据走 3s 确认降档
+        assertEquals(0, d.onTick(40_000L, 2_000_000L, true))
+        assertEquals(0, d.onTick(40_500L, 2_000_000L, true))
+        assertEquals(480, d.onTick(41_000L, 2_000_000L, true))
     }
 
     @Test fun `transient dip then recovery keeps quality`() {
@@ -54,34 +59,39 @@ class WeakNetworkTest {
         assertEquals(0, d.onTick(3_000L, 8_000_000L, false))
     }
 
-    @Test fun `worsening tier confirms quickly`() {
+    @Test fun `重缓冲确认后按带宽证据分档收紧`() {
         val d = WeakNetworkDetector(confirmMs = 1_000L, recoverMs = 10_000L)
-        assertEquals(0, d.onTick(0L, 3_000_000L, false))
-        assertEquals(720, d.onTick(1_000L, 3_000_000L, false))
-        // 进一步恶化到 480 档需要重新确认
-        assertEquals(720, d.onTick(2_000L, 1_000_000L, false))
-        assertEquals(720, d.onTick(2_500L, 1_000_000L, false))
-        assertEquals(480, d.onTick(3_000L, 1_000_000L, false))
+        assertEquals(0, d.onTick(0L, 3_000_000L, true))
+        assertEquals(540, d.onTick(1_000L, 3_000_000L, true))
+        // 进一步恶化到 360 档需要重新确认
+        assertEquals(540, d.onTick(2_000L, 1_000_000L, true))
+        assertEquals(540, d.onTick(2_500L, 1_000_000L, true))
+        assertEquals(360, d.onTick(3_000L, 1_000_000L, true))
     }
 
     @Test fun `recovery without fresh samples climbs one tier at a time`() {
         val d = WeakNetworkDetector(confirmMs = 1_000L, recoverMs = 10_000L)
-        assertEquals(0, d.onTick(0L, 1_000_000L, false))
-        assertEquals(480, d.onTick(1_000L, 1_000_000L, false))
-        // 无新鲜样本：一档 10s 稳定，先 540，再 720，再解除
-        assertEquals(480, d.onTick(2_000L, 9_000_000L, false))
-        assertEquals(480, d.onTick(11_999L, 9_000_000L, false))
-        assertEquals(540, d.onTick(12_000L, 9_000_000L, false))
-        assertEquals(540, d.onTick(21_999L, 9_000_000L, false))
-        assertEquals(720, d.onTick(31_999L, 9_000_000L, false))
-        assertEquals(720, d.onTick(32_000L, 9_000_000L, false))
-        assertEquals(0, d.onTick(42_000L, 9_000_000L, false))
+        assertEquals(0, d.onTick(0L, 1_000_000L, true))
+        assertEquals(360, d.onTick(1_000L, 1_000_000L, true))
+        // 无新鲜样本：一档 10s 稳定，先 480，再 540，再 720，再解除
+        assertEquals(360, d.onTick(2_000L, 9_000_000L, false))
+        assertEquals(360, d.onTick(11_999L, 9_000_000L, false))
+        assertEquals(480, d.onTick(12_000L, 9_000_000L, false))
+        assertEquals(480, d.onTick(12_001L, 9_000_000L, false))
+        assertEquals(480, d.onTick(22_000L, 9_000_000L, false))
+        assertEquals(540, d.onTick(22_001L, 9_000_000L, false))
+        assertEquals(540, d.onTick(22_002L, 9_000_000L, false))
+        assertEquals(540, d.onTick(32_001L, 9_000_000L, false))
+        assertEquals(720, d.onTick(32_002L, 9_000_000L, false))
+        assertEquals(720, d.onTick(32_003L, 9_000_000L, false))
+        assertEquals(720, d.onTick(42_002L, 9_000_000L, false))
+        assertEquals(0, d.onTick(42_003L, 9_000_000L, false))
     }
 
     @Test fun `fresh sample upgrades immediately but keeps headroom`() {
         val d = WeakNetworkDetector(confirmMs = 1_000L, recoverMs = 10_000L)
-        assertEquals(0, d.onTick(0L, 1_000_000L, false))
-        assertEquals(480, d.onTick(1_000L, 1_000_000L, false))
+        assertEquals(0, d.onTick(0L, 1_200_000L, true))
+        assertEquals(360, d.onTick(1_000L, 1_200_000L, true))
         // 新鲜样本 4.2Mbps：扣掉 30% 余量后约 3.2Mbps → 只升到 720，不会直接跳最高
         assertEquals(720, d.onTick(1_500L, 4_200_000L, false, freshSample = true))
         // 新鲜样本 9Mbps：扣余量后仍 > 4Mbps → 直接解除限制
@@ -94,19 +104,29 @@ class WeakNetworkTest {
         assertEquals(540, d.onTick(1_000L, 3_000_000L, true))
     }
 
-    @Test fun `unknown bandwidth holds current decision`() {
+    @Test fun `不清楚带宽时不凭陈旧样本动作-重缓冲无样本只保守收紧一档`() {
         val d = WeakNetworkDetector(confirmMs = 1_000L, recoverMs = 10_000L)
-        assertEquals(0, d.onTick(0L, 1_000_000L, false))
-        assertEquals(480, d.onTick(1_000L, 1_000_000L, false))
-        // 没有新样本时不允许凭陈旧/未知值释放或继续降档
-        assertEquals(480, d.onTick(50_000L, 0L, true))
-        assertEquals(480, d.onTick(80_000L, 0L, false))
+        // 没有测速样本、未重缓冲：保持不限档
+        assertEquals(0, d.onTick(0L, 0L, false))
+        // 持续重缓冲但无测速样本可验证：保守在当前画面上收紧一档 → 720
+        assertEquals(0, d.onTick(1_000L, 0L, true))
+        assertEquals(0, d.onTick(1_500L, 0L, true))
+        assertEquals(720, d.onTick(2_000L, 0L, true))
+        // 继续重缓冲无样本：逐档收紧 720 → 540 → 480，不会产生非法档位
+        assertEquals(720, d.onTick(3_000L, 0L, true))
+        assertEquals(720, d.onTick(3_500L, 0L, true))
+        assertEquals(540, d.onTick(4_000L, 0L, true))
+        assertEquals(540, d.onTick(5_000L, 0L, true))
+        assertEquals(540, d.onTick(5_500L, 0L, true))
+        assertEquals(480, d.onTick(6_000L, 0L, true))
+        // 恢复稳定且无重缓冲：档位保持，不凭陈旧值升档
+        assertEquals(480, d.onTick(7_000L, 0L, false))
     }
 
     @Test fun `paused playback freezes recovery countdown`() {
         val d = WeakNetworkDetector(confirmMs = 1_000L, recoverMs = 6_000L)
-        assertEquals(0, d.onTick(0L, 2_000_000L, false))
-        assertEquals(540, d.onTick(1_000L, 2_000_000L, false))
+        assertEquals(0, d.onTick(0L, 2_500_000L, true, streamBitrateBps = 3_000_000, currentShortSide = 720))
+        assertEquals(540, d.onTick(1_000L, 2_500_000L, true, streamBitrateBps = 3_000_000, currentShortSide = 720))
         // 稳定播放 3 秒
         assertEquals(540, d.onTick(2_000L, 9_000_000L, false))
         assertEquals(540, d.onTick(5_000L, 9_000_000L, false))
@@ -121,13 +141,13 @@ class WeakNetworkTest {
 
     @Test fun `bounce after upgrade pauses further upgrades`() {
         val d = WeakNetworkDetector(confirmMs = 1_000L, recoverMs = 6_000L)
-        assertEquals(0, d.onTick(0L, 2_000_000L, false))
-        assertEquals(540, d.onTick(1_000L, 2_000_000L, false))
+        assertEquals(0, d.onTick(0L, 2_500_000L, true, streamBitrateBps = 3_000_000, currentShortSide = 720))
+        assertEquals(540, d.onTick(1_000L, 2_500_000L, true, streamBitrateBps = 3_000_000, currentShortSide = 720))
         // 新鲜样本升到 720
         assertEquals(720, d.onTick(2_000L, 5_000_000L, false, freshSample = true))
-        // 很快又跌回 540：进入惩罚期
-        assertEquals(720, d.onTick(3_000L, 2_000_000L, false))
-        assertEquals(540, d.onTick(4_000L, 2_000_000L, false))
+        // 很快又因重缓冲跌回 540：进入惩罚期
+        assertEquals(720, d.onTick(3_000L, 2_500_000L, true, streamBitrateBps = 3_000_000, currentShortSide = 720))
+        assertEquals(540, d.onTick(4_000L, 2_500_000L, true, streamBitrateBps = 3_000_000, currentShortSide = 720))
         // 惩罚期内即使带宽充足、稳定超过恢复窗口也不升档
         assertEquals(540, d.onTick(5_000L, 9_000_000L, false))
         assertEquals(540, d.onTick(15_000L, 9_000_000L, false))
@@ -139,8 +159,8 @@ class WeakNetworkTest {
 
     @Test fun `reset recovery keeps current cap and restarts stable window`() {
         val d = WeakNetworkDetector(confirmMs = 1_000L, recoverMs = 10_000L)
-        assertEquals(0, d.onTick(0L, 2_000_000L, false))
-        assertEquals(540, d.onTick(1_000L, 2_000_000L, false))
+        assertEquals(0, d.onTick(0L, 2_500_000L, true, streamBitrateBps = 3_000_000, currentShortSide = 720))
+        assertEquals(540, d.onTick(1_000L, 2_500_000L, true, streamBitrateBps = 3_000_000, currentShortSide = 720))
         // 上一集已累计 5s 恢复计时，换集后作废但档位保留
         assertEquals(540, d.onTick(2_000L, 9_000_000L, false))
         d.resetRecovery()
@@ -149,14 +169,18 @@ class WeakNetworkTest {
         assertEquals(720, d.onTick(17_000L, 9_000_000L, false))
     }
 
-    @Test fun `默认降档确认需要三秒以滤除瞬时带宽争抢`() {
+    @Test fun `默认降档需同时满足真实重缓冲与三秒确认`() {
         val d = WeakNetworkDetector()
-        assertEquals(0, d.onTick(0L, 2_000_000L, false))
-        // 邻集预载造成的 2s 低谷不足以降档
-        assertEquals(0, d.onTick(1_000L, 2_000_000L, false))
-        assertEquals(0, d.onTick(2_999L, 2_000_000L, false))
+        // 仅带宽低谷、没有真实重缓冲：持续 10 秒也不降档
+        assertEquals(0, d.onTick(0L, 3_000_000L, false))
+        assertEquals(0, d.onTick(1_000L, 3_000_000L, false))
+        assertEquals(0, d.onTick(10_000L, 3_000_000L, false))
+        // 重缓冲出现：2s 低谷不足以降档
+        assertEquals(0, d.onTick(11_000L, 3_000_000L, true))
+        assertEquals(0, d.onTick(12_000L, 3_000_000L, true))
+        assertEquals(0, d.onTick(13_999L, 3_000_000L, true))
         // 持续 3s 才确认
-        assertEquals(540, d.onTick(3_000L, 2_000_000L, false))
+        assertEquals(540, d.onTick(14_000L, 3_000_000L, true))
     }
 
     @Test fun `集内自动升档与接近缓冲完成时不触发重建`() {
@@ -178,29 +202,29 @@ class WeakNetworkTest {
         assertEquals(false, WeakNetworkPolicy.isLooserCap(480, 480))
     }
 
-    @Test fun `日志复现-2950kbps 真实样本在 480P 下只升一档到 540 而非直跳 1080P`() {
+    @Test fun `日志复现-2950kbps 真实样本在低档下只升一档到 540 而非直跳 1080P`() {
         val d = WeakNetworkDetector(confirmMs = 1_000L)
-        // 1.2Mbps 实测带宽降档到 480P
-        assertEquals(0, d.onTick(0L, 1_200_000L, false))
-        assertEquals(480, d.onTick(1_000L, 1_200_000L, false))
+        // 1.2Mbps 且真实重缓冲 → 验证为带宽不足，降到 360P
+        assertEquals(0, d.onTick(0L, 1_200_000L, true))
+        assertEquals(360, d.onTick(1_000L, 1_200_000L, true))
         // 真实 2.95Mbps 样本（日志 14:11:23 原值）：不伪造 5.6Mbps 时应只放宽到 540，而非直接解除到 1080P
         assertEquals(540, d.onTick(21_000L, 2_950_192L, false, freshSample = true))
-        // 480/540 期间若处于缓冲（stalled=true），即使测到高带宽也不得升档
+        // 处于缓冲（stalled=true）时，即使测到高带宽也不得升档
         assertEquals(540, d.onTick(30_000L, 9_000_000L, true, freshSample = true))
     }
 
     @Test fun `误判降档后充足带宽证据可一次解除限制`() {
         val d = WeakNetworkDetector(confirmMs = 1_000L)
-        assertEquals(0, d.onTick(0L, 2_000_000L, false))
-        assertEquals(540, d.onTick(1_000L, 2_000_000L, false))
+        assertEquals(0, d.onTick(0L, 2_500_000L, true, streamBitrateBps = 3_000_000, currentShortSide = 720))
+        assertEquals(540, d.onTick(1_000L, 2_500_000L, true, streamBitrateBps = 3_000_000, currentShortSide = 720))
         // 带宽回到 5.6Mbps（等价于高于 4M 阈值的门控证据），新鲜样本直接解除到不限档
         assertEquals(0, d.onTick(4_000L, 5_600_000L, false, freshSample = true))
     }
 
     @Test fun `异常超大带宽样本按无效处理不触发误升档`() {
         val d = WeakNetworkDetector(confirmMs = 1_000L)
-        assertEquals(0, d.onTick(0L, 2_000_000L, false))
-        assertEquals(540, d.onTick(1_000L, 2_000_000L, false))
+        assertEquals(0, d.onTick(0L, 2_500_000L, true, streamBitrateBps = 3_000_000, currentShortSide = 720))
+        assertEquals(540, d.onTick(1_000L, 2_500_000L, true, streamBitrateBps = 3_000_000, currentShortSide = 720))
         // 时钟回拨/本地回环会产生 Tbps 级异常样本：不能当成「带宽充足」立即解除降档
         assertEquals(540, d.onTick(4_000L, 20_000_000_000L, false, freshSample = true))
         // 恢复正常样本后仍可正常升级（带 1.3 倍余量后仍高于 4Mbps 阈值，直接解除限制）
@@ -261,9 +285,15 @@ class WeakNetworkTest {
 
     @Test fun `检测器使用相对码率后真正撑不住才降档`() {
         val d = WeakNetworkDetector(confirmMs = 1_000L)
-        // 1080P / 6Mbps，带宽 2Mbps
+        // 1080P / 6Mbps，带宽 2Mbps：先没有重缓冲不降档；真实重缓冲后才按带宽证据降档
         assertEquals(0, d.onTick(0L, 2_000_000L, false, streamBitrateBps = 6_000_000, currentShortSide = 1080))
-        assertEquals(540, d.onTick(1_000L, 2_000_000L, false, streamBitrateBps = 6_000_000, currentShortSide = 1080))
+        assertEquals(0, d.onTick(500L, 2_000_000L, false, streamBitrateBps = 6_000_000, currentShortSide = 1080))
+        assertEquals(0, d.onTick(1_000L, 2_000_000L, true, streamBitrateBps = 6_000_000, currentShortSide = 1080))
+        assertEquals(540, d.onTick(2_000L, 2_000_000L, true, streamBitrateBps = 6_000_000, currentShortSide = 1080))
+        // 真实重缓冲但带宽撑得住当前码率：测速只做验证，不降档
+        val g = WeakNetworkDetector(confirmMs = 1_000L)
+        assertEquals(0, g.onTick(0L, 1_500_000L, true, streamBitrateBps = 294_000, currentShortSide = 720))
+        assertEquals(0, g.onTick(5_000L, 1_500_000L, true, streamBitrateBps = 294_000, currentShortSide = 720))
     }
 
     @Test fun `弱网抖动与异常样本压力下档位合法且可恢复`() {
@@ -300,5 +330,27 @@ class WeakNetworkTest {
             finalCap = d.onTick(now, 9_000_000L, false, freshSample = true)
         }
         assertEquals("持续强网稳定后应恢复不限档", 0, finalCap)
+    }
+
+    @Test fun `弱网档位收敛邻集预载并发并跟随当前档位不预载1080P`() {
+        // 并发：未降档 0（不按弱网收敛），720 档 2 路，≤540 档 1 路
+        assertEquals(0, WeakNetworkPolicy.auxPreloadSlotLimit(0))
+        assertEquals(2, WeakNetworkPolicy.auxPreloadSlotLimit(720))
+        assertEquals(1, WeakNetworkPolicy.auxPreloadSlotLimit(540))
+        assertEquals(1, WeakNetworkPolicy.auxPreloadSlotLimit(480))
+        assertEquals(1, WeakNetworkPolicy.auxPreloadSlotLimit(360))
+
+        // 预载档位上限：未降档不限制；受限（带宽低/刚重缓冲）至少压到 720；已降档跟随当前档
+        assertEquals(0, WeakNetworkPolicy.auxPreloadQualityCap(0, constrained = false))
+        assertEquals(720, WeakNetworkPolicy.auxPreloadQualityCap(0, constrained = true))
+        assertEquals(720, WeakNetworkPolicy.auxPreloadQualityCap(720, constrained = true))
+        assertEquals(540, WeakNetworkPolicy.auxPreloadQualityCap(540, constrained = false))
+        assertEquals(360, WeakNetworkPolicy.auxPreloadQualityCap(360, constrained = true))
+
+        // 叠加用户基准档位后，弱网/受限下预载请求不会落到 1080P
+        assertEquals(720, WeakNetworkPolicy.effectiveQuality(PlaybackQuality.AUTO_HIGH, WeakNetworkPolicy.auxPreloadQualityCap(0, constrained = true)))
+        assertEquals(540, WeakNetworkPolicy.effectiveQuality(PlaybackQuality.AUTO_HIGH, WeakNetworkPolicy.auxPreloadQualityCap(540, constrained = true)))
+        // 用户手动固定 360 时仍保持 360，绝不上调
+        assertEquals(360, WeakNetworkPolicy.effectiveQuality(360, WeakNetworkPolicy.auxPreloadQualityCap(0, constrained = true)))
     }
 }
