@@ -1007,6 +1007,11 @@ class PlayerSession(
      */
     @Volatile private var weakNetQualityCap = WeakNetworkPolicy.CAP_NONE
     private val weakNetDetector = WeakNetworkDetector()
+    /** 本剧实测「弱网档位 → 实际返回短边」：请求 540 实际仍回 720P 时，下次同档不再重建。 */
+    private val weakNetObservedShortSide = mutableMapOf<Int, Int>()
+    private var weakNetObservedSeriesId = ""
+    /** 弱网降档重建后等待下一次 STATE_READY 记录实测分辨率；0 表示不在观察中。 */
+    private var weakNetObserveNextReadyCap = 0
     /** 平滑后的实测下载带宽（bps）。 */
     private var weakNetSmoothedBps = 0L
     /** 最近一条原始样本带宽（bps）：升档比平滑值更敏感，二者取大作为恢复证据。 */
@@ -1248,6 +1253,10 @@ class PlayerSession(
                         videoWidth = format.width
                         videoHeight = format.height
                         videoBitrate = format.bitrate
+                        weakNetObserveNextReadyCap.takeIf { it > 0 }?.let { cap ->
+                            weakNetObserveNextReadyCap = 0
+                            recordWeakNetObservedShortSide(cap, format.width, format.height)
+                        }
                         videoFrameRate = format.frameRate
                         // 左上角入场胶囊：当前集真实编码/色彩/音频，随每集刷新。
                         videoCodec = prettyCodec(format.sampleMimeType, format.codecs)
@@ -2276,6 +2285,8 @@ class PlayerSession(
         // 否则旧集帧时间戳留到新集 READY 后，会立刻被判成「静默十几秒」→ seek → 重建，
         // 强网正常切集也会被误杀（18:23 日志 12s 静默后 VIDEO_STALL_ESCALATE 即此）。
         resetFrameStall()
+        // 新一轮准备作废上一次弱网降档的等待观察，避免把旧档位的光测分辨率记到新流上。
+        weakNetObserveNextReadyCap = 0
         // 即将换集：取消尚未执行的延迟扩预读，旧流立刻停预读，避免继续抢新集带宽。
         pendingWidenAhead?.let { mainHandler.removeCallbacks(it) }
         pendingWidenAhead = null
@@ -3247,14 +3258,11 @@ class PlayerSession(
             }
             slowFresh -> WeakNetworkPolicy.SLOW_CHUNK_FALLBACK_BPS
             weakNetQualityCap > WeakNetworkPolicy.CAP_NONE -> {
-                if (steadyPlay) {
-                    // 稳定播放且无新样本：按逐档恢复窗口推断网络已恢复。
-                    WeakNetworkPolicy.BANDWIDTH_720_BPS
-                } else {
-                    // 缓冲打断恢复计时，避免缓冲恢复后拿着旧时间直接升档。
-                    weakNetDetector.onTick(now, 0L, true)
-                    return
-                }
+                // 无新鲜带宽样本时不再伪造 4Mbps 促升档：那会让档位在集末被「恢复」，
+                // 下一集按高清起播又立刻降档，形成每集固定的卡顿节律。
+                // 保持当前档位，只把缓冲状态告诉检测器（stalled 时绝不升档）；等真实样本再评估。
+                weakNetDetector.onTick(now, 0L, stalled = !steadyPlay)
+                return
             }
             else -> return // 未降档且无新鲜带宽证据：保持现状。
         }
@@ -3266,10 +3274,14 @@ class PlayerSession(
         val marginNum = if (weakNetMisjudgeCount >= 2) WEAK_NET_CAUTIOUS_MARGIN_NUM else WEAK_NET_BITRATE_MARGIN_NUM
         // 码率余量仅作诊断参考（参照未降档前的高清码率，而非已降低档后的低码率）：
         // 不再把有效带宽伪造成固定 5.6Mbps 喂给检测器——那会把 480P 一步直放到 1080P 不限档，引发「降档→误判升回→再卡→再降」死循环。
+        val currentShortSide = if (videoWidth > 0 && videoHeight > 0) minOf(videoWidth, videoHeight) else 0
         val bandwidthEnough = referenceBitrate > 0L && bps > 0L && bps >= referenceBitrate * marginNum / 10L
         val cap = weakNetDetector.onTick(
             now, bps, stalled,
             freshSample = freshEvidence || (!stalled && sampleFresh),
+            streamBitrateBps = videoBitrate.toLong(),
+            currentShortSide = currentShortSide,
+            fullQualityBitrateBps = weakNetFullQualityBitrate,
         )
         if (cap == weakNetQualityCap) return
         if (!ready) {
@@ -3298,7 +3310,34 @@ class PlayerSession(
             ))
             return
         }
+        if (!WeakNetworkPolicy.wouldLowerResolution(currentShortSide, cap, weakNetObservedShortSide[cap] ?: 0)) {
+            // 档位虽收紧，但真实画面分辨率不会下降：自动→720 而当前本就是 720，
+            // 或请求 540 实测仍返回 720P。重建只会黑屏再出同样的画面，直接同步上限、不打断当前流。
+            val fromCap = weakNetQualityCap
+            weakNetQualityCap = cap
+            PlaybackDiagnostics.event("WEAK_NET_CAP_DEFER", "same resolution, skip mid-episode rebuild", mapOf(
+                "fromCap" to fromCap, "cap" to cap, "bufferedPercent" to bufferedPct,
+                "bandwidthBps" to bps, "video" to "${videoWidth}x${videoHeight}",
+                "videoBitrate" to videoBitrate, "observedShortSide" to (weakNetObservedShortSide[cap] ?: 0),
+                "episodeIndex" to index, "positionMs" to position,
+            ))
+            return
+        }
         applyWeakNetCap(cap, bps)
+    }
+
+    /** 记录某弱网档位在本剧实际返回的画面短边，用于下次换档前判断是否真会降低分辨率。 */
+    private fun recordWeakNetObservedShortSide(cap: Int, width: Int, height: Int) {
+        if (cap <= WeakNetworkPolicy.CAP_NONE || width <= 0 || height <= 0) return
+        val seriesId = series.id
+        if (seriesId != weakNetObservedSeriesId) {
+            weakNetObservedSeriesId = seriesId
+            weakNetObservedShortSide.clear()
+        }
+        weakNetObservedShortSide[cap] = minOf(width, height)
+        PlaybackDiagnostics.event("WEAK_NET_OBSERVED", "observed real resolution for weak cap", mapOf(
+            "cap" to cap, "video" to "${width}x${height}", "episodeIndex" to index,
+        ))
     }
 
     /** 应用弱网档位上限：记录诊断、在档位变化时按原进度重建当前集。 */
@@ -3342,6 +3381,8 @@ class PlayerSession(
         clearSharePool()
         discardQueue()
         prepare(index, resumeAt, forceNormal = true)
+        // prepare 会清空观察标记，因此在其后登记：本档位重新起流后，等 STATE_READY 记录实测分辨率。
+        weakNetObserveNextReadyCap = cap
     }
 
     /** 完全首帧优先：弱网邻槽只取 64KB、强网 256KB，够解出第 0 帧即可，绝不为缓冲多下一字节。 */

@@ -207,6 +207,65 @@ class WeakNetworkTest {
         assertEquals(0, d.onTick(10_000L, 9_000_000L, false, freshSample = true))
     }
 
+    @Test fun `相对码率判定-低码率片源在充足带宽下不降档`() {
+        // 日志实测：720x1280 / 294kbps，带宽 1.5~3.4Mbps 却被旧绝对阈值反复判成弱网
+        assertEquals(0, WeakNetworkPolicy.capForStream(1_490_000, 294_000, 720))
+        assertEquals(0, WeakNetworkPolicy.capForStream(3_420_000, 294_000, 720))
+        // 720P 但码率真的很高（6Mbps），3Mbps 带宽撑不住 → 按面积估算落到 360 档
+        assertEquals(360, WeakNetworkPolicy.capForStream(3_000_000, 6_000_000, 720))
+        // 1080P 6Mbps，2Mbps 带宽 → 540 档
+        assertEquals(540, WeakNetworkPolicy.capForStream(2_000_000, 6_000_000, 1080))
+        // 码率或分辨率未知时退回旧的绝对阈值
+        assertEquals(540, WeakNetworkPolicy.capForStream(2_000_000, 0, 720))
+        assertEquals(540, WeakNetworkPolicy.capForStream(2_000_000, 294_000, 0))
+    }
+
+    @Test fun `相对码率判定-解除限制必须撑得住降档前的高清码率`() {
+        // 当前 540 流 0.8Mbps，带宽 6Mbps 按缩放估算足以到最高档，但降档前 1080 实测 6Mbps 撑不住
+        assertEquals(720, WeakNetworkPolicy.capForStream(6_000_000, 800_000, 540, fullQualityBitrateBps = 6_000_000))
+        // 带宽 9Mbps 撑得住 6Mbps × 1.3 → 解除限制
+        assertEquals(0, WeakNetworkPolicy.capForStream(9_000_000, 800_000, 540, fullQualityBitrateBps = 6_000_000))
+    }
+
+    @Test fun `档位收紧急陡峭时按面积估算直落到可支撑档位`() {
+        // 1080P 6Mbps，带宽 0.8Mbps：一次落到底，不逐档试探重建
+        assertEquals(360, WeakNetworkPolicy.capForStream(800_000, 6_000_000, 1080))
+        // tightenCap 只降一档，360 不再下降
+        assertEquals(720, WeakNetworkPolicy.tightenCap(0))
+        assertEquals(540, WeakNetworkPolicy.tightenCap(720))
+        assertEquals(360, WeakNetworkPolicy.tightenCap(360))
+    }
+
+    @Test fun `换档不会降低真实分辨率时不值得重建`() {
+        // 自动→720 而当前本来就是 720
+        assertEquals(false, WeakNetworkPolicy.wouldLowerResolution(720, 720))
+        // 720 → CAP_NONE（放宽）不会降低分辨率
+        assertEquals(false, WeakNetworkPolicy.wouldLowerResolution(720, 0))
+        // 请求 540 实测返回 720P：同分辨率，不重建
+        assertEquals(false, WeakNetworkPolicy.wouldLowerResolution(720, 540, observedShortSide = 720))
+        // 没有实测记录时，720 → 540 视为会降低分辨率，允许重建一次去确认
+        assertEquals(true, WeakNetworkPolicy.wouldLowerResolution(720, 540))
+        // 当前分辨率未知：保守按会降低处理
+        assertEquals(true, WeakNetworkPolicy.wouldLowerResolution(0, 540))
+    }
+
+    @Test fun `检测器使用相对码率后低码率流不再被误降档`() {
+        val d = WeakNetworkDetector(confirmMs = 1_000L)
+        // 720P / 294kbps，带宽 1.5Mbps 持续 10 秒：始终不降档
+        assertEquals(0, d.onTick(0L, 1_500_000L, false, streamBitrateBps = 294_000, currentShortSide = 720))
+        assertEquals(0, d.onTick(1_000L, 1_500_000L, false, streamBitrateBps = 294_000, currentShortSide = 720))
+        assertEquals(0, d.onTick(10_000L, 1_490_000L, false, streamBitrateBps = 294_000, currentShortSide = 720))
+        // 即使处于缓冲，带宽相对码率仍充足也不继续降档
+        assertEquals(0, d.onTick(11_000L, 1_500_000L, true, streamBitrateBps = 294_000, currentShortSide = 720))
+    }
+
+    @Test fun `检测器使用相对码率后真正撑不住才降档`() {
+        val d = WeakNetworkDetector(confirmMs = 1_000L)
+        // 1080P / 6Mbps，带宽 2Mbps
+        assertEquals(0, d.onTick(0L, 2_000_000L, false, streamBitrateBps = 6_000_000, currentShortSide = 1080))
+        assertEquals(540, d.onTick(1_000L, 2_000_000L, false, streamBitrateBps = 6_000_000, currentShortSide = 1080))
+    }
+
     @Test fun `弱网抖动与异常样本压力下档位合法且可恢复`() {
         val d = WeakNetworkDetector()
         val validTiers = setOf(0, 360, 480, 540, 720)

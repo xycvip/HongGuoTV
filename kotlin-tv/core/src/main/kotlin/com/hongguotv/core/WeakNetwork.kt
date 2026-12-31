@@ -22,6 +22,9 @@ object WeakNetworkPolicy {
     const val BANDWIDTH_720_BPS = 4_000_000L
     /** 慢首块兜底估计：首块准备超时但还没有后续测速样本时按此保守判定（540P 档）。 */
     const val SLOW_CHUNK_FALLBACK_BPS = 1_300_000L
+    /** 相对码率判定需要的带宽余量：实测带宽需达到当前流码率的 1.3 倍才算支撑得住。 */
+    const val BITRATE_HEADROOM_NUM = 13L
+    const val BITRATE_HEADROOM_DEN = 10L
 
     /** 实测带宽（bps）→ 清晰度上限；0 表示不限制。 */
     fun capForBandwidth(bandwidthBps: Long): Int = when {
@@ -31,6 +34,76 @@ object WeakNetworkPolicy {
         bandwidthBps < BANDWIDTH_540_BPS -> 540
         bandwidthBps < BANDWIDTH_720_BPS -> 720
         else -> CAP_NONE
+    }
+
+    /** 实际短边分辨率 → 清晰度上限；1080 及以上视为不限制。 */
+    fun capForShortSide(shortSide: Int): Int = when {
+        shortSide <= 0 -> CAP_NONE
+        shortSide >= 1080 -> CAP_NONE
+        shortSide >= 720 -> 720
+        shortSide >= 540 -> 540
+        shortSide >= 480 -> 480
+        else -> 360
+    }
+
+    /** 档位对应的名义短边（用于判断换档是否真的会改变画面分辨率）。 */
+    fun nominalShortSide(cap: Int): Int = when (cap) {
+        CAP_NONE -> 1080
+        else -> cap
+    }
+
+    /** 在当前档位基础上再收紧一档（360 已是最低档，不再下降）。 */
+    fun tightenCap(cap: Int): Int = when (cap) {
+        CAP_NONE -> 720
+        720 -> 540
+        540 -> 480
+        480, 360 -> 360
+        else -> 360
+    }
+
+    /**
+     * 相对码率的清晰度上限：只看「实测带宽能不能撑住当前这条流的码率」，不再拿固定带宽档位判定。
+     *
+     * 旧实现按绝对阈值（<4Mbps 就判 720）降档，对低码率片源（例如 720P 仅 0.29Mbps）会在
+     * 1.5~3.4Mbps 的完全够用带宽下被反复判成弱网，每次降档还要重建流、黑屏 1~2s；
+     * 这里改为以当前流的实测码率与分辨率推算可支撑的短边（码率近似与像素数成正比，按面积开方缩放），
+     * 带宽 ≥ 码率 × 1.3 时保持当前分辨率，只有确实撑不住时才给出更低的档位。
+     *
+     * @param bandwidthBps 平滑后的实测带宽
+     * @param streamBitrateBps 当前正在播放的流的实测码率；<=0 表示未知，退回旧的绝对阈值
+     * @param currentShortSide 当前正在播放的流的短边；<=0 表示未知，退回旧的绝对阈值
+     * @param fullQualityBitrateBps 降档前在高清档实测过的码率；>0 时解除限制必须能撑住它
+     */
+    fun capForStream(
+        bandwidthBps: Long,
+        streamBitrateBps: Long,
+        currentShortSide: Int,
+        fullQualityBitrateBps: Long = 0L,
+    ): Int {
+        if (bandwidthBps <= 0L) return CAP_NONE
+        if (streamBitrateBps <= 0L || currentShortSide <= 0) return capForBandwidth(bandwidthBps)
+        val need = streamBitrateBps * BITRATE_HEADROOM_NUM / BITRATE_HEADROOM_DEN
+        if (need <= 0L) return capForBandwidth(bandwidthBps)
+        val ratio = bandwidthBps.toDouble() / need.toDouble()
+        val supported = (currentShortSide * kotlin.math.sqrt(ratio)).toInt()
+        val cap = capForShortSide(supported)
+        // 曾经在高清档实测过码率：解除限制必须撑得住高清档，不能只凭缩放估算跳回最高档。
+        if (cap == CAP_NONE && fullQualityBitrateBps > 0L) {
+            val fullNeed = fullQualityBitrateBps * BITRATE_HEADROOM_NUM / BITRATE_HEADROOM_DEN
+            if (bandwidthBps < fullNeed) return 720
+        }
+        return cap
+    }
+
+    /**
+     * 换档是否真的会让画面分辨率下降；不会下降就不值得清空当前流重建。
+     *
+     * @param observedShortSide 该档位在本剧实测返回过的短边（例如请求 540 实际仍返回 720P），0 表示未知
+     */
+    fun wouldLowerResolution(currentShortSide: Int, targetCap: Int, observedShortSide: Int = 0): Boolean {
+        if (currentShortSide <= 0) return true
+        val expected = if (observedShortSide > 0) observedShortSide else nominalShortSide(targetCap)
+        return expected < currentShortSide
     }
 
     /**
@@ -166,7 +239,23 @@ class WeakNetworkDetector(
         return TIERS[(cur + 1).coerceAtMost(tgt)]
     }
 
-    private fun targetFor(bandwidthBps: Long, stalled: Boolean): Int {
+    private fun targetFor(
+        bandwidthBps: Long,
+        stalled: Boolean,
+        streamBitrateBps: Long = 0L,
+        currentShortSide: Int = 0,
+        fullQualityBitrateBps: Long = 0L,
+    ): Int {
+        // 有码率与分辨率证据时走相对判定；否则退回旧的绝对带宽阈值。
+        if (streamBitrateBps > 0L && currentShortSide > 0) {
+            val byStream = WeakNetworkPolicy.capForStream(
+                bandwidthBps, streamBitrateBps, currentShortSide, fullQualityBitrateBps,
+            )
+            if (!stalled) return byStream
+            // 带宽相对当前码率仍有余量、判定无需收紧时，重缓冲不是带宽不足造成的，不因重缓冲继续降档。
+            val currentTier = WeakNetworkPolicy.capForShortSide(currentShortSide)
+            return if (isTighter(byStream, currentTier)) WeakNetworkPolicy.tightenCap(byStream) else byStream
+        }
         val byBandwidth = WeakNetworkPolicy.capForBandwidth(bandwidthBps)
         val stallCap = if (stalled) WeakNetworkPolicy.capForStall(bandwidthBps) else WeakNetworkPolicy.CAP_NONE
         return when {
@@ -181,6 +270,9 @@ class WeakNetworkDetector(
      * @param stalled 最近窗口内是否持续重缓冲
      * @param paused 用户已暂停：冻结恢复/降档计时，不推进也不清零
      * @param freshSample bandwidthBps 是否来自新鲜实测样本（可立即支撑升档）
+     * @param streamBitrateBps 当前播放流的实测码率；<=0 时退回绝对带宽阈值
+     * @param currentShortSide 当前播放流实际短边；<=0 时退回绝对带宽阈值
+     * @param fullQualityBitrateBps 降档前高清档实测码率；>0 时解除限制须能撑住它
      * @return 当前生效的清晰度上限（0=不限制）
      */
     fun onTick(
@@ -189,6 +281,9 @@ class WeakNetworkDetector(
         stalled: Boolean,
         paused: Boolean = false,
         freshSample: Boolean = false,
+        streamBitrateBps: Long = 0L,
+        currentShortSide: Int = 0,
+        fullQualityBitrateBps: Long = 0L,
     ): Int {
         if (paused) {
             // 暂停冻结：只记下暂停起点，锚点不动；恢复时统一把锚点后移暂停时长。
@@ -215,7 +310,9 @@ class WeakNetworkDetector(
             clearGood()
             return currentCap
         }
-        val target = targetFor(bandwidthBps, stalled)
+        val target = targetFor(
+            bandwidthBps, stalled, streamBitrateBps, currentShortSide, fullQualityBitrateBps,
+        )
         if (target == currentCap) {
             clearPending()
             clearGood()
@@ -247,7 +344,13 @@ class WeakNetworkDetector(
         }
         if (freshSample) {
             // 硬证据：单次实测样本即可升档，但带 1.3 倍余量，防止阈值边缘反复横跳。
-            val finalTarget = targetFor(bandwidthBps * UPGRADE_DEN / UPGRADE_NUM, false)
+            val finalTarget = targetFor(
+                bandwidthBps * UPGRADE_DEN / UPGRADE_NUM,
+                false,
+                streamBitrateBps,
+                currentShortSide,
+                fullQualityBitrateBps,
+            )
             if (isTighter(finalTarget, currentCap)) {
                 clearGood()
                 return currentCap
