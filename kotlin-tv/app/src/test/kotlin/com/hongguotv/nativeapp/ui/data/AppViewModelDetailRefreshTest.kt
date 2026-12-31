@@ -24,6 +24,7 @@ import com.hongguotv.core.RankKind
 import com.hongguotv.core.RelatedWork
 import com.hongguotv.core.SeasonEntry
 import com.hongguotv.core.Series
+import com.hongguotv.core.seriesTitlesMatch
 import com.hongguotv.core.SyncMode
 import com.hongguotv.core.TheaterCatalogPage
 import com.hongguotv.core.TheaterFilterGroup
@@ -133,10 +134,12 @@ class AppViewModelDetailRefreshTest {
         val seasonQueries = java.util.concurrent.CopyOnWriteArrayList<String>()
         val detailCalls = AtomicInteger()
         @Volatile var detailGate: java.util.concurrent.CountDownLatch? = null
+        /** 按 ID 覆盖 detail 返回的剧名，用于多季「详情给了旧季」场景。 */
+        @Volatile var detailTitles: Map<String, String> = emptyMap()
 
         override fun searchCandidates(title: String): List<Series> {
             candidateQueries += title
-            return candidates.filter { it.title.trim() == title.trim() }
+            return candidates.filter { seriesTitlesMatch(it.title, title) }
         }
 
         override fun detail(id: String): Detail {
@@ -155,14 +158,15 @@ class AppViewModelDetailRefreshTest {
                     episodes = mappedEpisodes,
                 )
             }
+            val title = detailTitles[id] ?: "预约测试剧"
             if (id in playableIds) {
                 return Detail(
-                    series = Series(id = id, title = "预约测试剧"),
+                    series = Series(id = id, title = title),
                     episodes = mappedEpisodes,
                 )
             }
             return Detail(
-                series = Series(id = id, title = "预约测试剧"),
+                series = Series(id = id, title = title),
                 episodes = if (online) listOf("10001", "10002", "10003") else emptyList(),
             )
         }
@@ -498,13 +502,18 @@ class AppViewModelDetailRefreshTest {
         assertTrue("多季唯一标题命中后无需再走搜索", gateway.candidateQueries.isEmpty())
         assertEquals("9020000000000000002", model.library.localReservation("9020000000000000001")?.resolvedSeriesId)
 
-        // 第二次从预约列表/海报用旧剧卡进入：命中持久化映射，不再请求搜索接口。
-        val seasonsBefore = gateway.seasonQueries.size
+        // 第二次从预约列表/海报用旧剧卡进入：命中持久化映射，不再请求解析季签或搜索。
+        // 只统计预约入口 ID 的季签请求（详情页自身对正片 ID 的季签补齐不算解析）。
+        val seasonsBefore = gateway.seasonQueries.count { it == "9020000000000000001" }
         val queriesBefore = gateway.candidateQueries.size
         model.openDetail(oldSeed)
         waitUntil { !model.state.value.detail.loading }
         assertEquals("9020000000000000002", model.state.value.detail.series?.id)
-        assertEquals("已有持久化映射时不应重复请求季签", seasonsBefore, gateway.seasonQueries.size)
+        assertEquals(
+            "已有持久化映射时不应重复解析季签",
+            seasonsBefore,
+            gateway.seasonQueries.count { it == "9020000000000000001" },
+        )
         assertEquals("已有持久化映射时不应重复搜索", queriesBefore, gateway.candidateQueries.size)
 
         // 详情页此时是正片 ID：取消预约仍要能命中旧 ID 的本机记录。
@@ -1034,5 +1043,181 @@ class AppViewModelDetailRefreshTest {
         assertTrue(model.state.value.detail.reservationChoices.isEmpty())
         assertEquals(oldId, model.state.value.detail.series?.id)
         assertEquals("", model.library.localReservation(oldId)?.resolvedSeriesId)
+    }
+
+    @Test
+    fun `旧映射指向无分集旧ID时点击入口自愈到季签可播正片`() {
+        val model = vm!!
+        waitUntil { model.library.isLoaded }
+        val oldId = "9040000000000000001"
+        val staleId = "9040000000000000002"
+        val newId = "9040000000000000003"
+        gateway.seasonSourceId = oldId
+        gateway.seasonRows = listOf(
+            SeasonEntry(series = Series(id = newId, title = "预约测试剧 第二季", badge = "80集"), number = 2),
+        )
+        gateway.playableIds = setOf(newId)
+        val oldSeed = Series(id = oldId, title = "预约测试剧第二季", badge = "10万人预约")
+        model.library.upsertLocalReservation(oldSeed, publishAt = System.currentTimeMillis() - 1_000L)
+        model.library.updateLocalReservationResolvedSeries(oldId, staleId)
+
+        model.openDetail(oldSeed)
+        waitUntil {
+            model.state.value.detail.series?.id == newId &&
+                model.state.value.detail.detail?.episodes?.isNotEmpty() == true
+        }
+        assertEquals("过期旧映射应被新的可播正片替换", newId, model.library.localReservation(oldId)?.resolvedSeriesId)
+        assertTrue(model.state.value.detail.reservationChoices.isEmpty())
+    }
+
+    @Test
+    fun `多季季签标题被改写时按季号匹配到对应可播季`() {
+        val model = vm!!
+        waitUntil { model.library.isLoaded }
+        val oldId = "9041000000000000001"
+        val season1Id = "9041000000000000002"
+        val season12Id = "9041000000000000003"
+        gateway.seasonSourceId = oldId
+        gateway.seasonRows = listOf(
+            SeasonEntry(series = Series(id = season1Id, title = "万妖测试剧第一季", badge = "60集"), number = 1),
+            SeasonEntry(series = Series(id = season12Id, title = "万妖测试剧之第十二篇", badge = "90集"), number = 12),
+        )
+        gateway.playableIds = setOf(season1Id, season12Id)
+        val oldSeed = Series(id = oldId, title = "万妖测试剧第十二季", badge = "10万人预约")
+        model.library.upsertLocalReservation(oldSeed, publishAt = System.currentTimeMillis() - 1_000L)
+
+        model.openDetail(oldSeed)
+        waitUntil {
+            model.state.value.detail.series?.id == season12Id &&
+                model.state.value.detail.detail?.episodes?.isNotEmpty() == true
+        }
+        assertTrue("季号命中后不再走全局搜索", gateway.candidateQueries.isEmpty())
+        assertEquals(season12Id, model.library.localReservation(oldId)?.resolvedSeriesId)
+    }
+
+    @Test
+    fun `详情已返回旧季分集时按预约季号切到当前季`() {
+        val model = vm!!
+        waitUntil { model.library.isLoaded }
+        val oldId = "9042000000000000001"
+        val newId = "9042000000000000002"
+        gateway.playableIds = setOf(oldId, newId)
+        gateway.detailTitles = mapOf(
+            oldId to "多季测试剧第一季",
+            newId to "多季测试剧第二季",
+        )
+        gateway.seasonSourceId = oldId
+        gateway.seasonRows = listOf(
+            SeasonEntry(series = Series(id = newId, title = "多季测试剧第二季", badge = "88集"), number = 2),
+        )
+        val oldSeed = Series(id = oldId, title = "多季测试剧第二季", badge = "10万人预约")
+        model.library.upsertLocalReservation(oldSeed, publishAt = System.currentTimeMillis() - 1_000L)
+
+        model.openDetail(oldSeed)
+        waitUntil {
+            model.state.value.detail.series?.id == newId &&
+                model.state.value.detail.detail?.episodes?.isNotEmpty() == true
+        }
+        assertEquals(newId, model.library.localReservation(oldId)?.resolvedSeriesId)
+    }
+
+    @Test
+    fun `单剧搜索按归一化标题命中候选`() {
+        val model = vm!!
+        waitUntil { model.library.isLoaded }
+        val oldId = "9043000000000000001"
+        val newId = "9043000000000000002"
+        gateway.candidates = listOf(Series(id = newId, title = "预约测试剧 第1季", badge = "75集"))
+        gateway.playableIds = setOf(newId)
+        val oldSeed = Series(id = oldId, title = "预约测试剧：第一季", badge = "10万人预约")
+        model.library.upsertLocalReservation(oldSeed, publishAt = System.currentTimeMillis() - 1_000L)
+
+        model.openDetail(oldSeed)
+        waitUntil {
+            model.state.value.detail.series?.id == newId &&
+                model.state.value.detail.detail?.episodes?.isNotEmpty() == true
+        }
+        assertEquals("搜索唯一命中不后台自动落盘", "", model.library.localReservation(oldId)?.resolvedSeriesId)
+    }
+
+    @Test
+    fun `旧记录标题缺季号时用预约记录季号匹配对应季`() {
+        val model = vm!!
+        waitUntil { model.library.isLoaded }
+        val oldId = "9044000000000000001"
+        val season1Id = "9044000000000000002"
+        val season12Id = "9044000000000000003"
+        gateway.seasonSourceId = oldId
+        gateway.seasonRows = listOf(
+            SeasonEntry(series = Series(id = season1Id, title = "万妖测试剧前传", badge = "60集"), number = 1),
+            SeasonEntry(series = Series(id = season12Id, title = "万妖测试剧之第十二篇", badge = "90集"), number = 12),
+        )
+        gateway.playableIds = setOf(season1Id, season12Id)
+        val oldSeed = Series(id = oldId, title = "万妖测试剧", badge = "10万人预约")
+        model.library.upsertLocalReservation(
+            oldSeed,
+            publishAt = System.currentTimeMillis() - 1_000L,
+            season = "第12季",
+        )
+
+        model.openDetail(oldSeed)
+        waitUntil {
+            model.state.value.detail.series?.id == season12Id &&
+                model.state.value.detail.detail?.episodes?.isNotEmpty() == true
+        }
+        assertEquals(season12Id, model.library.localReservation(oldId)?.resolvedSeriesId)
+    }
+
+    @Test
+    fun `旧预约缺少上线时间时点击已上线海报仍能解析并自愈`() {
+        val model = vm!!
+        waitUntil { model.library.isLoaded }
+        val oldId = "9045000000000000001"
+        val newId = "9045000000000000002"
+        gateway.seasonSourceId = oldId
+        gateway.seasonRows = listOf(
+            SeasonEntry(series = Series(id = newId, title = "预约测试剧第二季", badge = "80集"), number = 2),
+        )
+        gateway.playableIds = setOf(newId)
+        val oldSeed = Series(id = oldId, title = "预约测试剧第二季", badge = "10万人预约")
+        // 旧版本留下的记录没有 publishAt：未登录态下点击已上线海报也应解析到正片。
+        model.library.upsertLocalReservation(oldSeed)
+
+        model.openDetail(oldSeed)
+        waitUntil {
+            model.state.value.detail.series?.id == newId &&
+                model.state.value.detail.detail?.episodes?.isNotEmpty() == true
+        }
+        val row = model.library.localReservation(oldId)
+        assertEquals(newId, row?.resolvedSeriesId)
+        assertTrue("解析到可播正片后应补齐上线时间并归入已上线", (row?.publishAt ?: 0L) > 0L)
+    }
+
+    @Test
+    fun `旧映射指向旧季但预约季号不同时按季号切到当前季`() {
+        val model = vm!!
+        waitUntil { model.library.isLoaded }
+        val oldId = "9046000000000000001"
+        val season1Id = "9046000000000000002"
+        val season2Id = "9046000000000000003"
+        gateway.playableIds = setOf(season1Id, season2Id)
+        gateway.detailTitles = mapOf(
+            season1Id to "多季测试剧第一季",
+            season2Id to "多季测试剧第二季",
+        )
+        gateway.seasonSourceId = oldId
+        gateway.seasonRows = listOf(
+            SeasonEntry(series = Series(id = season2Id, title = "多季测试剧第二季", badge = "88集"), number = 2),
+        )
+        val oldSeed = Series(id = oldId, title = "多季测试剧第二季", badge = "10万人预约")
+        model.library.upsertLocalReservation(oldSeed, publishAt = System.currentTimeMillis() - 1_000L)
+        model.library.updateLocalReservationResolvedSeries(oldId, season1Id)
+
+        model.openDetail(oldSeed)
+        waitUntil {
+            model.state.value.detail.series?.id == season2Id &&
+                model.state.value.detail.detail?.episodes?.isNotEmpty() == true
+        }
+        assertEquals(season2Id, model.library.localReservation(oldId)?.resolvedSeriesId)
     }
 }

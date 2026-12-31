@@ -23,6 +23,7 @@ import com.hongguotv.core.SearchQuery
 import com.hongguotv.core.SeasonEntry
 import com.hongguotv.core.Series
 import com.hongguotv.core.seasonNumber
+import com.hongguotv.core.seriesTitlesMatch
 import com.hongguotv.core.SeriesSocial
 import com.hongguotv.core.TheaterCatalogPage
 import com.hongguotv.core.TheaterFilterGroup
@@ -612,7 +613,7 @@ class HongguoJsContent(
             for (index in 0 until rows.length()) {
                 val drama = rows.optJSONObject(index) ?: continue
                 val name = drama.optString("title").ifBlank { drama.optString("name") }.trim()
-                if (name != query) continue
+                if (!seriesTitlesMatch(name, query)) continue
                 if (drama.optInt("episodeCount", 0) <= 0) continue
                 out.add(dramaToSeries(drama) ?: continue)
             }
