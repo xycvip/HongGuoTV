@@ -681,13 +681,11 @@ private fun ActorCard(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    // 焦点放大一点就够：电视上 1.05 已经能看出「选中了」，再大就会和相邻头像挤在一起。
-    // 与海报卡同一条缓动：默认 spring 会过冲，连续按右键时整排头像看着在抖。
-    val scale by animateFloatAsState(if (focused) 1.05f else 1f, tween(150), label = "actorFocus")
+    // 与海报卡、演员榜 ActorCell 一致：焦点反馈只走头像描边与文字提亮，不缩放卡片。
+    // 该行在 LazyRow 内，逐帧放大边界会让列表反复做 bringIntoView 校正，连续按左右键整排发颤。
     Column(
         Modifier
             .width(d(100))
-            .graphicsLayer { scaleX = scale; scaleY = scale }
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .clip(RoundedCornerShape(d(16)))
             .clickable(
@@ -924,6 +922,8 @@ private fun SeasonChip(
                 else -> Paper.Secondary
             },
             fontWeight = if (current || entry.upcoming) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+            softWrap = false,
         )
     }
 }

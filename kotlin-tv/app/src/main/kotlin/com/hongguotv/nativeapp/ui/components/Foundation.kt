@@ -98,7 +98,9 @@ fun Modifier.focusDownTo(requester: FocusRequester?): Modifier =
 
 /**
  * 电视端最核心的交互原语：焦点即光标。
- * 聚焦时卡片放大、描边点亮、外发光；按压时轻微回弹。
+ * 聚焦时描边点亮、外发光；小型控件可通过 [focusScale] 轻微放大，按压时回弹。
+ * 大型海报/卡片传 `focusScale = 1f`：只保留描边、光泽与阴影，不改变视觉尺寸，
+ * 避免聚焦项边界逐帧变化带动外层 Lazy 列表反复做 bringIntoView 滚动校正。
  */
 @Composable
 fun FocusSurface(
@@ -116,8 +118,11 @@ fun FocusSurface(
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val pressed by interaction.collectIsPressedAsState()
+    // focusScale <= 1 视为「禁用尺寸反馈」：大型海报只靠描边/阴影/高亮，按压也不缩放。
+    val scalable = focusScale > 1f
     val targetScale = when {
-        pressed -> if (focusScale > 1f) focusScale - 0.02f else 0.985f
+        !scalable -> 1f
+        pressed -> focusScale - 0.02f
         focused -> focusScale
         else -> 1f
     }
@@ -133,10 +138,16 @@ fun FocusSurface(
     Box(
         modifier = modifier
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
+            .then(
+                if (scalable) {
+                    Modifier.graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                    }
+                } else {
+                    Modifier
+                },
+            )
             .shadow(
                 elevation = if (focused) d(16f) else d(0f),
                 shape = shape,

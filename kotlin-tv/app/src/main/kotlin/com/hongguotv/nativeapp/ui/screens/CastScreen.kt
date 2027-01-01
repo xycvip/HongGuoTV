@@ -5,10 +5,8 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -65,7 +63,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.PathEffect
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -698,11 +695,11 @@ private fun CandidateDialog(
 private fun CandidateRow(series: Series, onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    val scale by animateFloatAsState(if (focused) 1.025f else 1f, spring(0.65f, 600f), label = "cand-scale")
+    // 卡片在 LazyVerticalGrid 内：不做聚焦缩放/弹簧过冲，避免焦点边界变化让网格反复滚动校正。
+    // 焦点反馈用描边颜色 + 底色高亮，稳定不抖。
     val border by animateColorAsState(if (focused) Gold.Core else Ink.LineSoft, tween(150), label = "cand-border")
     Row(
         Modifier
-            .graphicsLayer { scaleX = scale; scaleY = scale }
             .clip(RoundedCornerShape(d(16)))
             .background(if (focused) Color(0x1FFFFFFF) else Color(0x0AFFFFFF))
             .border(d(1.2f), border, RoundedCornerShape(d(16)))

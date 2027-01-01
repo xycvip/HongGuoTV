@@ -303,7 +303,8 @@ private fun PodiumCard(
         onClick = onClick,
         modifier = modifier,
         shape = RoundedCornerShape(d(20)),
-        focusScale = 1.03f,
+        // 榜单大卡不缩放：聚焦尺寸变化会让 LazyColumn 每帧重算 bringIntoView，整页跟着抖。
+        focusScale = 1f,
         glow = glowColor,
         borderWidth = d(1.4f),
     ) { focused ->
@@ -404,7 +405,8 @@ private fun RankRow(
         onClick = onClick,
         modifier = modifier,
         shape = RoundedCornerShape(d(14)),
-        focusScale = 1.02f,
+        // 整行榜单卡同样保持稳定尺寸，焦点反馈只走描边与光泽。
+        focusScale = 1f,
         borderWidth = d(1.2f),
     ) { focused ->
         Row(

@@ -325,7 +325,8 @@ private fun PodiumActor(
         onClick = onClick,
         modifier = modifier.focusUpTo(upFocus),
         shape = RoundedCornerShape(d(20)),
-        focusScale = 1.03f,
+        // 演员榜卡片不缩放，避免 LazyColumn 聚焦时反复做 bringIntoView 滚动校正。
+        focusScale = 1f,
         glow = if (entry.rank == 1) Gold.Core else Rouge.Core,
         borderWidth = d(1.4f),
         focusRequester = focusRequester,
@@ -409,7 +410,7 @@ private fun ActorCell(
         onClick = onClick,
         modifier = modifier,
         shape = RoundedCornerShape(d(16)),
-        focusScale = 1.05f,
+        focusScale = 1f,
         glow = Gold.Core,
         borderWidth = d(1.2f),
     ) { focused ->

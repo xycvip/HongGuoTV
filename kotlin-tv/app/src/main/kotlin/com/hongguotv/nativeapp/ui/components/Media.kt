@@ -3,7 +3,6 @@ package com.hongguotv.nativeapp.ui.components
 
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
@@ -67,7 +66,11 @@ import com.hongguotv.nativeapp.ui.theme.ui
 
 /**
  * 竖版海报卡。海报本身是视觉主体，文字只在下方保留一行极简信息；
- * 聚焦时整卡上浮、描边点亮并浮出播放图标，遥控器上的「选中感」非常明确。
+ * 聚焦时描边点亮、外发光并浮出播放图标，遥控器上的「选中感」非常明确。
+ *
+ * 注意：这里刻意不做聚焦缩放（graphicsLayer scale）。海报位于 LazyRow/LazyColumn 内，
+ * 聚焦瞬间尺寸逐帧涨缩会让焦点项边界变化，带动外层列表反复 bringIntoView 校正，
+ * 表现为「左右换一张封面整页都在抖」；焦点反馈只使用稳定的描边、阴影、高亮与播放键。
  */
 @Composable
 fun PosterCard(
@@ -115,21 +118,10 @@ fun PosterCard(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    // 原来是 0.62 阻尼的弹簧 + 2dp 上移：过冲会把卡片顶到相邻卡片上，
-    // 连续移焦点时整行看着像在抖。改成短促缓出的纯缩放，只保留「亮起来、略放大」。
-    val scale by animateFloatAsState(
-        targetValue = if (focused) 1.04f else 1f,
-        animationSpec = tween(150),
-        label = "poster",
-    )
 
     Column(
         modifier = modifier
-            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(width))
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            },
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(width)),
         verticalArrangement = Arrangement.spacedBy(d(9)),
     ) {
         Box(
@@ -140,9 +132,13 @@ fun PosterCard(
                 .then(if (leftFocus != null) Modifier.focusProperties { left = leftFocus } else Modifier)
                 .fillMaxWidth()
                 .aspectRatio(2f / 3f)
-                .then(
-                    if (focused) Modifier.shadow(d(22f), RoundedCornerShape(d(14)), ambientColor = Rouge.Core.copy(0.55f), spotColor = Rouge.Core.copy(0.5f))
-                    else Modifier,
+                // 阴影常驻但未聚焦时 elevation=0：避免焦点切换时增删 Modifier 节点，
+                // 只改绘制参数，布局与滚动边界全程不变。
+                .shadow(
+                    elevation = if (focused) d(22f) else d(0f),
+                    shape = RoundedCornerShape(d(14)),
+                    ambientColor = Rouge.Core.copy(alpha = if (focused) 0.55f else 0f),
+                    spotColor = Rouge.Core.copy(alpha = if (focused) 0.5f else 0f),
                 )
                 .clip(RoundedCornerShape(d(14)))
                 .background(Ink.SurfaceHigh)
@@ -584,16 +580,10 @@ fun ResumeCard(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    // 与海报卡片同一套节奏：不做弹簧过冲，避免一排卡片连续移焦点时整行发颤。
-    val scale by animateFloatAsState(
-        targetValue = if (focused) 1.04f else 1f,
-        animationSpec = tween(150),
-        label = "resume",
-    )
+    // 与 PosterCard 一致：不通过缩放卡片表达焦点，避免触发外层列表 bringIntoView 抖动。
     Column(
         modifier
-            .width(width)
-            .graphicsLayer { scaleX = scale; scaleY = scale },
+            .width(width),
         verticalArrangement = Arrangement.spacedBy(d(8)),
     ) {
         Box(
@@ -602,7 +592,12 @@ fun ResumeCard(
                 .focusUpTo(upFocus)
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
-                .then(if (focused) Modifier.shadow(d(22f), RoundedCornerShape(d(14)), ambientColor = Rouge.Core.copy(0.55f), spotColor = Rouge.Core.copy(0.5f)) else Modifier)
+                .shadow(
+                    elevation = if (focused) d(22f) else d(0f),
+                    shape = RoundedCornerShape(d(14)),
+                    ambientColor = Rouge.Core.copy(alpha = if (focused) 0.55f else 0f),
+                    spotColor = Rouge.Core.copy(alpha = if (focused) 0.5f else 0f),
+                )
                 .clip(RoundedCornerShape(d(14)))
                 .background(Ink.SurfaceHigh)
                 // 描边、圆角、阴影全部对齐竖版 PosterCard：首页「接着看」与普通货架上下相邻，

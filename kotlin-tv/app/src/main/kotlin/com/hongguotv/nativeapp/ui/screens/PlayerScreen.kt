@@ -21,6 +21,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -1924,21 +1925,15 @@ internal fun PlayerScreen(
                     // 纯待上线季暖色虚线不可点。订阅态实时读云端，预约成功后由 VM 刷新触发重组。
                     if (session.seasons.size > 1) {
                         Spacer(Modifier.height(d(14)))
-                        Row(horizontalArrangement = Arrangement.spacedBy(d(8))) {
-                            for (entry in session.seasons) {
-                                key(entry.series.id) {
-                                    SeasonChip(
-                                        entry = entry,
-                                        // 高亮跟随「面板当前看的季」：预览中高亮预览季，否则高亮正在播放的季。
-                                        isCurrent = entry.series.id == session.displaySeriesId,
-                                        reserved = isSeriesReserved(entry.series.id),
-                                        // 只切面板界面，不切播放；真正跳播发生在点某一集时。
-                                        onSelect = { session.previewSeason(entry) },
-                                        onReserve = { onToggleNextSeasonReserve(entry.series, entry.reservationId, entry.label) },
-                                    )
-                                }
-                            }
-                        }
+                        PlayerSeasonRow(
+                            seasons = session.seasons,
+                            // 高亮跟随「面板当前看的季」：预览中高亮预览季，否则高亮正在播放的季。
+                            displaySeriesId = session.displaySeriesId,
+                            reserved = { isSeriesReserved(it) },
+                            // 只切面板界面，不切播放；真正跳播发生在点某一集时。
+                            onSelect = { session.previewSeason(it) },
+                            onReserve = { onToggleNextSeasonReserve(it.series, it.reservationId, it.label) },
+                        )
                     }
 
                     // ④ 标题行：选集　共 N 集 · 第 X/Y 段。
@@ -3637,6 +3632,45 @@ private fun StartupProgressRail(count: Int, current: Int) {
 }
 
 /**
+ * 播放选集抽屉的季切换条。
+ *
+ * 季数多（7~10 季及以后）时必须横向滚动，不能把季签挤在固定宽度里：
+ * 被挤压会让「第六季」折成竖排，超出抽屉宽度的季直接看不见。
+ * horizontalScroll 给子项无界宽度，季签按自然宽度排布；聚焦离屏季签时
+ * 由默认 bringIntoView 自动滚入视口，遥控器左右键可继续切换。
+ */
+@Composable
+internal fun PlayerSeasonRow(
+    seasons: List<com.hongguotv.core.SeasonEntry>,
+    displaySeriesId: String,
+    reserved: (String) -> Boolean,
+    onSelect: (com.hongguotv.core.SeasonEntry) -> Unit,
+    onReserve: (com.hongguotv.core.SeasonEntry) -> Unit,
+    firstFocusRequester: FocusRequester? = null,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(d(8)),
+    ) {
+        seasons.forEachIndexed { index, entry ->
+            key(entry.series.id) {
+                SeasonChip(
+                    entry = entry,
+                    isCurrent = entry.series.id == displaySeriesId,
+                    reserved = reserved(entry.series.id),
+                    // 只切面板界面，不切播放；真正跳播发生在点某一集时。
+                    onSelect = { onSelect(entry) },
+                    onReserve = { onReserve(entry) },
+                    focusRequester = if (index == 0) firstFocusRequester else null,
+                )
+            }
+        }
+    }
+}
+
+/**
  * 选季签（与详情页 SeasonChip 同一套两态语义）：
  *  - 当前季：红色实底白字；
  *  - 待上线季（reservable，含无官方凭证的本机预约）：暖橙底，显示「立即预约 / 取消预约」，点击走预约链路；
@@ -3650,6 +3684,7 @@ private fun SeasonChip(
     reserved: Boolean,
     onSelect: () -> Unit,
     onReserve: () -> Unit,
+    focusRequester: FocusRequester? = null,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
@@ -3666,6 +3701,7 @@ private fun SeasonChip(
     val canClick = reservable || !isCurrent
     Box(
         Modifier
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .offset(y = if (focused) -d(2) else d(0))
             .clip(shape)
             .background(
@@ -3704,6 +3740,8 @@ private fun SeasonChip(
                 else -> Paper.Secondary
             },
             fontWeight = if (focused || isCurrent || reservable) FontWeight.ExtraBold else FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false,
         )
     }
 }
