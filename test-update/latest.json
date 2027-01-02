@@ -1,16 +1,16 @@
 {
   "schema": 1,
   "packageName": "com.x.hongguotv.bate",
-  "sourceCommit": "f95fe7e96cb860a4971bdbc5e9385f14c0cb08df",
-  "versionCode": 168,
-  "versionName": "0.0.168",
+  "sourceCommit": "aa52fa0e475a35924c94441c14fb082b9d3bf45d",
+  "versionCode": 169,
+  "versionName": "0.0.169",
   "minSdk": 23,
-  "tag": "hongguotv-bate-v0.0.168",
+  "tag": "hongguotv-bate-v0.0.169",
   "apk": {
-    "name": "HongguoTV-0.0.168.apk",
-    "size": 7674112,
-    "sha256": "c7a1bcb5ef607f3de71fe9fe2af29c1aab5ab0688f9726b239dbc7796da47871",
-    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.168/HongguoTV-0.0.168.apk"
+    "name": "HongguoTV-0.0.169.apk",
+    "size": 7718746,
+    "sha256": "e7ee6b8041e1cc0639a7254e0d1005f28810d17dac70a20a69efa3fa7fc963bf",
+    "url": "https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.169/HongguoTV-0.0.169.apk"
   },
-  "notes": "【播放与播放器】\n- fix: 审计修复 无样本重缓冲收紧未回写档位 + 低内存弱网邻槽并发保持1路\n- fix: 弱网降档改为真实重缓冲触发(测速只做验证) + 弱网邻集预载并发收敛到1~2路并跟随当前档位\n【片源与数据管理】\n- fix: 容器解析失败(3001)纳入源错误自动恢复 重新取地址换线重试\n【其他功能与问题修复】\n- fix: 绿屏自动降分辨率严格限定电视端 手机端硬关闭不吃旧偏好\n- fix: 弱网档位改为相对当前码率判定 + 重建前比对真实分辨率 + 去掉伪造带宽促升档\n- fix: 预约已上线详情页放行解析结果 + 交互优先级解析 + 季签 resolve 模式跳过 101116 重试与本剧详情回退\n- fix: 预约上线未登录解析按季号/归一化标题定位正片并自愈旧映射"
+  "notes": "【播放与播放器】\n- fix: 慢首块弱网证据绑定主播放流与剧集身份\n- fix: 切集统一复位上一集弱网证据并保留当前弱网档位\n【焦点与遥控器】\n- fix: 修复选集季签挤压与海报焦点缩放抖动\n【界面与交互】\n- feat: 电视端新增观看统计页面\n【其他功能与问题修复】\n- refactor: 清理预约详情解析的冗余判空警告\n- fix: 隔离每集清晰度临时降档并校验预载流档位\n- fix: 统一观看统计时区并修复手机端预载清晰度降档\n- feat: 完善观看统计、跨端同步与交互细节"
 }
