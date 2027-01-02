@@ -5369,12 +5369,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     canonicalSeriesById[entrySeed.id] == null &&
                     entrySeed.id !in searchDerivedAliasIds &&
                     !reservationChoiceCache.containsKey(entrySeed.id)
-                val preResolved: ReservationResolution? = if (earlyResolvable && entrySeed != null) {
+                val preResolved: ReservationResolution? = if (earlyResolvable) {
                     reservationMappingJob?.cancel()
                     reservationDiag("PRE entry=${entrySeed.id}|${entrySeed.title.take(28)} 跳过旧ID详情直接解析")
                     resolveReservationEntry(
                         entrySeed,
-                        allowUnstampedOnline = earlyRow?.publishAt == 0L,
+                        allowUnstampedOnline = earlyRow.publishAt == 0L,
                         interactive = true,
                     )
                 } else {
