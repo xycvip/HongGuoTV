@@ -28,6 +28,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,6 +50,7 @@ import com.hongguotv.nativeapp.ui.components.SelectChip
 import com.hongguotv.nativeapp.ui.components.TvButton
 import com.hongguotv.nativeapp.ui.components.ButtonTone
 import com.hongguotv.nativeapp.ui.components.genreLabel
+import com.hongguotv.nativeapp.ui.components.tryRequestFocus
 import com.hongguotv.nativeapp.ui.data.LibraryState
 import com.hongguotv.nativeapp.ui.theme.Gold
 import com.hongguotv.nativeapp.ui.theme.Paper
@@ -91,9 +93,28 @@ fun LibraryScreen(
     upFocus: FocusRequester? = null,
     /** 焦点回到顶栏时递增：把列表滚回顶部初始位置。 */
     returnToTopTick: Int = 0,
+    /** 打开独立覆盖的「观看统计」页（不销毁本页组合状态）。 */
+    onOpenWatchStats: () -> Unit = {},
+    /** 观看统计是否正覆盖在本页之上；由 true 变 false 时把焦点送回入口按钮。 */
+    watchStatsOpen: Boolean = false,
 ) {
     // 网格滚动状态：聚焦回顶栏时需要把列表滚回顶部初始位置。
     val gridState = rememberLazyGridState()
+    // 「观看统计」入口按钮锚点：统计页关闭后焦点回到这里，不跳回顶部或丢失。
+    val statsEntryFocus = remember { FocusRequester() }
+    var statsWasOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(watchStatsOpen) {
+        if (statsWasOpen && !watchStatsOpen) {
+            // 覆盖层关闭时目标节点可能刚重新可聚焦，跨帧重试直到成功。
+            var attempts = 0
+            while (attempts < 30) {
+                if (statsEntryFocus.tryRequestFocus()) break
+                withFrameNanos { }
+                attempts++
+            }
+        }
+        statsWasOpen = watchStatsOpen
+    }
     // 「观看历史」排在前且为默认入口：进入追剧页先看历史。
     // 计数/落点全部按枚举类型判断，避免依赖顺序；entryFocus 也绑到历史标签。
     val historyIndex = LibraryTab.entries.indexOf(LibraryTab.HISTORY)
@@ -229,6 +250,16 @@ fun LibraryScreen(
                             )
                         }
                         Spacer(Modifier.weight(1f))
+                        // 观看统计入口：独立覆盖页，不切换路由、不销毁追剧页，返回后分区/筛选/滚动/焦点原样保留。
+                        TvButton(
+                            "观看统计",
+                            onOpenWatchStats,
+                            tone = ButtonTone.Ghost,
+                            focusRequester = statsEntryFocus,
+                        )
+                        if (selectMode && visibleIds.isNotEmpty()) {
+                            Spacer(Modifier.width(d(10)))
+                        }
                         // 三个分区通用：菜单键唤出「全选 / 删除(N)」。
                         // 收藏/预约的清空分别走详情页取消预约、toggle 收藏，不复用设置页的清空历史。
                         if (selectMode && visibleIds.isNotEmpty()) {

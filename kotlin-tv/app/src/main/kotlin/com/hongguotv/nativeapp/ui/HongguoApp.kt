@@ -64,6 +64,7 @@ import com.hongguotv.nativeapp.ui.screens.ScriptBootstrapScreen
 import com.hongguotv.nativeapp.ui.screens.SearchScreen
 import com.hongguotv.nativeapp.ui.screens.SettingsScreen
 import com.hongguotv.nativeapp.ui.screens.TheaterScreen
+import com.hongguotv.nativeapp.ui.screens.WatchStatsScreen
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -459,6 +460,12 @@ fun HongguoApp(vm: AppViewModel) {
     var pendingContent by remember { mutableStateOf<Tab?>(null) }
     // 切季后希望光标落在新季的季签上，连按左右就能换季；详情页请求一次后回清。
     var pendingSeasonFocus by remember { mutableStateOf<String?>(null) }
+    // 观看统计以「追剧页之上的覆盖层」呈现：不切路由、不销毁 LibraryScreen，
+    // 关闭后原分区/筛选/滚动位置与入口焦点都还在。
+    var watchStatsOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(route, tab) {
+        if (route != Route.Main || tab != Tab.LIBRARY) watchStatsOpen = false
+    }
     LaunchedEffect(tab, route, state.booted) {
         // 从导航项按下进内容时由 pendingContent 接管光标，不在成功进入后拉回导航栏。
         if (route == Route.Main && state.booted && pendingContent == null) pendingFocus = tab
@@ -548,7 +555,7 @@ fun HongguoApp(vm: AppViewModel) {
     //   ② 焦点已在导航栏、但不在首页 → 这一层才回首页 tab；
     //   ③ 已经在首页导航栏 → 退出 app。
     // 这样任意主 tab 都遵循「内容 → 本页导航 → 首页 → 退出」的层序，不再一步跳回首页。
-    BackHandler(enabled = route == Route.Main) {
+    BackHandler(enabled = route == Route.Main && !watchStatsOpen) {
         // 启动播放模式下第一次按返回：放行到首页、不退出 app。
         // 门控期间（startupGate=true）与 feed 空已放行（gate=false）都走这里，
         // 统一做到「不管能不能读到 feed，开机按返回都回首页而不是回桌面」。
@@ -639,6 +646,8 @@ fun HongguoApp(vm: AppViewModel) {
                         // 当作焦点目标，落到悬空 requester 直接闪退。不可见时传 null 降级几何搜索。
                         upFocus = tabAnchors[tab].takeIf { topBarAnchored },
                         contentReturnTick = contentReturnTick,
+                        watchStatsOpen = watchStatsOpen,
+                        onOpenWatchStats = { watchStatsOpen = true },
                     )
                     TopBar(
                         current = tab,
@@ -672,6 +681,19 @@ fun HongguoApp(vm: AppViewModel) {
                         },
                         modifier = Modifier.align(Alignment.TopCenter),
                     )
+                    // 全屏覆盖层：盖住主页面与顶栏，返回键先由统计页消费，底层追剧页保持组合状态不重建。
+                    if (watchStatsOpen) {
+                        WatchStatsScreen(
+                            store = vm.library.watchTime,
+                            onBack = { watchStatsOpen = false },
+                            onOpenSeries = { series ->
+                                watchStatsOpen = false
+                                val seed = vm.detailSeed(series.id, series)
+                                vm.openDetail(seed)
+                                route = Route.Detail(seed.id, seed)
+                            },
+                        )
+                    }
                 }
 
                 // 「互联」页：投播（分享文案识别播放）与手机互动（与手机配对互动）两页可切换，
@@ -1047,6 +1069,8 @@ private fun MainTabContent(
     upFocus: FocusRequester? = null,
     /** 焦点回顶栏的边沿计数，透传给当前 tab 列表做回顶滚动。 */
     contentReturnTick: Int = 0,
+    watchStatsOpen: Boolean = false,
+    onOpenWatchStats: () -> Unit = {},
 ) {
     val favoriteIds = remember(state.library.version) { state.library.favorites.map { it.id }.toSet() }
     val progressById = remember(state.library.version) { state.library.history.associateBy { it.series.id } }
@@ -1200,6 +1224,8 @@ private fun MainTabContent(
             entryFocus = libraryEntry,
             upFocus = upFocus,
             returnToTopTick = contentReturnTick,
+            onOpenWatchStats = onOpenWatchStats,
+            watchStatsOpen = watchStatsOpen,
         )
 
         Tab.SETTINGS -> if (snapshot != null) {
