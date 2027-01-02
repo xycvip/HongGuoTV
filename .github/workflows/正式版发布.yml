@@ -503,14 +503,31 @@ jobs:
           tag = os.environ["RELEASE_TAG"]
           size_mb = round(int(os.environ["APK_SIZE"]) / 1024 / 1024, 1)
           min_sdk = int(os.environ["MIN_SDK"])
-          apk = f"HongguoTV-{version}.apk"
+          apk = f"HongGuoTV-{version}.apk"
+          # 顶部主入口与下方正式版信息必须由同一组发布数据生成，避免出现新旧版本并存。
+          download_url = f"https://github.com/xycvip/AppDownload/releases/download/{tag}/{apk}"
+          release_url = f"https://github.com/xycvip/AppDownload/releases/tag/{tag}"
+          content, download_count = re.subn(
+              r'(href="https://github\\.com/xycvip/AppDownload/releases/download/hongguotv-v)[^/]+(/[^"]+\\.apk")',
+              lambda m: m.group(1) + version + m.group(2).replace(re.search(r"/[^/]+\\.apk", m.group(2)).group(0), "/" + apk),
+              content,
+              count=1
+          )
+          content, release_count = re.subn(
+              r'(href="https://github\\.com/xycvip/AppDownload/releases/tag/hongguotv-v)[^"]+(">)查看更新说明',
+              lambda m: m.group(1) + version + m.group(2),
+              content,
+              count=1
+          )
+          if download_count != 1 or release_count != 1:
+              raise SystemExit("README 顶部正式版下载/更新说明入口缺失或重复，拒绝写入")
           body = "\n".join([
               f"- **当前版本：{version}**（versionCode：{code}）",
               f"- **适用系统：Android {min_sdk}.0 及以上**",
               f"- **安装包：约 {size_mb} MB**",
               "- **包名：** `com.x.hongguotv`",
-              f"- [下载正式版 APK](https://github.com/xycvip/AppDownload/releases/download/{tag}/{apk})",
-              f"- [查看正式版 {version} 发布说明](https://github.com/xycvip/AppDownload/releases/tag/{tag})"
+              f"- [下载正式版 APK]({download_url})",
+              f"- [查看正式版 {version} 发布说明]({release_url})"
           ])
           pattern = r"<!-- OFFICIAL_RELEASE_INFO_START -->.*?<!-- OFFICIAL_RELEASE_INFO_END -->"
           replacement = "<!-- OFFICIAL_RELEASE_INFO_START -->\n" + body + "\n<!-- OFFICIAL_RELEASE_INFO_END -->"
