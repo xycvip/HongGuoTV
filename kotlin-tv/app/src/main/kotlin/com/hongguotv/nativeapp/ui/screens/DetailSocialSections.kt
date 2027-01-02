@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.hongguotv.core.Creator
+import com.hongguotv.core.DanmakuEmoji
 import com.hongguotv.core.Review
 import com.hongguotv.core.Series
 import com.hongguotv.nativeapp.ui.components.EmptyState
@@ -540,7 +541,7 @@ private fun ReviewRow(review: Review, modifier: Modifier = Modifier) {
             }
             Spacer(Modifier.height(d(6)))
             Text(
-                review.text,
+                DanmakuEmoji.display(review.text),
                 style = MaterialTheme.typography.bodyMedium,
                 color = Paper.Secondary,
                 maxLines = 4,

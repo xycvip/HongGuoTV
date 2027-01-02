@@ -223,25 +223,33 @@ fun Series.categoryFromTags(): String =
         .orEmpty()
 
 /**
- * 海报上那枚题材 chip 的文本：取 tags 里第一个**像题材**的词。
+ * 一列有效的题材词（去重、按 tags 原顺序，最多 [limit] 个）。
  *
  * 官方 tags 是「都市 逆袭 甜宠」这种串，整串塞进 chip 会被截成半句话，只取第一个词正好是主类型。
  * 分隔符不统一（空格 / 斜杠 / 逗号 / 各种中点符号都出现过），所以先把它们统一换成空格再切，
  * 否则遇到没覆盖到的中点会切不开，整串 tags 原样显示在 chip 里。
  *
  * 但首词不一定是题材：有的数据源把「真人剧」这类分类塞在最前，有的干脆把热度串
- * （「红果热度值8965万」）混进 tags。这些都会被 [looksLikeGenre] 跳过——
- * 左上角是「这是什么类型的剧」，出现一串数字或一个分类名，题材位置就白丢了。
- * 一首都找不到时返回空串，调用方据此不画这枚 chip（宁缺勿错）。
+ * （「红果热度值8965万」）混进 tags。分类词、热度串、数字/超长词都会被过滤掉。
+ * 观看统计账本同样用这份列表落题材快照，供「近90天最常看类型」聚合。
  */
-fun Series.genreLabel(): String =
-    tags.split(Regex("[\\s/·・‧•,，、|]+"))
+fun Series.genreList(limit: Int = 5): List<String> {
+    if (tags.isBlank() || limit <= 0) return emptyList()
+    return tags.split(Regex("[\\s/·・‧•,，、|]+"))
         .asSequence()
         .map { it.trim() }
-        .filter { it.isNotBlank() && it !in CONTENT_WORDS }
-        .firstOrNull { it.looksLikeGenre() }
-        ?.take(8)
-        .orEmpty()
+        .filter { it.isNotBlank() && it !in CONTENT_WORDS && it.looksLikeGenre() }
+        .distinct()
+        .take(limit)
+        .toList()
+}
+
+/**
+ * 海报上那枚题材 chip 的文本：取 tags 里第一个**像题材**的词（即 [genreList] 首项）。
+ *
+ * 一首都找不到时返回空串，调用方据此不画这枚 chip（宁缺勿错）。
+ */
+fun Series.genreLabel(): String = genreList(1).firstOrNull().orEmpty()
 
 /**
  * 一个词像不像题材：短、无数字、不是热度文案。

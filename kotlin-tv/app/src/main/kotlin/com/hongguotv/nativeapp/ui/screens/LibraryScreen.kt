@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
@@ -23,6 +24,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -71,6 +73,30 @@ enum class FavoriteFilter(val label: String) { ALL("全部"), REAL("真人剧"),
 // 已上线排在前：用户最关心能立即观看的预约；数量在 chip 上动态显示。
 enum class ReservationFilter(val label: String) { ALL("全部"), ONLINE("已上线"), UPCOMING("未上线") }
 
+/**
+ * 追剧页组合状态：分区、二级筛选、多选、网格滚动位置。
+ *
+ * 由外层持有，打开统计覆盖层或临时跳转作品详情再返回时不会丢失，
+ * 从而完整恢复原来的浏览上下文。
+ */
+@Stable
+class LibraryScreenState(val gridState: LazyGridState) {
+    var tab by mutableIntStateOf(LibraryTab.entries.indexOf(LibraryTab.HISTORY))
+    var historyFilter by mutableIntStateOf(HistoryFilter.entries.indexOf(HistoryFilter.ALL))
+    var favoriteFilter by mutableIntStateOf(FavoriteFilter.entries.indexOf(FavoriteFilter.ALL))
+    var reservationFilter by mutableIntStateOf(ReservationFilter.entries.indexOf(ReservationFilter.ALL))
+    var selectMode by mutableStateOf(false)
+    var selectedIds by mutableStateOf<Set<String>>(emptySet())
+    internal var lastScrolledTab: Int? = null
+    internal var lastHandledReturnToTopTick: Int = 0
+}
+
+@Composable
+fun rememberLibraryScreenState(): LibraryScreenState {
+    val gridState = rememberLazyGridState()
+    return remember(gridState) { LibraryScreenState(gridState) }
+}
+
 @Composable
 fun LibraryScreen(
     state: LibraryState,
@@ -97,9 +123,11 @@ fun LibraryScreen(
     onOpenWatchStats: () -> Unit = {},
     /** 观看统计是否正覆盖在本页之上；由 true 变 false 时把焦点送回入口按钮。 */
     watchStatsOpen: Boolean = false,
+    /** 组合状态持有者：外层持有后，跨路由临时跳转也能恢复分区/筛选/滚动位置。 */
+    screenState: LibraryScreenState = rememberLibraryScreenState(),
 ) {
     // 网格滚动状态：聚焦回顶栏时需要把列表滚回顶部初始位置。
-    val gridState = rememberLazyGridState()
+    val gridState = screenState.gridState
     // 「观看统计」入口按钮锚点：统计页关闭后焦点回到这里，不跳回顶部或丢失。
     val statsEntryFocus = remember { FocusRequester() }
     var statsWasOpen by remember { mutableStateOf(false) }
@@ -117,76 +145,75 @@ fun LibraryScreen(
     }
     // 「观看历史」排在前且为默认入口：进入追剧页先看历史。
     // 计数/落点全部按枚举类型判断，避免依赖顺序；entryFocus 也绑到历史标签。
-    val historyIndex = LibraryTab.entries.indexOf(LibraryTab.HISTORY)
-    // 分区是页面内导航状态，不能跟数据 version 绑定：进入本页时父级会 refreshLibraryState()
-    // 使 version+1，若用 remember(version) 会把 initialTab 刚定位好的分区重置回历史，
-    // 导致从账号中心点「我的收藏 / 我的预约」却总落在「观看历史」。
-    var tab by remember { mutableIntStateOf(historyIndex) }
+    // 分区是页面内导航状态，保存在 screenState 中：不跟数据 version 绑定，
+    // 跨路由（如统计页→作品详情→返回）也不会被重置。
     // 账号中心指定分区：覆盖当前选择并立刻回报已消费，防止切换回来时重复生效。
     LaunchedEffect(initialTab) {
         if (initialTab != null) {
-            tab = LibraryTab.entries.indexOf(initialTab)
+            screenState.tab = LibraryTab.entries.indexOf(initialTab)
             onInitialTabConsumed()
         }
     }
-    val current = LibraryTab.entries[tab.coerceIn(0, LibraryTab.entries.lastIndex)]
+    val current = LibraryTab.entries[screenState.tab.coerceIn(0, LibraryTab.entries.lastIndex)]
     // 海报列数与剧场/新剧同口径：设置里 3..8 列优先，否则紧凑屏 5 列、普通屏 6 列。
     val columns = if (posterColumns in 3..8) posterColumns else if (ui.compact) 5 else 6
     // 切分区的加载反馈：与排行榜同款红色流光带。切换瞬间亮一下即消失，本地数据有缓存不等。
     var switching by remember { mutableStateOf(false) }
-    LaunchedEffect(tab) {
+    LaunchedEffect(screenState.tab) {
         switching = true
         delay(600)
         switching = false
     }
-    // 焦点回到顶栏时回顶：只在确实偏离顶部时滚，避免无谓触发。
+    // 焦点回到顶栏时回顶：只在确实偏离顶部且 tick 真正递增时滚，避免重进页面时误滚。
     LaunchedEffect(returnToTopTick) {
-        if (returnToTopTick > 0 &&
-            (gridState.firstVisibleItemIndex != 0 || gridState.firstVisibleItemScrollOffset != 0)
-        ) {
-            gridState.scrollToItem(0)
+        if (returnToTopTick != screenState.lastHandledReturnToTopTick) {
+            screenState.lastHandledReturnToTopTick = returnToTopTick
+            if (returnToTopTick > 0 &&
+                (gridState.firstVisibleItemIndex != 0 || gridState.firstVisibleItemScrollOffset != 0)
+            ) {
+                gridState.scrollToItem(0)
+            }
         }
     }
-    // 切换分区后回到顶部：避免上一个分区的滚动位置残留在新分区里。
-    LaunchedEffect(current) { gridState.scrollToItem(0) }
+    // 切换分区后回到顶部；从其它路由返回、分区未变时保留原滚动位置。
+    LaunchedEffect(current) {
+        val ordinal = current.ordinal
+        val previous = screenState.lastScrolledTab
+        if (previous != null && previous != ordinal) gridState.scrollToItem(0)
+        screenState.lastScrolledTab = ordinal
+    }
     val favorites = state.favorites
     val history = state.history
     val reservations = state.reservations
     // 多选删除（三个分区通用）：菜单键进入/退出，勾选 id 集合。切分区自动退出，避免勾选串区。
-    var selectMode by remember { mutableStateOf(false) }
-    var selectedIds by remember { mutableStateOf(emptySet<String>()) }
-    LaunchedEffect(tab) {
-        selectMode = false
-        selectedIds = emptySet()
+    LaunchedEffect(screenState.tab) {
+        screenState.selectMode = false
+        screenState.selectedIds = emptySet()
     }
     // 多选时返回键分层：先只退出多选模式（清空勾选），下一次返回才交给顶层走正常层级。
     // LibraryScreen 的 BackHandler 位于组合树更深处、注册更晚，会优先于 HongguoApp 顶层
     // 那个主页面分层 BackHandler 消费返回键，所以这里拦得住。
-    BackHandler(enabled = selectMode) {
-        selectMode = false
-        selectedIds = emptySet()
+    BackHandler(enabled = screenState.selectMode) {
+        screenState.selectMode = false
+        screenState.selectedIds = emptySet()
     }
     // 二级筛选状态：每个分区独立记住，切走再回来不用重选。
-    // 不能跟数据 version 绑定——与分区同理：云同步在页内自动回流时 version 会 +1，
-    // 若用 remember(version)，用户选好的「未看完 / 漫剧」会被悄悄重置回「全部」。
-    var historyFilter by remember { mutableIntStateOf(HistoryFilter.entries.indexOf(HistoryFilter.ALL)) }
-    var favoriteFilter by remember { mutableIntStateOf(FavoriteFilter.entries.indexOf(FavoriteFilter.ALL)) }
-    var reservationFilter by remember { mutableIntStateOf(ReservationFilter.entries.indexOf(ReservationFilter.ALL)) }
+    // 保存在 screenState 中，不跟数据 version 绑定，跨路由返回后仍保持用户选项。
 
     // 按分区 + 筛选得到最终列表。历史筛选与卡片右上角的「已看完」同一口径（整剧看完），
     // 否则会出现「筛选说已看完、卡片却没有已看完角标」。
-    val shownHistory = when (HistoryFilter.entries[historyFilter.coerceIn(0, HistoryFilter.entries.lastIndex)]) {
+    val shownHistory = when (HistoryFilter.entries[screenState.historyFilter.coerceIn(0, HistoryFilter.entries.lastIndex)]) {
         HistoryFilter.ALL -> history
         HistoryFilter.UNFINISHED -> history.filterNot { com.hongguotv.core.WatchState.isSeriesFinished(it) }
         HistoryFilter.FINISHED -> history.filter { com.hongguotv.core.WatchState.isSeriesFinished(it) }
     }
-    val shownFavorites = when (FavoriteFilter.entries[favoriteFilter.coerceIn(0, FavoriteFilter.entries.lastIndex)]) {
+    val shownFavorites = when (FavoriteFilter.entries[screenState.favoriteFilter.coerceIn(0, FavoriteFilter.entries.lastIndex)]) {
         FavoriteFilter.ALL -> favorites
         FavoriteFilter.REAL -> favorites.filter { it.contentType == ContentType.SHORT }
         FavoriteFilter.COMIC -> favorites.filter { it.contentType == ContentType.COMIC }
         FavoriteFilter.AI -> favorites.filter { it.contentType == ContentType.AI }
     }
-    val shownReservations = when (ReservationFilter.entries[reservationFilter.coerceIn(0, ReservationFilter.entries.lastIndex)]) {
+    val shownReservations = when (ReservationFilter.entries[screenState.reservationFilter.coerceIn(0, ReservationFilter.entries.lastIndex)]) {
         ReservationFilter.ALL -> reservations
         ReservationFilter.ONLINE -> reservations.filter { it.online }
         ReservationFilter.UPCOMING -> reservations.filterNot { it.online }
@@ -226,8 +253,8 @@ fun LibraryScreen(
                     if (!hasItems || event.type != KeyEventType.KeyDown) {
                         false
                     } else if (event.nativeKeyEvent.keyCode == android.view.KeyEvent.KEYCODE_MENU) {
-                        selectMode = !selectMode
-                        selectedIds = emptySet()
+                        screenState.selectMode = !screenState.selectMode
+                        screenState.selectedIds = emptySet()
                         true
                     } else {
                         false
@@ -250,23 +277,13 @@ fun LibraryScreen(
                             )
                         }
                         Spacer(Modifier.weight(1f))
-                        // 观看统计入口：独立覆盖页，不切换路由、不销毁追剧页，返回后分区/筛选/滚动/焦点原样保留。
-                        TvButton(
-                            "观看统计",
-                            onOpenWatchStats,
-                            tone = ButtonTone.Ghost,
-                            focusRequester = statsEntryFocus,
-                        )
-                        if (selectMode && visibleIds.isNotEmpty()) {
-                            Spacer(Modifier.width(d(10)))
-                        }
                         // 三个分区通用：菜单键唤出「全选 / 删除(N)」。
                         // 收藏/预约的清空分别走详情页取消预约、toggle 收藏，不复用设置页的清空历史。
-                        if (selectMode && visibleIds.isNotEmpty()) {
+                        if (screenState.selectMode && visibleIds.isNotEmpty()) {
                             TvButton(
-                                if (selectedIds.size == visibleIds.size) "取消全选" else "全选",
+                                if (screenState.selectedIds.size == visibleIds.size) "取消全选" else "全选",
                                 {
-                                    selectedIds = if (selectedIds.size == visibleIds.size) {
+                                    screenState.selectedIds = if (screenState.selectedIds.size == visibleIds.size) {
                                         emptySet()
                                     } else {
                                         visibleIds.toSet()
@@ -276,14 +293,14 @@ fun LibraryScreen(
                             )
                             Spacer(Modifier.width(d(10)))
                             TvButton(
-                                "删除 (${selectedIds.size})",
+                                "删除 (${screenState.selectedIds.size})",
                                 {
-                                    selectedIds.forEach(removeOne)
-                                    selectedIds = emptySet()
-                                    selectMode = false
+                                    screenState.selectedIds.forEach(removeOne)
+                                    screenState.selectedIds = emptySet()
+                                    screenState.selectMode = false
                                 },
                                 tone = ButtonTone.Ghost,
-                                enabled = selectedIds.isNotEmpty(),
+                                enabled = screenState.selectedIds.isNotEmpty(),
                             )
                         }
                     }
@@ -299,12 +316,19 @@ fun LibraryScreen(
                                         else -> history.size
                                     }
                                 }",
-                                selected = tab == index,
-                                onClick = { tab = index },
+                                selected = screenState.tab == index,
+                                onClick = { screenState.tab = index },
                                 focusRequester = if (item == LibraryTab.HISTORY) entryFocus else null,
                                 upFocus = upFocus,
                             )
                         }
+                        // 观看统计入口：紧跟在「我的预约」后面，复用同一 SelectChip 样式与焦点动画。
+                        SelectChip(
+                            text = "观看统计",
+                            selected = false,
+                            onClick = onOpenWatchStats,
+                            focusRequester = statsEntryFocus,
+                        )
                     }
                     Spacer(Modifier.height(d(12)))
                     // 二级筛选：细胶囊 + 左侧引导线，视觉上与主分区分层。
@@ -316,14 +340,14 @@ fun LibraryScreen(
                         when (current) {
                             LibraryTab.HISTORY -> HistoryFilter.entries.forEachIndexed { index, f ->
                                 SelectChip(
-                                    text = f.label, selected = historyFilter == index,
-                                    onClick = { historyFilter = index }, accent = Gold.Core,
+                                    text = f.label, selected = screenState.historyFilter == index,
+                                    onClick = { screenState.historyFilter = index }, accent = Gold.Core,
                                 )
                             }
                             LibraryTab.FAVORITES -> FavoriteFilter.entries.forEachIndexed { index, f ->
                                 SelectChip(
-                                    text = f.label, selected = favoriteFilter == index,
-                                    onClick = { favoriteFilter = index }, accent = Gold.Core,
+                                    text = f.label, selected = screenState.favoriteFilter == index,
+                                    onClick = { screenState.favoriteFilter = index }, accent = Gold.Core,
                                 )
                             }
                             LibraryTab.RESERVATIONS -> {
@@ -335,8 +359,8 @@ fun LibraryScreen(
                                         ReservationFilter.UPCOMING -> "${f.label} · $upcomingCount"
                                     }
                                     SelectChip(
-                                        text = chipText, selected = reservationFilter == index,
-                                        onClick = { reservationFilter = index }, accent = Gold.Core,
+                                        text = chipText, selected = screenState.reservationFilter == index,
+                                        onClick = { screenState.reservationFilter = index }, accent = Gold.Core,
                                     )
                                 }
                                 // 新剧预约入口：跳到「新剧」页的预约子标签，按体裁/受众/排序挑选并预约。
@@ -375,8 +399,8 @@ fun LibraryScreen(
                             PosterCard(
                                 series = series,
                                 onClick = {
-                                    if (selectMode) {
-                                        selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id
+                                    if (screenState.selectMode) {
+                                        screenState.selectedIds = if (id in screenState.selectedIds) screenState.selectedIds - id else screenState.selectedIds + id
                                     } else {
                                         onDetail(series)
                                     }
@@ -388,7 +412,7 @@ fun LibraryScreen(
                                 episodeTotal = series.episodes.size,
                                 subtitle = state.favoriteLabels[id].takeIf { !it.isNullOrBlank() },
                                 completed = series.id in state.completedIds,
-                                selection = if (selectMode) id in selectedIds else null,
+                                selection = if (screenState.selectMode) id in screenState.selectedIds else null,
                             )
                         }
                     }
@@ -418,8 +442,8 @@ fun LibraryScreen(
                             PosterCard(
                                 series = progress.series,
                                 onClick = {
-                                    if (selectMode) {
-                                        selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id
+                                    if (screenState.selectMode) {
+                                        screenState.selectedIds = if (id in screenState.selectedIds) screenState.selectedIds - id else screenState.selectedIds + id
                                     } else {
                                         onResume(progress)
                                     }
@@ -439,7 +463,7 @@ fun LibraryScreen(
                                     progress.completed,
                                 ),
                                 completed = com.hongguotv.core.WatchState.isSeriesFinished(progress),
-                                selection = if (selectMode) id in selectedIds else null,
+                                selection = if (screenState.selectMode) id in screenState.selectedIds else null,
                             )
                         }
                     }
@@ -462,8 +486,8 @@ fun LibraryScreen(
                             PosterCard(
                                 series = reservation.series,
                                 onClick = {
-                                    if (selectMode) {
-                                        selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id
+                                    if (screenState.selectMode) {
+                                        screenState.selectedIds = if (id in screenState.selectedIds) screenState.selectedIds - id else screenState.selectedIds + id
                                     } else {
                                         onDetail(reservation.series)
                                     }
@@ -480,7 +504,7 @@ fun LibraryScreen(
                                     if (reservation.local) "$base · 本机预约" else base
                                 },
                                 completed = false,
-                                selection = if (selectMode) id in selectedIds else null,
+                                selection = if (screenState.selectMode) id in screenState.selectedIds else null,
                             )
                         }
                     }

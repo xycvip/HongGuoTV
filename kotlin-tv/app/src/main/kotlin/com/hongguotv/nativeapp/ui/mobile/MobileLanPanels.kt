@@ -117,6 +117,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.hongguotv.core.CommentFocusItem
 import com.hongguotv.core.DanmakuCandidatePolicy
+import com.hongguotv.core.DanmakuEmoji
 import com.hongguotv.core.DanmakuPrefs
 import com.hongguotv.core.LanModels
 import com.hongguotv.core.PlaybackSpeed
@@ -1468,21 +1469,34 @@ internal fun lanDanmakuCandidates(
 /**
  * 当前集评论 → 弹幕候选：按点赞降序剔除过长/无效评论并去重。
  * 「热评」仅作展示标签，发送热度仍统一取卡片下方当前值。
+ *
+ * 评论原文里的平台表情码（如 "[爱慕]"）在这里统一展开成 Unicode emoji：
+ * 候选区既用于展示也直接作为发送文本，同一份文本必须在卡片和电视弹幕上可读，
+ * 与电视端 DanmakuView 的评论/弹幕链路保持一致（display 幂等，重复转换无副作用）。
  */
 internal fun lanCommentCandidates(
     items: List<CommentFocusItem>,
     exclude: Set<String> = emptySet(),
     limit: Int = 30,
-): List<LanDanmakuCandidate> =
-    DanmakuCandidatePolicy.filterCommentCandidates(items, exclude, limit)
-        .mapIndexed { index, item ->
-            LanDanmakuCandidate(
-                tag = if (item.likes >= 100 || index < 3) "热评" else "评论",
-                text = item.text,
-                repeat = 12,
-                source = LanDanmakuSource.COMMENT,
-            )
+): List<LanDanmakuCandidate> {
+    val displayExclude = exclude.mapTo(HashSet()) { DanmakuEmoji.display(it) }
+    val seen = HashSet<String>()
+    return DanmakuCandidatePolicy.filterCommentCandidates(items, exclude, limit)
+        .mapIndexedNotNull { index, item ->
+            val text = DanmakuEmoji.display(item.text)
+            // 展开后可能撞车（如原始码与已展开 emoji 写法不同但展示一致），按展示文本再去重。
+            if (text.isBlank() || text in displayExclude || !seen.add(text)) {
+                null
+            } else {
+                LanDanmakuCandidate(
+                    tag = if (item.likes >= 100 || index < 3) "热评" else "评论",
+                    text = text,
+                    repeat = 12,
+                    source = LanDanmakuSource.COMMENT,
+                )
+            }
         }
+}
 
 @Composable
 internal fun LanDanmakuCard(

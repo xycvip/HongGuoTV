@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.os.SystemClock
 import com.hongguotv.core.Series
+import com.hongguotv.nativeapp.ui.components.genreList
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneId
@@ -43,6 +44,8 @@ class WatchTimeStore(context: Context) {
         var firstAt: Long = 0L,
         /** 当天最后观看时间戳(ms, epoch)，精确到分钟。旧数据为 0。 */
         var lastAt: Long = 0L,
+        /** 题材快照（来自 Series.tags，过滤后最多 [MAX_GENRES] 个），供「近90天最常看类型」。旧数据为空。 */
+        var genres: List<String> = emptyList(),
     )
 
     /** day(yyyy-MM-dd) -> seriesId -> Entry */
@@ -100,6 +103,7 @@ class WatchTimeStore(context: Context) {
                         hours = hours,
                         firstAt = o.optLong("fa"),
                         lastAt = o.optLong("la"),
+                        genres = parseGenres(o.optJSONArray("g")),
                     )
                 }
                 if (inner.isNotEmpty()) days[day] = inner
@@ -150,7 +154,8 @@ class WatchTimeStore(context: Context) {
                         .put("ty", e.type)
                         .put("hr", ho)
                         .put("fa", e.firstAt)
-                        .put("la", e.lastAt),
+                        .put("la", e.lastAt)
+                        .put("g", org.json.JSONArray(e.genres.take(MAX_GENRES))),
                 )
             }
             root.put(day, bySeries)
@@ -184,6 +189,7 @@ class WatchTimeStore(context: Context) {
         remoteSessions: List<com.hongguotv.core.LanModels.SyncMerge.SessionRow>,
         remoteTitles: Map<String, Triple<String, String, String>> = emptyMap(),
         remoteHours: Map<String, Map<String, Map<Int, Long>>> = emptyMap(),
+        remoteGenres: Map<String, Map<String, List<String>>> = emptyMap(),
     ): Boolean {
         synchronized(lock) {
             load()
@@ -192,9 +198,11 @@ class WatchTimeStore(context: Context) {
                 runCatching { LocalDate.parse(day) }.getOrNull() ?: return@forEach
                 val inner = days.getOrPut(day) { HashMap() }
                 val dayHours = remoteHours[day]
+                val dayGenres = remoteGenres[day]
                 bySeries.forEach { (sid, seconds) ->
                     if (seconds <= 0L) return@forEach
                     val entry = inner.getOrPut(sid) { Entry() }
+                    val remoteG = sanitizeGenres(dayGenres?.get(sid).orEmpty())
                     if (seconds > entry.seconds) {
                         entry.seconds = seconds
                         remoteTitles[sid]?.let { (title, cover, type) ->
@@ -202,6 +210,12 @@ class WatchTimeStore(context: Context) {
                             if (cover.isNotBlank()) entry.cover = cover
                             if (type.isNotBlank()) entry.type = type
                         }
+                        // 远端秒数更新时，题材快照也跟随较新的一端；远端缺题材时保留本地已有值。
+                        if (remoteG.isNotEmpty() && entry.genres != remoteG) entry.genres = remoteG
+                        changed = true
+                    } else if (entry.genres.isEmpty() && remoteG.isNotEmpty()) {
+                        // 秒数相同或本地更大时只补本地缺失的题材，不改已有题材，避免来回覆盖。
+                        entry.genres = remoteG
                         changed = true
                     }
                     dayHours?.get(sid)?.forEach { (hour, sec) ->
@@ -232,11 +246,13 @@ class WatchTimeStore(context: Context) {
         }
     }
 
-    /** 同步包用的账本快照：按天秒数、小时分布、会话流水在同一次加锁内读取，保证口径一致。 */
+    /** 同步包用的账本快照：按天秒数、小时分布、题材快照、会话流水在同一次加锁内读取，保证口径一致。 */
     data class Snapshot(
         val days: Map<String, Map<String, Long>>,
         val hours: Map<String, Map<String, Map<Int, Long>>>,
         val sessions: List<com.hongguotv.core.LanModels.SyncMerge.SessionRow>,
+        /** day -> seriesId -> 题材快照；旧数据/无题材的条目不出现在这里。 */
+        val genres: Map<String, Map<String, List<String>>> = emptyMap(),
     )
 
     /** 导出本机账本快照，供局域网同步打包。 */
@@ -249,6 +265,9 @@ class WatchTimeStore(context: Context) {
             sessions = sessions.map {
                 com.hongguotv.core.LanModels.SyncMerge.SessionRow(it.seriesId, it.title, it.type, it.startAt, it.endAt, it.seconds)
             },
+            genres = days.mapValues { (_, inner) ->
+                inner.mapValues { (_, e) -> e.genres }.filterValues { it.isNotEmpty() }
+            }.filterValues { it.isNotEmpty() },
         )
     }
 
@@ -260,6 +279,9 @@ class WatchTimeStore(context: Context) {
         if (series.title.isNotBlank()) entry.title = series.title
         if (series.cover.isNotBlank()) entry.cover = series.cover
         if (series.contentType.storedValue.isNotBlank()) entry.type = series.contentType.storedValue
+        // 题材快照：仅在本次拿到有效题材时更新，避免某些入口只带 ID/标题的 Series 把已有题材清空。
+        val genres = series.genreList(MAX_GENRES)
+        if (genres.isNotEmpty()) entry.genres = genres
         entry.seconds += seconds
         // 首末观看时间戳（精确到分钟，导出用）。now 带时区，转 epoch millis。
         val nowMs = now.atZone(zone).toInstant().toEpochMilli()
@@ -453,6 +475,30 @@ class WatchTimeStore(context: Context) {
     }
 
     /**
+     * 区间内按题材聚合的观看秒数：每部剧的观看秒数全量计入它的每个题材，再按总秒数降序。
+     * 只返回秒数 > 0 的题材；并列时按题材名升序固定顺序，保证跨端/多次打开展示稳定。
+     */
+    fun rangeGenreTotals(from: LocalDate, to: LocalDate): Map<String, Long> = synchronized(lock) {
+        load()
+        val out = HashMap<String, Long>()
+        var d = from
+        while (!d.isAfter(to)) {
+            days[dayKey(d)]?.values?.forEach { e ->
+                if (e.seconds > 0L) {
+                    e.genres.forEach { genre ->
+                        out[genre] = (out[genre] ?: 0L) + e.seconds
+                    }
+                }
+            }
+            d = d.plusDays(1)
+        }
+        out.entries
+            .filter { it.value > 0L }
+            .sortedWith(compareByDescending<Map.Entry<String, Long>> { it.value }.thenBy { it.key })
+            .associateTo(LinkedHashMap()) { it.key to it.value }
+    }
+
+    /**
      * 某天 24 小时分布：hour(0~23) -> (剧种 storedValue -> 秒数)。供「每天」24 小时堆叠柱。
      * 只返回有数据的小时桶（空桶由 UI 补 0）。
      */
@@ -482,6 +528,26 @@ class WatchTimeStore(context: Context) {
         var days: Int = 0,
         val hours: HashMap<Int, Long> = HashMap(),
     )
+
+    /**
+     * 清空全部观看统计：删除按天账本、会话流水与正在累积的当前会话片段。
+     * 仅作用于观看统计，观看历史、收藏与播放偏好均不受影响。
+     * 若清空时正在播放，当前会话从清空时刻重新起算，之后新产生的时长照常统计。
+     */
+    fun clear() {
+        synchronized(lock) {
+            load()
+            days.clear()
+            sessions.clear()
+            if (activeSessionStartAt > 0L) {
+                activeSessionStartAt = System.currentTimeMillis()
+                activeSessionSeconds = 0L
+            }
+            // 直接移除两个 key，避免留下空 JSON 壳；apply 立即更新内存并异步落盘。
+            prefs.edit().remove(KEY).remove(SESSIONS_KEY).apply()
+            lastSaveRealtime = SystemClock.elapsedRealtime()
+        }
+    }
 
     /** 清理保留期之前的账本，避免无限膨胀。启动时调用一次。 */
     fun prune(retentionDays: Int = RETENTION_DAYS, now: LocalDate = LocalDate.now(zone)) {
@@ -533,6 +599,28 @@ class WatchTimeStore(context: Context) {
     companion object {
         /** 账本保留天数：超过该窗口的按天记录与会话流水会被 [prune] 清掉。 */
         const val RETENTION_DAYS = 90
+        /** 每部剧最多保留的题材快照数量，防止异常长 tags 撑大账本与同步包。 */
+        const val MAX_GENRES = 5
+
+        /** 解析/清洗题材快照：去空白、去重、截断到 [MAX_GENRES]；供落盘、同步合并共用。 */
+        internal fun sanitizeGenres(raw: Collection<String>): List<String> {
+            val out = ArrayList<String>(MAX_GENRES)
+            raw.forEach { item ->
+                val g = item.trim()
+                if (g.isNotEmpty() && out.size < MAX_GENRES && g !in out) out += g
+            }
+            return out
+        }
+
+        private fun parseGenres(arr: org.json.JSONArray?): List<String> {
+            if (arr == null || arr.length() == 0) return emptyList()
+            val raw = ArrayList<String>(arr.length())
+            for (i in 0 until arr.length()) {
+                val g = arr.optString(i).trim()
+                if (g.isNotEmpty()) raw += g
+            }
+            return sanitizeGenres(raw)
+        }
 
         private const val KEY = "watchTime-v1"
         /** 会话流水独立 key，与按天聚合的 [KEY] 分开，互不干扰。 */

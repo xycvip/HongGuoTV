@@ -38,6 +38,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -61,6 +62,7 @@ import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.temporal.TemporalAdjusters
+import kotlin.math.roundToInt
 
 /**
  * 手机端「观看统计」页：仿 iOS 屏幕使用时间。
@@ -72,7 +74,8 @@ import java.time.temporal.TemporalAdjusters
  *  - 统计详情卡：剧种筛选（全部/真人剧/漫剧/AI剧）+ 每部剧（封面 + 剧名 + 时长 + 箭头）。
  *
  *  柱状图按模式切换（对齐 iOS）：
- *  - 每天：24 小时分布，一根柱一小时，X 轴 0:00/6:00/12:00/18:00/24:00 均匀铺开，
+ *  - 每天：24 小时分布，一根柱一小时，X 轴标 0时/6时/12时/18时/24时（整点时刻，落在槽边界，
+ *    首尾贴左右缘，参考 iOS 健康按小时图），
  *    可水平滑动看近 7 天，非今天时右上「显示今天」；Y 轴固定 0/15/30/45/60 分钟；
  *  - 每周：本周 7 天，一根柱一天（周一~周日），Y 轴按峰值在 4/8/12/16/24 小时档位自适应；
  *  - 每月：账本保留窗口（90 天）覆盖的自然月，一根柱一月，Y 轴按峰值在 80/160/360/480/720 小时档位自适应。
@@ -895,9 +898,11 @@ private fun SeriesTimeRow(entry: WatchTimeStore.SeriesTime, index: Int, onClick:
 /**
  * 堆叠柱状图：每根柱按剧种从下到上堆叠（真人/漫剧/AI）。
  *  - 上方 4 条刻度虚线（顶 / 1/4 / 1/2 / 3/4）横贯整个绘图区，**叠在柱子之上**；
- *  - 最底部不再画长虚线，改为在每个显示时间对应柱子的正下方各画一条短横线；
+ *  - 0 基线不画长线；在每个显示时间对应柱子的正下方、柱底与时间标签之间的间隙里
+ *    各画一条短横线（不超过柱宽），不压在柱身上；
  *  - [yLabels] 是固定的 5 档刻度文本（从大到小），紧贴柱子右侧、左对齐；
- *  - [xLabels] 独立成行、均匀铺开（SpaceBetween），位置保持不变；
+ *  - [xLabels] 独立成行，与短横线共用同一套刻度坐标：日图是整点时刻（0时/6时/12时/18时/24时，
+ *    落在槽边界，首尾贴左右缘），周/月是格子中心；
  *  - [dense]=true 时柱子很细（24 小时），间距收窄。
  */
 @Composable
@@ -909,6 +914,7 @@ private fun StackedBarChart(
     dense: Boolean,
 ) {
     if (bars.isEmpty()) return
+    val dayMode = bars.size == 24 && xLabels.size == DAY_X_LABEL_HOURS.size
     val chartH = 168.dp
     val axisW = 52.dp
     val topPad = 6.dp
@@ -924,9 +930,12 @@ private fun StackedBarChart(
         Box(Modifier.weight(1f).fillMaxHeight()) {
             // ── 柱子层（先画，在下）─────────────────────────────────────
             Row(
+                // 与虚线层/五档刻度共用同一绘图区高度 plotH：顶部仅内缩 topPad，
+                // 柱底正好落在最底刻度线（0 基线）上。之前写成 height(plotH - topPad) 再
+                // padding(top = topPad)，把 topPad 扣了两次，柱底比 0 线高 6dp、峰值柱也顶不到顶线。
                 Modifier
                     .fillMaxWidth()
-                    .height(plotH - topPad)
+                    .height(plotH)
                     .align(Alignment.TopCenter)
                     .padding(top = topPad),
                 horizontalArrangement = Arrangement.spacedBy(barGap),
@@ -960,7 +969,9 @@ private fun StackedBarChart(
                     }
                 }
             }
-            // ── 虚线层（后画，在上）：上 4 条横贯绘图区，最底一条改为刻度短横线 ──
+            // ── 虚线层（后画，在上）：上 4 条横贯绘图区，0 基线不再画长虚线 ──
+            // 短横线移到柱区下方、时间标签上方的间隙里（见下方 X 轴 Layout 的 drawBehind），
+            // 不再压在 0 基线上与柱子底部重叠（此前短横线画在柱底 y 处，会横穿柱身）。
             Column(
                 Modifier.fillMaxWidth().height(plotH).padding(top = topPad),
                 verticalArrangement = Arrangement.SpaceBetween,
@@ -968,19 +979,8 @@ private fun StackedBarChart(
                 ticks.forEachIndexed { index, _ ->
                     Box(
                         Modifier.fillMaxWidth().height(1.dp).drawBehind {
-                            if (index == ticks.lastIndex) {
-                                val gapPx = barGap.toPx()
-                                val half = 5.dp.toPx()
-                                val y = size.height / 2
-                                xAxisAnchors(bars.size, xLabels.size, size.width, gapPx).forEach { ax ->
-                                    drawLine(
-                                        color = dashColor,
-                                        start = Offset((ax - half).coerceAtLeast(0f), y),
-                                        end = Offset((ax + half).coerceAtMost(size.width), y),
-                                        strokeWidth = 1.dp.toPx(),
-                                    )
-                                }
-                            } else {
+                            if (index != ticks.lastIndex) {
+                                // 第 5 个刻度（0 基线）只占位，保持 4 条虚线与五档刻度对齐。
                                 drawLine(
                                     color = dashColor,
                                     start = Offset(0f, size.height / 2),
@@ -993,17 +993,53 @@ private fun StackedBarChart(
                     )
                 }
             }
-            // ── X 轴时间标签：保持原有独立成行、均匀铺开位置不变 ─────────
-            Row(
-                Modifier
+            // ── X 轴：刻度短横线 + 时间标签（共用同一套刻度坐标）────────────
+            Layout(
+                content = {
+                    xLabels.forEach { label ->
+                        Text(label, fontSize = 10.sp, color = MobileColors.Muted, maxLines = 1)
+                    }
+                },
+                modifier = Modifier
                     .fillMaxWidth()
                     .height(bottomPad)
-                    .align(Alignment.BottomCenter),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.Top,
-            ) {
-                xLabels.forEach { label ->
-                    Text(label, fontSize = 10.sp, color = MobileColors.Muted, maxLines = 1)
+                    .align(Alignment.BottomCenter)
+                    .drawBehind {
+                        // 短横线位于柱底（y=0 即柱区下沿）与时间标签之间的间隙里，不穿柱子。
+                        val gapPx = barGap.toPx()
+                        val barW = ((size.width - gapPx * (bars.size - 1).coerceAtLeast(0)) /
+                            bars.size.coerceAtLeast(1)).coerceAtLeast(1f)
+                        val half = minOf(5.dp.toPx(), barW / 2f)
+                        val y = 4.dp.toPx()
+                        xAxisAnchors(bars.size, xLabels.size, size.width, gapPx).forEach { ax ->
+                            drawLine(
+                                color = dashColor,
+                                start = Offset((ax - half).coerceAtLeast(0f), y),
+                                end = Offset((ax + half).coerceAtMost(size.width), y),
+                                strokeWidth = 1.dp.toPx(),
+                            )
+                        }
+                    },
+            ) { measurables, constraints ->
+                val placeables = measurables.map {
+                    it.measure(constraints.copy(minWidth = 0, minHeight = 0))
+                }
+                val width = constraints.maxWidth
+                val anchors = xAxisAnchors(bars.size, xLabels.size, width.toFloat(), barGap.toPx())
+                layout(width, constraints.maxHeight) {
+                    placeables.forEachIndexed { index, placeable ->
+                        val anchor = anchors.getOrNull(index)
+                            ?: (width * (index + 0.5f) / placeables.size.coerceAtLeast(1))
+                        // 日图：0时/24时 贴左右缘（不溢出、不裁切），6/12/18时 居中对齐各自槽边界；
+                        // 周/月：标签居中对齐柱中心。文字贴底放置，上方留出短横线与柱底的间隙。
+                        val edge = when {
+                            dayMode && index == 0 -> XAxisLabelEdge.LEFT
+                            dayMode && index == placeables.lastIndex -> XAxisLabelEdge.RIGHT
+                            else -> XAxisLabelEdge.CENTER
+                        }
+                        val y = (constraints.maxHeight - placeable.height).coerceAtLeast(0)
+                        placeable.place(xAxisLabelLeft(anchor, placeable.width, edge), y)
+                    }
                 }
             }
         }
@@ -1020,20 +1056,49 @@ private fun StackedBarChart(
     }
 }
 
+private val DAY_X_LABEL_HOURS = listOf(0, 6, 12, 18, 24)
+private val DAY_X_LABELS = DAY_X_LABEL_HOURS.map { "${it}时" }
+
 /**
- * 底部刻度短横线的锚点（px），与柱子层共用 barGap/barWidth 几何：
- * 每个显示的时间/标签对应到所属柱子的正下方中心（每天 0/6/12/18 点 → 第 0/6/12/18 柱，
- * 24:00 → 最后一根柱；每周 7 天、每月各月 → 每根柱）。
+ * X 轴标签对齐方式：日图首尾刻度贴绘图区边缘，其余刻度/周月标签居中。
  */
-private fun xAxisAnchors(barCount: Int, labelCount: Int, widthPx: Float, gapPx: Float): List<Float> {
+internal enum class XAxisLabelEdge { CENTER, LEFT, RIGHT }
+
+/**
+ * X 轴标签左上角坐标。
+ *  - [XAxisLabelEdge.CENTER]：标签宽度中心落在 [anchorPx] 上；
+ *  - [XAxisLabelEdge.LEFT]：标签左缘贴在 [anchorPx] 上（日图 0时 贴左缘，不溢出）；
+ *  - [XAxisLabelEdge.RIGHT]：标签右缘贴在 [anchorPx] 上（日图 24时 贴右缘，不溢出）。
+ */
+internal fun xAxisLabelLeft(
+    anchorPx: Float,
+    labelWidthPx: Int,
+    edge: XAxisLabelEdge = XAxisLabelEdge.CENTER,
+): Int = when (edge) {
+    XAxisLabelEdge.LEFT -> anchorPx.roundToInt()
+    XAxisLabelEdge.RIGHT -> (anchorPx - labelWidthPx).roundToInt()
+    XAxisLabelEdge.CENTER -> (anchorPx - labelWidthPx / 2f).roundToInt()
+}
+
+/**
+ * 底部刻度短横线与 X 轴标签共用的锚点（px）：
+ *  - 每日 24 小时图：刻度是「整点时刻」，落在 0..24 的槽边界（0时 贴左缘、24时 贴右缘、
+ *    6/12/18时 落在对应柱缝），与 iOS 健康按小时图一致；
+ *  - 每周 7 天、每月各月：标签是格子名字，锚在每根柱子的正下方中心。
+ */
+internal fun xAxisAnchors(barCount: Int, labelCount: Int, widthPx: Float, gapPx: Float): List<Float> {
     if (barCount <= 0 || labelCount <= 0) return emptyList()
+    if (barCount == 24 && labelCount == DAY_X_LABEL_HOURS.size) {
+        return DAY_X_LABEL_HOURS.map { hour -> widthPx * hour / 24f }
+    }
     val barW = (widthPx - gapPx * (barCount - 1)) / barCount
-    val barIndices = if (labelCount == barCount) {
-        (0 until barCount).toList()
-    } else {
-        val step = barCount / (labelCount - 1)
-        (0 until labelCount).map { i ->
-            if (i == labelCount - 1) barCount - 1 else (i * step).coerceAtMost(barCount - 1)
+    val barIndices = when {
+        labelCount == barCount -> (0 until barCount).toList()
+        else -> {
+            val step = barCount / (labelCount - 1).coerceAtLeast(1)
+            (0 until labelCount).map { i ->
+                if (i == labelCount - 1) barCount - 1 else (i * step).coerceAtMost(barCount - 1)
+            }
         }
     }
     return barIndices.map { idx -> idx * (barW + gapPx) + barW / 2f }
@@ -1111,8 +1176,8 @@ private fun buildSnapshot(
             // 每天：24 小时柱状图。大数字 = 当日总时长（iOS「今天」口径）。
             val hourMap = store.dayHourTypeTotals(day)
             bars = (0..23).map { h -> Bar(hourMap[h] ?: emptyMap(), isCurrent = false) }
-            // X 轴时间：0:00 / 6:00 / 12:00 / 18:00 / 24:00（图表内均匀铺开）。
-            xLabels = listOf("0:00", "6:00", "12:00", "18:00", "24:00")
+            // X 轴时间：0时/6时/12时/18时/24时 五个整点刻度，落在槽边界（首尾贴左右缘）。
+            xLabels = DAY_X_LABELS
             yLabels = listOf("1小时", "45分钟", "30分钟", "15分钟", "0分钟")
             dense = true
             chartMax = 3600L // 每小时物理上限 60 分钟

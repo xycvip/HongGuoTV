@@ -56,6 +56,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hongguotv.core.Creator
+import com.hongguotv.core.DanmakuEmoji
 import com.hongguotv.core.Review
 import com.hongguotv.core.Series
 import com.hongguotv.nativeapp.ui.data.CreatorState
@@ -289,7 +290,7 @@ private fun ReviewRow(review: Review) {
                 }
             }
             Spacer(Modifier.height(5.dp))
-            Text(review.text, color = MobileColors.InkSoft, fontSize = 13.sp, lineHeight = 19.sp, maxLines = 4, overflow = TextOverflow.Ellipsis)
+            Text(DanmakuEmoji.display(review.text), color = MobileColors.InkSoft, fontSize = 13.sp, lineHeight = 19.sp, maxLines = 4, overflow = TextOverflow.Ellipsis)
             val stats = buildList {
                 if (review.diggCount > 0) add("${review.diggCount} 赞")
                 if (review.replyCount > 0) add("${review.replyCount} 回复")

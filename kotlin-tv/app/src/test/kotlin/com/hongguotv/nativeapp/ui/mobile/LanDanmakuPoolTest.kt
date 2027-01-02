@@ -66,4 +66,39 @@ class LanDanmakuPoolTest {
             lanCommentCandidates(comments, exclude = setOf("笑死，这段太绝了")).map { it.text },
         )
     }
+
+    @Test
+    fun commentCandidatesExpandPlatformEmojiCodesLikeTvDanmaku() {
+        // 评论原文带平台表情码时，候选区与发送文本都与电视端弹幕一样展开成 Unicode emoji。
+        val comments = listOf(
+            CommentFocusItem("[爱慕]这眼神谁顶得住[捂脸]", 320),
+            CommentFocusItem("[不存在的表情]保持原样", 80),
+            CommentFocusItem("[doge]作者懂我", 60),
+        )
+        val picked = lanCommentCandidates(comments)
+        assertEquals(
+            listOf("😍这眼神谁顶得住🤦", "[不存在的表情]保持原样", "🐶作者懂我"),
+            picked.map { it.text },
+        )
+        // 排除同时接受原始码与已展开文本，避免同一评论换了个写法又冒出来。
+        assertEquals(
+            listOf("[不存在的表情]保持原样", "🐶作者懂我"),
+            lanCommentCandidates(comments, exclude = setOf("[爱慕]这眼神谁顶得住[捂脸]")).map { it.text },
+        )
+        assertEquals(
+            listOf("[不存在的表情]保持原样", "🐶作者懂我"),
+            lanCommentCandidates(comments, exclude = setOf("😍这眼神谁顶得住🤦")).map { it.text },
+        )
+        // 原始码与已展开 emoji 写法不同但展示一致：按展示文本去重，只保留点赞更高的一条。
+        assertEquals(
+            listOf("😍哈哈哈", "正常评论"),
+            lanCommentCandidates(
+                listOf(
+                    CommentFocusItem("[爱慕]哈哈哈", 120),
+                    CommentFocusItem("😍哈哈哈", 90),
+                    CommentFocusItem("正常评论", 10),
+                ),
+            ).map { it.text },
+        )
+    }
 }

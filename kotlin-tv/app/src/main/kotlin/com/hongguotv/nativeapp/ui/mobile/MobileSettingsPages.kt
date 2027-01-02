@@ -1171,7 +1171,7 @@ internal fun StorageSettingsPage(
     var confirmReset by remember { mutableStateOf(false) }
     var confirmWipe by remember { mutableStateOf(false) }
     var confirmClearHistory by remember { mutableStateOf(false) }
-    var confirmClearSearch by remember { mutableStateOf(false) }
+    var confirmClearWatchStats by remember { mutableStateOf(false) }
     var confirmResetDevice by remember { mutableStateOf(false) }
     var confirmResetRotation by remember { mutableStateOf(false) }
     var showRotation by remember { mutableStateOf(false) }
@@ -1429,9 +1429,9 @@ internal fun StorageSettingsPage(
             )
             RowDivider()
             SettingsActionRow(
-                title = "清空搜索历史",
-                subtitle = "只清除本机保存的搜索词",
-                onClick = { confirmClearSearch = true },
+                title = "清空观看统计",
+                subtitle = "删除本机全部观看时长、时段分布与播放流水统计，观看历史与收藏不受影响",
+                onClick = { confirmClearWatchStats = true },
             )
             RowDivider()
             SettingsActionRow(
@@ -1511,16 +1511,17 @@ internal fun StorageSettingsPage(
             onDismiss = { confirmClearHistory = false },
         )
     }
-    if (confirmClearSearch) {
+    if (confirmClearWatchStats) {
         SettingsConfirmDialog(
-            title = "清空搜索历史",
-            message = "清除本机保存的全部搜索词？",
+            title = "清空观看统计",
+            message = "将清除本机保存的全部观看时长、时段分布与播放流水统计，观看历史、收藏与播放进度不受影响。此操作不可恢复。",
             confirmText = "确认清空",
+            danger = true,
             onConfirm = {
-                confirmClearSearch = false
-                vm.clearSearchHistory()
+                confirmClearWatchStats = false
+                vm.clearWatchStats()
             },
-            onDismiss = { confirmClearSearch = false },
+            onDismiss = { confirmClearWatchStats = false },
         )
     }
     if (confirmResetDevice) {

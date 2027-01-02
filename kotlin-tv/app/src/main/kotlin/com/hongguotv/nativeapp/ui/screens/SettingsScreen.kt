@@ -2186,11 +2186,11 @@ private fun androidx.compose.foundation.lazy.LazyListScope.dataPanel(
     }
     item {
         SettingRow(
-            title = "清空搜索历史",
-            description = "只清除本机保存的搜索词",
+            title = "清空观看统计",
+            description = "本机观看时长与时段分布将被删除，观看历史与收藏保留",
             value = "清空",
             onClick = {
-                onConfirm(ConfirmRequest("清空搜索历史", "清除本机保存的全部搜索词？") { vm.clearSearchHistory() })
+                onConfirm(ConfirmRequest("清空观看统计", "将清除本机保存的全部观看时长、时段分布与播放流水统计，观看历史、收藏与播放进度不受影响。此操作不可恢复，确定清空？") { vm.clearWatchStats() })
             },
         )
     }

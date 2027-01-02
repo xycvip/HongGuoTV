@@ -3875,6 +3875,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         if (inner.length() > 0) hoursObj.put(day, inner)
                     }
                     put("watchHours", hoursObj)
+                    // 题材快照随账本一起同步：接收端仅在秒数更新或本地缺题材时合并，缺省视为无。
+                    val genresObj = JSONObject()
+                    snapshot.genres.forEach { (day, bySeries) ->
+                        val inner = JSONObject()
+                        bySeries.forEach { (sid, list) ->
+                            if (list.isEmpty()) return@forEach
+                            inner.put(sid, JSONArray(list))
+                        }
+                        if (inner.length() > 0) genresObj.put(day, inner)
+                    }
+                    put("watchGenres", genresObj)
                     put("watchSessions", JSONArray(snapshot.sessions.map { r ->
                         JSONObject().put("id", r.seriesId).put("t", r.title).put("ty", r.type)
                             .put("sa", r.startAt).put("ea", r.endAt).put("s", r.seconds)
@@ -3920,6 +3931,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 val remoteDays = HashMap<String, Map<String, Long>>()
                 val remoteHours = HashMap<String, Map<String, Map<Int, Long>>>()
+                val remoteGenres = HashMap<String, Map<String, List<String>>>()
                 val remoteTitles = HashMap<String, Triple<String, String, String>>()
                 val remoteSessions = ArrayList<com.hongguotv.core.LanModels.SyncMerge.SessionRow>()
                 // 开关关闭时连对端发来的统计也忽略，避免旧端或已开启的对端改写本机统计。
@@ -3948,6 +3960,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                                 }
                             }
                             if (bySeries.isNotEmpty()) remoteHours[day] = bySeries
+                        }
+                    }
+                    data.optJSONObject("watchGenres")?.let { root ->
+                        root.keys().forEach { day ->
+                            val bySeries = HashMap<String, List<String>>()
+                            root.optJSONObject(day)?.let { inner ->
+                                inner.keys().forEach { sid ->
+                                    val arr = inner.optJSONArray(sid) ?: return@forEach
+                                    val list = ArrayList<String>(arr.length())
+                                    for (i in 0 until arr.length()) {
+                                        val g = arr.optString(i).trim()
+                                        if (g.isNotEmpty()) list += g
+                                    }
+                                    if (list.isNotEmpty()) bySeries[sid] = list
+                                }
+                            }
+                            if (bySeries.isNotEmpty()) remoteGenres[day] = bySeries
                         }
                     }
                     data.optJSONObject("titles")?.let { root ->
@@ -4002,7 +4031,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         )
                     } else false
                     watchChanged = if (syncWatchStats) {
-                        library.watchTime.mergeRemote(remoteDays, remoteSessions, remoteTitles, remoteHours)
+                        library.watchTime.mergeRemote(remoteDays, remoteSessions, remoteTitles, remoteHours, remoteGenres)
                     } else false
                     if (favChanged || histChanged || resChanged || epChanged) {
                         refreshLibraryState()
@@ -8046,6 +8075,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         library.clearSearches()
         _state.update { it.copy(search = it.search.copy(history = emptyList())) }
         toast("搜索历史已清空")
+    }
+
+    /** 清空观看统计（按天时长、时段分布与会话流水），不影响观看历史、收藏与播放进度。 */
+    fun clearWatchStats() {
+        library.watchTime.clear()
+        toast("观看统计已清空")
     }
 
     fun removeSearchHistory(query: String) {

@@ -55,6 +55,37 @@ class LanSyncChunkerTest {
         assertEquals("s-199", merged.getJSONArray("watchSessions").getJSONObject(1999).getString("id"))
     }
 
+    @Test fun watchGenresSurvivesChunking() {
+        val days = JSONObject()
+        val genres = JSONObject()
+        repeat(30) { d ->
+            val day = "2026-12-${(d % 28 + 1).toString().padStart(2, '0')}"
+            val bySeries = JSONObject()
+            val bySeriesGenres = JSONObject()
+            repeat(20) { s ->
+                bySeries.put("s-$s", 3600L + d * 100 + s)
+                bySeriesGenres.put(
+                    "s-$s",
+                    JSONArray().put("都市").put("逆袭").put("甜宠").put("古装").put("重生"),
+                )
+            }
+            days.put(day, bySeries)
+            genres.put(day, bySeriesGenres)
+        }
+        val payload = JSONObject().put("watchDays", days).put("watchGenres", genres)
+        val parts = LanSyncChunker.split(payload, 32 * 1024)
+        assertTrue("watchGenres 应参与分包，而不是整块塞进最后一片", parts.size > 1)
+        val merged = LanSyncChunker.merge(parts)
+        val mergedGenres = merged.getJSONObject("watchGenres")
+        assertEquals(genres.length(), mergedGenres.length())
+        assertEquals(
+            listOf("都市", "逆袭", "甜宠", "古装", "重生"),
+            mergedGenres.getJSONObject("2026-12-02").getJSONArray("s-19").let { arr ->
+                (0 until arr.length()).map { arr.getString(it) }
+            },
+        )
+    }
+
     @Test fun smallPayloadIsSingleChunk() {
         val payload = JSONObject().put("favorites", JSONArray().put(JSONObject().put("id", "a")))
         val parts = LanSyncChunker.split(payload)

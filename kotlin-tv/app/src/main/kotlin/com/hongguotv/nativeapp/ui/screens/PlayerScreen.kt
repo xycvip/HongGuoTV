@@ -3675,7 +3675,11 @@ internal fun PlayerSeasonRow(
  *  - 当前季：红色实底白字；
  *  - 待上线季（reservable，含无官方凭证的本机预约）：暖橙底，显示「立即预约 / 取消预约」，点击走预约链路；
  *  - 其它可播季：暗底，点击切季。
- * 聚焦统一红色描边 + 微抬，与集格子焦点语言一致。
+ * 聚焦反馈只用底色 + 描边（红底 + 白色粗描边），不做任何位置位移。
+ * 原因：聚焦位移会改变该节点的布局矩形，而 Compose 二维焦点搜索用的是未裁剪的
+ * 布局矩形——聚焦季签上移 2dp 后矩形顶边更靠上、底边更靠上，同排右侧季签恰好
+ * 满足 Down 候选条件，会被误判成「下方」的最近候选，导致按下键在季签之间左右
+ * 横跳、永远下不到区间条与集网格。
  */
 @Composable
 private fun SeasonChip(
@@ -3702,7 +3706,6 @@ private fun SeasonChip(
     Box(
         Modifier
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
-            .offset(y = if (focused) -d(2) else d(0))
             .clip(shape)
             .background(
                 when {
@@ -3715,9 +3718,9 @@ private fun SeasonChip(
                 shape,
             )
             .border(
-                d(1.2f),
+                if (focused) d(2f) else d(1.2f),
                 when {
-                    focused -> Rouge.Bright
+                    focused -> Color.White
                     isCurrent -> Rouge.Bright
                     reservable -> warmBg.copy(0.7f)
                     entry.upcoming -> warmBg.copy(0.35f)
@@ -3751,10 +3754,11 @@ private fun SeasonChip(
  *  - 当前播放：鎏金渐变底 + 金色描边，最醒目；
  *  - 已看：普通底 + 底部红色进度下划线（不整格染色）；
  *  - 未看：普通底。
- * 焦点另算一层：加粗红色描边 + 微抬，覆盖三态，保证红色焦点框在任何状态下都清晰可见。
+ * 焦点另算一层：加粗红色描边 + 红底，覆盖三态，保证红色焦点框在任何状态下都清晰可见。
+ * 不做位置位移：与季签同理，聚焦位移会让同排右侧格子被误判为「下方」候选。
  */
 @Composable
-private fun EpisodeButton(
+internal fun EpisodeButton(
     index: Int,
     active: Boolean,
     onClick: () -> Unit,
@@ -3779,7 +3783,6 @@ private fun EpisodeButton(
             // 铺满自适应列宽：这是「集数框适配面板宽度」的关键，之前缺这句导致按内容宽度收缩。
             .fillMaxWidth()
             .height(d(46))
-            .offset(y = if (focused) -d(2) else d(0))
             .clip(RoundedCornerShape(corner))
             // Brush 与 Color 是两个不同的重载，必须在各自分支里调用，不能塞进同一个 when。
             // 焦点态统一用红底（含 active 集），保证红色焦点框不被金色播放态吃掉。
@@ -3793,7 +3796,7 @@ private fun EpisodeButton(
                 },
             )
             .border(
-                d(1.2f),
+                if (focused) d(1.8f) else d(1.2f),
                 when {
                     focused -> Rouge.Bright
                     active -> Gold.Bright

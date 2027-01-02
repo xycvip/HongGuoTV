@@ -263,6 +263,12 @@ fun TvButton(
     upFocus: FocusRequester? = null,
     enabled: Boolean = true,
     /**
+     * 禁用时仍保留焦点能力：用于「点击结果可能把自己切换为不可用」的按钮（如统计页日期切换）。
+     * 默认 false：禁用即退出焦点序列。若开启，按钮在 enabled=false 时仍可获焦并被方向键选中，
+     * 只是点击回调被拦截、文字按禁用态变淡，避免点击触达边界后当前焦点随节点失去焦点能力而丢失。
+     */
+    keepFocusWhenDisabled: Boolean = false,
+    /**
      * 主播放按钮的强调态：获焦时叠加一圈金色跑马灯边框 + 金色描边/光晕，
      * 让「这是播放入口」一眼可辨。仅用于 Hero 的「立即播放」与详情页的「播放本集」；
      * 其它按钮（收藏、详情等）保留原有焦点语言，不受影响。
@@ -284,7 +290,9 @@ fun TvButton(
     val heroStrokePx = with(LocalDensity.current) { d(2.4f).toPx() }
     val scale by animateFloatAsState(
         when {
-            pressed -> 0.97f
+            // 禁用但保留焦点的按钮（keepFocusWhenDisabled）按确认会被拦截回调，
+            // 不应给出「按下去了」的缩放反馈。
+            pressed && enabled -> 0.97f
             focused && heroEmphasis -> 1.075f
             focused -> 1.055f
             else -> 1f
@@ -342,8 +350,10 @@ fun TvButton(
             .combinedClickable(
                 interactionSource = interaction,
                 indication = null,
-                enabled = enabled,
-                onClick = onClick,
+                // enabled=false 且 keepFocusWhenDisabled 时仍保持 clickable 节点可聚焦，
+                // 但内部拦截点击：焦点不会因按钮变禁用而丢失，禁用语义仍由 enabled 控制视觉与回调。
+                enabled = enabled || keepFocusWhenDisabled,
+                onClick = { if (enabled) onClick() },
             )
             .padding(horizontal = d(26), vertical = d(13)),
         verticalAlignment = Alignment.CenterVertically,

@@ -11,6 +11,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,6 +57,7 @@ import com.hongguotv.nativeapp.ui.screens.CollectionScreen
 import com.hongguotv.nativeapp.ui.screens.DetailScreen
 import com.hongguotv.nativeapp.ui.screens.HomeScreen
 import com.hongguotv.nativeapp.ui.screens.LibraryScreen
+import com.hongguotv.nativeapp.ui.screens.LibraryScreenState
 import com.hongguotv.nativeapp.ui.screens.NewDramaScreen
 import com.hongguotv.nativeapp.ui.screens.LibraryTab
 import com.hongguotv.nativeapp.ui.screens.PlayerScreen
@@ -65,6 +67,8 @@ import com.hongguotv.nativeapp.ui.screens.SearchScreen
 import com.hongguotv.nativeapp.ui.screens.SettingsScreen
 import com.hongguotv.nativeapp.ui.screens.TheaterScreen
 import com.hongguotv.nativeapp.ui.screens.WatchStatsScreen
+import com.hongguotv.nativeapp.ui.screens.rememberLibraryScreenState
+import com.hongguotv.nativeapp.ui.screens.rememberWatchStatsUiState
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -462,13 +466,30 @@ fun HongguoApp(vm: AppViewModel) {
     var pendingSeasonFocus by remember { mutableStateOf<String?>(null) }
     // 观看统计以「追剧页之上的覆盖层」呈现：不切路由、不销毁 LibraryScreen，
     // 关闭后原分区/筛选/滚动位置与入口焦点都还在。
+    // 两个状态持有者提升到本层：统计页临时进入作品详情/播放再返回时也不会丢失浏览上下文。
+    val libraryScreenState = rememberLibraryScreenState()
+    val watchStatsState = rememberWatchStatsUiState()
     var watchStatsOpen by remember { mutableStateOf(false) }
+    var watchStatsRefreshKey by remember { mutableIntStateOf(0) }
     LaunchedEffect(route, tab) {
-        if (route != Route.Main || tab != Tab.LIBRARY) watchStatsOpen = false
+        // 统计页打开作品详情/播放时保留统计状态，从详情返回 Main 仍回到统计页；
+        // 离开追剧 Tab 或其他无关路由时才关闭。
+        val leaveStats = tab != Tab.LIBRARY ||
+            (route != Route.Main && route !is Route.Detail && route !is Route.Player)
+        if (leaveStats) {
+            watchStatsOpen = false
+        } else if (route == Route.Main && watchStatsOpen) {
+            // 从详情返回统计页时重新聚合一次，确保账本是最新值。
+            watchStatsRefreshKey++
+        }
     }
     LaunchedEffect(tab, route, state.booted) {
-        // 从导航项按下进内容时由 pendingContent 接管光标，不在成功进入后拉回导航栏。
-        if (route == Route.Main && state.booted && pendingContent == null) pendingFocus = tab
+        // 从导航项按下进内容时由 pendingContent 接管光标，不在成功进入后拉回导航栏；
+        // 返回 Main 且统计覆盖层还开着时，由统计页自己恢复焦点，不再把光标拉回导航栏。
+        val statsCovering = tab == Tab.LIBRARY && watchStatsOpen
+        if (route == Route.Main && state.booted && pendingContent == null && !statsCovering) {
+            pendingFocus = tab
+        }
     }
     LaunchedEffect(pendingFocus, route, state.booted) {
         val target = pendingFocus ?: return@LaunchedEffect
@@ -647,7 +668,14 @@ fun HongguoApp(vm: AppViewModel) {
                         upFocus = tabAnchors[tab].takeIf { topBarAnchored },
                         contentReturnTick = contentReturnTick,
                         watchStatsOpen = watchStatsOpen,
-                        onOpenWatchStats = { watchStatsOpen = true },
+                        onOpenWatchStats = {
+                            pendingFocus = null
+                            pendingContent = null
+                            watchStatsState.resetForOpen()
+                            watchStatsRefreshKey++
+                            watchStatsOpen = true
+                        },
+                        libraryScreenState = libraryScreenState,
                     )
                     TopBar(
                         current = tab,
@@ -686,8 +714,10 @@ fun HongguoApp(vm: AppViewModel) {
                         WatchStatsScreen(
                             store = vm.library.watchTime,
                             onBack = { watchStatsOpen = false },
+                            refreshKey = watchStatsRefreshKey,
+                            state = watchStatsState,
                             onOpenSeries = { series ->
-                                watchStatsOpen = false
+                                // 保留统计页状态：详情返回后仍回到统计页并恢复原焦点/滚动位置。
                                 val seed = vm.detailSeed(series.id, series)
                                 vm.openDetail(seed)
                                 route = Route.Detail(seed.id, seed)
@@ -1071,6 +1101,7 @@ private fun MainTabContent(
     contentReturnTick: Int = 0,
     watchStatsOpen: Boolean = false,
     onOpenWatchStats: () -> Unit = {},
+    libraryScreenState: LibraryScreenState = rememberLibraryScreenState(),
 ) {
     val favoriteIds = remember(state.library.version) { state.library.favorites.map { it.id }.toSet() }
     val progressById = remember(state.library.version) { state.library.history.associateBy { it.series.id } }
@@ -1226,6 +1257,7 @@ private fun MainTabContent(
             returnToTopTick = contentReturnTick,
             onOpenWatchStats = onOpenWatchStats,
             watchStatsOpen = watchStatsOpen,
+            screenState = libraryScreenState,
         )
 
         Tab.SETTINGS -> if (snapshot != null) {

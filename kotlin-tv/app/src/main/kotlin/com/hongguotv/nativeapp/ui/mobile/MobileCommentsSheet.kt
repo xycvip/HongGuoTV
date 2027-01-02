@@ -61,6 +61,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.hongguotv.core.DanmakuEmoji
 import com.hongguotv.core.OfficialComment
 import com.hongguotv.core.Series
 import com.hongguotv.nativeapp.CrashReporter
@@ -1075,7 +1076,9 @@ private fun CommentRow(
                 }
             }
             Text(
-                comment.text,
+                // 评论原文里的平台表情码（如 "[爱慕]"）展开成 Unicode emoji 后展示，
+                // 与播放页弹幕 / 电视端评论焦点弹幕共用同一份 DanmakuEmoji 映射。
+                DanmakuEmoji.display(comment.text),
                 color = MobileColors.Ink,
                 fontSize = 13.5.sp,
                 lineHeight = 20.sp,
@@ -1310,7 +1313,7 @@ private fun ReplyRow(
                 )
             }
             Text(
-                reply.text,
+                DanmakuEmoji.display(reply.text),
                 color = MobileColors.Ink,
                 fontSize = 12.5.sp,
                 lineHeight = 18.sp,

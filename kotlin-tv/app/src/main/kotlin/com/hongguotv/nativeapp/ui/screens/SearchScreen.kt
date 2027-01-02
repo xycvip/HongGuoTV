@@ -67,6 +67,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -79,9 +80,10 @@ import com.hongguotv.nativeapp.ui.components.PosterCard
 import com.hongguotv.nativeapp.ui.components.RoundIconButton
 import com.hongguotv.nativeapp.ui.components.SelectChip
 import com.hongguotv.nativeapp.ui.components.TvButton
-import com.hongguotv.nativeapp.ui.components.tryRequestFocus
 import com.hongguotv.nativeapp.ui.components.genreLabel
 import com.hongguotv.nativeapp.ui.components.posterCategoryLabel
+import com.hongguotv.nativeapp.ui.components.requestFocusWithRetry
+import com.hongguotv.nativeapp.ui.components.tryRequestFocus
 import com.hongguotv.nativeapp.ui.data.SearchState
 import com.hongguotv.nativeapp.ui.theme.Ink
 import com.hongguotv.nativeapp.ui.theme.Paper
@@ -112,6 +114,9 @@ fun SearchScreen(
     val gridState = rememberLazyGridState()
     val focusManager = LocalFocusManager.current
     val ime = LocalSoftwareKeyboardController.current
+    // 进入搜索页默认把焦点落在左上角键盘开关上，避免首帧无焦点、遥控器按方向键找不到入口。
+    val keyboardFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { keyboardFocus.requestFocusWithRetry() }
     var fieldFocused by remember { mutableStateOf(false) }
     val shouldLoadMore by remember {
         derivedStateOf {
@@ -151,6 +156,7 @@ fun SearchScreen(
                         ime?.hide()
                         onKeyboard()
                     },
+                    focusRequester = keyboardFocus,
                 )
                 Spacer(Modifier.width(d(16)))
                 SearchField(
@@ -232,7 +238,7 @@ fun SearchScreen(
 
 /** 屏幕键盘开关。展开时点亮成胭脂红，和输入框的聚焦描边同一语言。 */
 @Composable
-private fun KeyboardToggle(active: Boolean, onClick: () -> Unit) {
+private fun KeyboardToggle(active: Boolean, onClick: () -> Unit, focusRequester: FocusRequester? = null) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val scale by animateFloatAsState(if (focused) 1.08f else 1f, spring(0.62f, 620f), label = "kbd")
@@ -254,6 +260,8 @@ private fun KeyboardToggle(active: Boolean, onClick: () -> Unit) {
     )
     Box(
         Modifier
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+            .testTag("search-keyboard-toggle")
             .graphicsLayer { scaleX = scale; scaleY = scale }
             .size(d(52))
             .clip(RoundedCornerShape(d(16)))

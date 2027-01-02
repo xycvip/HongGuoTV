@@ -28,6 +28,13 @@ import kotlin.math.roundToInt
 import kotlin.random.Random
 
 /**
+ * 远端弹幕展示文本（手机「互动弹幕」发到电视）：展开平台表情码（如 "[爱慕]"）再截断。
+ * 手机端评论候选/手输内容可能带原始码；统一走 [DanmakuEmoji]，与本地官方弹幕、
+ * 评论焦点弹幕共用同一份映射表（对已展开的 Unicode emoji 幂等）。
+ */
+internal fun remoteDanmakuDisplayText(text: String): String = DanmakuEmoji.display(text).take(80)
+
+/**
  * 滚动弹幕覆盖层：普通 View + onDraw，与视频同一个容器、不参与画面旋转。
  * Handler 定时续帧，onDraw 每帧读播放器实时进度并自持续刷新；不缓存快照、不依赖状态机，
  * 旋转/切集/暂停的时序错位在下一帧自动纠正。文字预烤成 Bitmap，每帧只做 1:1 blit。
@@ -1111,7 +1118,7 @@ class DanmakuView(
         repeat: Int,
     ) {
         if (width <= 0 || text.isBlank()) return
-        val clean = text.take(80)
+        val clean = remoteDanmakuDisplayText(text)
         val n = LanModels.danmakuRepeat(repeat)
         val tint = remoteColor(color, clean)
         val wall = SystemClock.uptimeMillis()

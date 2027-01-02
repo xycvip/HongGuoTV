@@ -80,6 +80,7 @@ import coil.Coil
 import coil.request.ImageRequest
 import com.hongguotv.core.BackupProgress
 import com.hongguotv.core.ContentType
+import com.hongguotv.core.DanmakuEmoji
 import com.hongguotv.core.ResumePolicy
 import com.hongguotv.core.Series
 import com.hongguotv.core.VideoFrameMode
@@ -976,7 +977,7 @@ private fun ImmersiveSeriesPage(
                         if (actorLine.isNotBlank()) InfoChip("演员·$actorLine")
                     }
                 }
-                val hot = preview.hotComment
+                val hot = DanmakuEmoji.display(preview.hotComment)
                 // 热评「展开」只是这条评论文本的就地展开/收起，不再弹评论弹窗。
                 // 纯展示态用局部 remember 即可（滑走再回来收起属正常）。
                 var hotExpanded by remember(series.id) { mutableStateOf(false) }
