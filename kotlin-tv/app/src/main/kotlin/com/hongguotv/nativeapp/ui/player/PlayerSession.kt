@@ -771,6 +771,11 @@ class PlayerSession(
         cancelCheck: () -> Boolean = { false },
         /** RemoteVideo 创建即回调，供调用方在协程被取消时立即 close，打断在途的阻塞 IO。 */
         onVideoCreated: (RemoteVideo) -> Unit = {},
+        /**
+         * 仅当前主播放取流传入的慢首块证据归属（剧/集/集号 + 尝试代际）。
+         * 后台预载、邻集预载、上一集预载一律保持 null，不得修改当前播放集的慢首块证据。
+         */
+        slowEvidence: SlowFirstChunkEvidence? = null,
     ): PreparedStream {
         val startedAt = SystemClock.elapsedRealtime()
         val requestedQuality = qualityHint ?: effectiveQuality
@@ -809,7 +814,13 @@ class PlayerSession(
                 closeRemote(localVideo)
                 PlaybackDiagnostics.event("STREAM_OFFLINE_FALLBACK", failure.toString(), mapOf("episodeId" to episodeId))
                 downloadManager.removeByPath(localCached, deleteFile = true)
-                createPreparedStream(client, episodeId, notifyOnFallback, qualityHint, allowGreenDowngrade, primaryPlayback, avoidUrl, aheadBytes, firstChunkBytes, cancelCheck, onVideoCreated)
+                createPreparedStream(
+                    client = client, episodeId = episodeId, notifyOnFallback = notifyOnFallback,
+                    qualityHint = qualityHint, allowGreenDowngrade = allowGreenDowngrade,
+                    primaryPlayback = primaryPlayback, avoidUrl = avoidUrl, aheadBytes = aheadBytes,
+                    firstChunkBytes = firstChunkBytes, cancelCheck = cancelCheck,
+                    onVideoCreated = onVideoCreated, slowEvidence = slowEvidence,
+                )
             }
         }
 
@@ -875,7 +886,11 @@ class PlayerSession(
                 throw java.util.concurrent.CancellationException("预取已取消")
             }
             val prepareElapsed = SystemClock.elapsedRealtime() - prepareStartedAt
-            if (prepareElapsed > AUX_SLOW_FIRST_CHUNK_MS) weakNetEpisodeReset.slowFirstChunkAt = SystemClock.elapsedRealtime()
+            // 只有当前有效的主播放流可以更新当前集慢首块证据：后台预载无凭据，
+            // 旧集/旧一轮主播放流迟到完成时凭据已失效，均由归属校验拒绝。
+            if (prepareElapsed > AUX_SLOW_FIRST_CHUNK_MS && primaryPlayback) {
+                weakNetEpisodeReset.recordPrimarySlowChunk(slowEvidence, SystemClock.elapsedRealtime())
+            }
             PlaybackDiagnostics.event("STREAM_PREPARED", "RemoteVideo prepared", mapOf(
                 "episodeId" to episodeId, "quality" to info.quality,
                 "totalElapsedMs" to (SystemClock.elapsedRealtime() - startedAt),
@@ -908,6 +923,7 @@ class PlayerSession(
                         primaryPlayback = primaryPlayback, avoidUrl = avoidUrl,
                         aheadBytes = aheadBytes, firstChunkBytes = firstChunkBytes,
                         cancelCheck = cancelCheck, onVideoCreated = onVideoCreated,
+                        slowEvidence = slowEvidence,
                     ).copy(
                         greenDowngraded = true,
                         // 绿屏降档只对这条流生效，记录原始期望档位，避免晋升校验把它误判成旧档位预载。
@@ -2486,6 +2502,12 @@ class PlayerSession(
             // 不会因为上一集已跑了一部分恢复计时而提前升档，也不会被旧慢首块证据拖住恢复。
             resetWeakNetworkForEpisodeSwitch(targetIndex)
         }
+        // 本轮主播放取流登记证据归属；同集重试也会换新代际，旧主播放流迟到完成不再能写入。
+        val slowEvidence = weakNetEpisodeReset.beginPrimaryPlayback(
+            seriesId = series.id,
+            episodeId = episodeId,
+            episodeIndex = targetIndex,
+        )
         if (switchingEpisode || duration > 0 || position > 0) saveLeavingEpisode(targetIndex)
         index = targetIndex
         // 非预渲染命中（跨集跳转/恢复/换清晰度）：超出首帧池覆盖范围的跳转才清空旧窗口。
@@ -2605,6 +2627,7 @@ class PlayerSession(
                                     qualityHint = expected,
                                     cancelCheck = { selfJob?.isActive == false },
                                     onVideoCreated = { creating.set(it) },
+                                    slowEvidence = slowEvidence,
                                 )
                             }
                         } else if (ready != null) {
@@ -2618,6 +2641,7 @@ class PlayerSession(
                                 qualityHint = targetQuality(),
                                 cancelCheck = { selfJob?.isActive == false },
                                 onVideoCreated = { creating.set(it) },
+                                slowEvidence = slowEvidence,
                             )
                         }
                     }.also { r ->

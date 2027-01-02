@@ -136,6 +136,138 @@ class EpisodeWeakNetResetStateTest {
         assertEquals(7_777L, h.state.slowFirstChunkAt)
         assertEquals(720, h.detector.onTick(16_000L, 9_000_000L, false))
     }
+
+    @Test
+    fun `当前主播放流可以记录当前集的慢首块证据`() {
+        val h = Harness()
+        val evidence = h.state.beginPrimaryPlayback("s1", "ep1", 0)
+        h.state.recordPrimarySlowChunk(evidence, 12_345L)
+        assertEquals(12_345L, h.state.slowFirstChunkAt)
+    }
+
+    @Test
+    fun `后台预载没有主播放凭据不得污染当前集证据`() {
+        val h = Harness()
+        val evidence = h.state.beginPrimaryPlayback("s1", "ep1", 0)
+        h.state.recordPrimarySlowChunk(evidence, 12_345L)
+        // createPreparedStream 的预载/邻集预载/上一集预载路径 primaryPlayback=false、slowEvidence=null。
+        h.state.recordPrimarySlowChunk(null, 20_000L)
+        assertEquals(12_345L, h.state.slowFirstChunkAt)
+    }
+
+    @Test
+    fun `上一集延迟完成的异步任务不得污染下一集`() {
+        val h = Harness()
+        val oldEvidence = h.state.beginPrimaryPlayback("s1", "ep1", 0)
+        h.state.recordPrimarySlowChunk(oldEvidence, 8_000L)
+        h.seedPreviousEpisodeWeakState()
+        assertTrue(h.state.resetForEpisodeSwitch("s1", "ep2", 1))
+        // 上一集的主播放流此时才迟到完成，不得写入已清空的下一集证据。
+        h.state.recordPrimarySlowChunk(oldEvidence, 9_500L)
+        assertEquals(0L, h.state.slowFirstChunkAt)
+    }
+
+    @Test
+    fun `切走再切回后旧主播放任务仍不得写入新集`() {
+        val h = Harness()
+        val oldEvidence = h.state.beginPrimaryPlayback("s1", "ep1", 0)
+        assertTrue(h.state.resetForEpisodeSwitch("s1", "ep2", 1))
+        assertTrue(h.state.resetForEpisodeSwitch("s1", "ep1", 0))
+        // 集身份回到同一集，但旧任务的尝试代际已过期，仍必须被拒绝。
+        h.state.recordPrimarySlowChunk(oldEvidence, 9_500L)
+        assertEquals(0L, h.state.slowFirstChunkAt)
+    }
+
+    @Test
+    fun `切集后新集可以记录自己的慢首块并保留弱网画质上限`() {
+        val h = Harness()
+        val oldEvidence = h.state.beginPrimaryPlayback("s1", "ep1", 0)
+        h.seedPreviousEpisodeWeakState()
+        assertTrue(h.state.resetForEpisodeSwitch("s1", "ep2", 1))
+        // 弱网画质上限跨集保留，下一集继续按当前弱网档位取流。
+        assertEquals(540, h.detector.currentCap)
+        assertEquals(540, h.weakNetQualityCap)
+        assertEquals(540, WeakNetworkPolicy.effectiveQuality(PlaybackQuality.AUTO_HIGH, h.weakNetQualityCap))
+        // 新集自己的主播放流可以正常写入证据。
+        val newEvidence = h.state.beginPrimaryPlayback("s1", "ep2", 1)
+        h.state.recordPrimarySlowChunk(newEvidence, 7_000L)
+        assertEquals(7_000L, h.state.slowFirstChunkAt)
+        // 旧集的迟到任务仍不能覆盖新集证据。
+        h.state.recordPrimarySlowChunk(oldEvidence, 7_500L)
+        assertEquals(7_000L, h.state.slowFirstChunkAt)
+    }
+
+    @Test
+    fun `同集重新取流后上一轮主播放任务不得再写证据`() {
+        val h = Harness()
+        val first = h.state.beginPrimaryPlayback("s1", "ep1", 0)
+        val second = h.state.beginPrimaryPlayback("s1", "ep1", 0)
+        h.state.recordPrimarySlowChunk(first, 6_000L)
+        assertEquals(0L, h.state.slowFirstChunkAt)
+        h.state.recordPrimarySlowChunk(second, 7_000L)
+        assertEquals(7_000L, h.state.slowFirstChunkAt)
+    }
+
+    @Test
+    fun `记录慢首块证据不影响自动降档与恢复计时`() {
+        val baseline = Harness()
+        val subject = Harness()
+        baseline.seedPreviousEpisodeWeakState()
+        subject.seedPreviousEpisodeWeakState()
+        val evidence = subject.state.beginPrimaryPlayback("s1", "ep1", 0)
+        subject.state.recordPrimarySlowChunk(evidence, 12_000L)
+        // 记录证据不改变检测器状态：相同 tick 序列下两边的档位变化完全一致。
+        for (tickAt in listOf(6_000L, 12_000L, 15_000L, 16_000L)) {
+            assertEquals(
+                baseline.detector.onTick(tickAt, 9_000_000L, false),
+                subject.detector.onTick(tickAt, 9_000_000L, false),
+            )
+        }
+        assertEquals(540, subject.weakNetQualityCap)
+    }
+
+    @Test
+    fun `慢首块证据必须同时匹配剧集集号与代际`() {
+        val h = Harness()
+        val evidence = h.state.beginPrimaryPlayback("s1", "ep1", 0)
+        // 任一身分字段或代际不匹配都不能写入。
+        h.state.recordPrimarySlowChunk(evidence.copy(seriesId = "s2"), 1_000L)
+        h.state.recordPrimarySlowChunk(evidence.copy(episodeId = "ep9"), 2_000L)
+        h.state.recordPrimarySlowChunk(evidence.copy(episodeIndex = 9), 3_000L)
+        h.state.recordPrimarySlowChunk(evidence.copy(token = evidence.token - 1), 4_000L)
+        assertEquals(0L, h.state.slowFirstChunkAt)
+        h.state.recordPrimarySlowChunk(evidence, 5_000L)
+        assertEquals(5_000L, h.state.slowFirstChunkAt)
+    }
+
+    @Test
+    fun `只有主播放取流路径携带慢首块凭据且不存在直接写证据的旁路`() {
+        val source = playerSessionSource()
+        // 不允许再直接给全局慢首块字段赋值。
+        assertFalse(
+            "PlayerSession 不应直接写全局慢首块证据",
+            Regex("\\bslowFirstChunkAt\\s*=").containsMatchIn(source),
+        )
+        // 主播放两处取流 + 两处递归回落必须透传归属凭据。
+        assertEquals(4, Regex("slowEvidence\\s*=\\s*slowEvidence").findAll(source).count())
+        // 所有后台预载取流函数不得携带或写入慢首块证据。
+        for (decl in listOf(
+            "private fun scheduleAuxPrefetch(",
+            "private fun loadAuxSlot(",
+            "private fun queueNextEpisode(",
+            "private fun queuePreviousEpisode(",
+        )) {
+            val body = functionBody(source, decl)
+            assertFalse("$decl 不得携带慢首块凭据", body.contains("slowEvidence"))
+            assertFalse("$decl 不得直接写慢首块证据", body.contains("slowFirstChunkAt"))
+        }
+        // 主播放取流在 prepareNormal 内登记并携带凭据，慢首块只在创建流内经归属校验写入。
+        val prepareBody = functionBody(source, "private fun prepareNormal(")
+        assertTrue(prepareBody.contains("beginPrimaryPlayback("))
+        assertTrue(prepareBody.contains("slowEvidence = slowEvidence"))
+        val createBody = functionBody(source, "private fun createPreparedStream(")
+        assertTrue(createBody.contains("recordPrimarySlowChunk("))
+    }
 }
 
 private fun playerSessionSource(): String {
