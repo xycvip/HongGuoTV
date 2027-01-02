@@ -875,7 +875,7 @@ class PlayerSession(
                 throw java.util.concurrent.CancellationException("预取已取消")
             }
             val prepareElapsed = SystemClock.elapsedRealtime() - prepareStartedAt
-            if (prepareElapsed > AUX_SLOW_FIRST_CHUNK_MS) slowFirstChunkAt = SystemClock.elapsedRealtime()
+            if (prepareElapsed > AUX_SLOW_FIRST_CHUNK_MS) weakNetEpisodeReset.slowFirstChunkAt = SystemClock.elapsedRealtime()
             PlaybackDiagnostics.event("STREAM_PREPARED", "RemoteVideo prepared", mapOf(
                 "episodeId" to episodeId, "quality" to info.quality,
                 "totalElapsedMs" to (SystemClock.elapsedRealtime() - startedAt),
@@ -1020,6 +1020,8 @@ class PlayerSession(
      */
     @Volatile private var weakNetQualityCap = WeakNetworkPolicy.CAP_NONE
     private val weakNetDetector = WeakNetworkDetector()
+    /** 切集时统一复位上一集弱网证据（恢复计时/慢首块/重缓冲统计），保留当前 weakNetQualityCap。 */
+    private val weakNetEpisodeReset = EpisodeWeakNetResetState(weakNetDetector) { resetWeakNetworkRuntime() }
     /** 本剧实测「弱网档位 → 实际返回短边」：请求 540 实际仍回 720P 时，下次同档不再重建。 */
     private val weakNetObservedShortSide = mutableMapOf<Int, Int>()
     private var weakNetObservedSeriesId = ""
@@ -1223,10 +1225,6 @@ class PlayerSession(
     val seekStepMillis: Long get() = extras.seekStepSeconds * 1000L
 
     private val bandwidthMeter = androidx.media3.exoplayer.upstream.DefaultBandwidthMeter.Builder(context).build()
-
-    /** 最近一次首块准备实测超过阈值的时间点（uptimeMillis），用于识别弱网并收敛预取并发。 */
-    @Volatile
-    private var slowFirstChunkAt = 0L
 
     private fun mainListenerFor(owner: ExoPlayer): Player.Listener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -2439,6 +2437,23 @@ class PlayerSession(
     }
 
     /**
+     * 真正完成一次切集后，统一复位上一集累积的弱网证据：
+     *  - 检测器的恢复/降档确认计时与稳定窗口；
+     *  - 上一集慢首块证据（slowFirstChunkAt）；
+     *  - 上一集重缓冲统计、误判计数与换档暂停窗口（resetWeakNetworkRuntime）。
+     * 只清上一集证据：用户清晰度设置与当前已生效的 [weakNetQualityCap] 跨集保留，网络仍弱时
+     * 下一集继续按低档取流。同一集身份的重复调用由 [EpisodeWeakNetResetState] 幂等跳过，
+     * 避免外层切剧与内层预载晋升/已播池回切在同一轮里重复复位。
+     */
+    private fun resetWeakNetworkForEpisodeSwitch(targetIndex: Int = index) {
+        weakNetEpisodeReset.resetForEpisodeSwitch(
+            seriesId = series.id,
+            episodeId = episodes.getOrNull(targetIndex).orEmpty(),
+            episodeIndex = targetIndex,
+        )
+    }
+
+    /**
      * 常规取流路径（非预渲染命中）：接管队列预载或读取邻集预解析缓存（没有则现解析）→ attach。
      * 与顶层 [prepare] 拆开，便于预渲染槽等待路径在失败时回落到这里。
      */
@@ -2469,9 +2484,7 @@ class PlayerSession(
             // 弱网档位本身跨集保留：网络仍弱时下一集直接按低档取流，避免每集都先缓冲再降。
             // 但上一集的恢复计时与慢首块证据不跨集：新集网络恢复时从这一集重新累计稳定窗口，
             // 不会因为上一集已跑了一部分恢复计时而提前升档，也不会被旧慢首块证据拖住恢复。
-            weakNetDetector.resetRecovery()
-            slowFirstChunkAt = 0L
-            resetWeakNetworkRuntime()
+            resetWeakNetworkForEpisodeSwitch(targetIndex)
         }
         if (switchingEpisode || duration > 0 || position > 0) saveLeavingEpisode(targetIndex)
         index = targetIndex
@@ -3267,7 +3280,7 @@ class PlayerSession(
         if (weakNetSmoothedBps in 1..AUX_WEAK_NETWORK_BPS &&
             System.currentTimeMillis() - weakNetSampleWallMs <= AUX_SLOW_WINDOW_MS
         ) return true
-        val slowAt = slowFirstChunkAt
+        val slowAt = weakNetEpisodeReset.slowFirstChunkAt
         return slowAt > 0L && SystemClock.elapsedRealtime() - slowAt < AUX_SLOW_WINDOW_MS
     }
 
@@ -3390,7 +3403,8 @@ class PlayerSession(
         }
         val sampleFresh = weakNetSmoothedBps > 0L && weakNetSampleWallMs > 0L &&
             wallNow - weakNetSampleWallMs in 0..WEAK_NET_SAMPLE_FRESH_MS
-        val slowFresh = slowFirstChunkAt > 0L && now - slowFirstChunkAt < AUX_SLOW_WINDOW_MS
+        val slowFresh = weakNetEpisodeReset.slowFirstChunkAt > 0L &&
+            now - weakNetEpisodeReset.slowFirstChunkAt < AUX_SLOW_WINDOW_MS
         val steadyPlay = !buffering && exo.playbackState == Player.STATE_READY &&
             runCatching { exo.isPlaying }.getOrDefault(false)
         val currentShortSide = if (videoWidth > 0 && videoHeight > 0) minOf(videoWidth, videoHeight) else 0
@@ -3993,6 +4007,7 @@ class PlayerSession(
         currentStreamRequestedQuality = 0
         // 切到新剧新集：上一集的解码/绿屏临时降档与重试状态不带入。
         resetEpisodeQualityState()
+        resetWeakNetworkForEpisodeSwitch(0)
         switchingTo = -1
         newExo.videoFormat?.let { format ->
             videoWidth = format.width
@@ -4139,6 +4154,7 @@ class PlayerSession(
         currentStreamRequestedQuality = promotedRequestedQuality
         // 新集重新给降档机会：只恢复这条预载流自己的绿屏降档标记，不继承上一集的临时降档。
         resetEpisodeQualityState()
+        resetWeakNetworkForEpisodeSwitch(targetIndex)
         nonAlignedDowngraded = promotedGreen
         error = null
         switchingTo = -1
@@ -4331,6 +4347,7 @@ class PlayerSession(
         currentStreamRequestedQuality = entry.requestedQuality
         // 新集重新给降档机会：只恢复该已播实例自己的绿屏降档标记。
         resetEpisodeQualityState()
+        resetWeakNetworkForEpisodeSwitch(targetIndex)
         nonAlignedDowngraded = entry.greenDowngraded
         error = null
         switchingTo = -1
@@ -4606,6 +4623,7 @@ class PlayerSession(
         currentStreamRequestedQuality = prepared.requestedQuality
         // 新集重新给降档机会：上一集的解码/绿屏降档与重试计数绝不跨集残留。
         resetEpisodeQualityState()
+        resetWeakNetworkForEpisodeSwitch(targetIndex)
         nonAlignedDowngraded = prepared.greenDowngraded
         previous?.let(::releaseSoon)
         applyPlaylistPolicy(exo)
@@ -4699,6 +4717,7 @@ class PlayerSession(
         danmakuLoaded = 0
         // 每集重新给降档机会：上一集的解码/绿屏降档与重试计数绝不跨集残留。
         resetEpisodeQualityState()
+        resetWeakNetworkForEpisodeSwitch(newIndex)
         if (queued != null) {
             remote = queued.video
             qualityLabel = queued.quality
@@ -5707,6 +5726,7 @@ class PlayerSession(
             settleWatchTime() // 旧季的观看时长先结算，新季起播后由 onIsPlaying 重新计时
             series = next.series
             episodes = next.episodes
+            resetWeakNetworkForEpisodeSwitch(0)
             // 换季后选集抽屉要显示新一季看过的集：清掉旧季进度并从本地读回。
             reloadEpisodeProgress()
             seasonNotice = "《${next.series.title}》已上线，继续播放"
@@ -5768,19 +5788,18 @@ class PlayerSession(
             position = 0L
             duration = 0L
             resetEpisodeQualityState()
-            weakNetDetector.resetRecovery()
-            slowFirstChunkAt = 0L
-            resetWeakNetworkRuntime()
             error = null
             settleWatchTime() // 旧季账本结算，新季起播后重新计时
             series = detail.series
             episodes = detail.episodes
+            val target = targetIndex.coerceIn(0, detail.episodes.lastIndex)
+            resetWeakNetworkForEpisodeSwitch(target)
             reloadEpisodeProgress()
             seasonNotice = "已切换到《${detail.series.title}》"
             // 真正切季播放后清掉面板预览态：面板跟随新的播放季。
             clearPanelPreview()
             noticeManualSwitch()
-            prepare(targetIndex.coerceIn(0, detail.episodes.lastIndex), 0L)
+            prepare(target, 0L)
             crossSeasonJob = null
         }
     }
@@ -5867,9 +5886,6 @@ class PlayerSession(
         // 与 next()/previous()/selectEpisode() 的切集语义一致；同剧守卫在上方已 return，
         // 不影响「切回同一部剧保持暂停」的补丁（在首页切剧 effect 里处理）。
         pauseAfterAsyncReady = false
-        weakNetDetector.resetRecovery()
-        slowFirstChunkAt = 0L
-        resetWeakNetworkRuntime()
         error = null
         settleWatchTime() // 旧剧账本结算，新剧起播后由 onIsPlaying 重新计时（归到新剧名下）
         series = next
@@ -5897,6 +5913,7 @@ class PlayerSession(
         // 先把 index 归到起播集：这样 prepare 内 saveLeavingEpisode 的守卫
         // (index != targetIndex) 为 false，不会用新剧身份重复保存旧进度。
         index = startIndex
+        resetWeakNetworkForEpisodeSwitch(startIndex)
         // 续播起点用 startMs。
         prepare(startIndex, startMs)
     }
