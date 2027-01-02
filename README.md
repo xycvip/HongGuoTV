@@ -12,9 +12,9 @@
 让手机成为电视身边的内容搭档，让电视成为手机观影体验的大屏延伸。
 
 <p>
-  <a href="https://github.com/xycvip/AppDownload/releases/download/hongguotv-v2.3.7/HongguoTV-2.3.7.apk">📥 下载正式版</a>
+  <a href="https://github.com/xycvip/AppDownload/releases/download/hongguotv-v2.3.8/HongGuoTV-2.3.8.apk">📥 下载正式版</a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/xycvip/AppDownload/releases/tag/hongguotv-v2.3.7">查看更新说明</a>
+  <a href="https://github.com/xycvip/AppDownload/releases/tag/hongguotv-v2.3.8">查看更新说明</a>
   &nbsp;·&nbsp;
   <a href="https://github.com/xycvip/HongGuoTV/issues">问题反馈</a>
 </p>
@@ -153,7 +153,7 @@
 - **适用系统：Android 6.0 及以上**
 - **安装包：约 7.4 MB**
 - **包名：** `com.x.hongguotv`
-- [下载正式版 APK](https://github.com/xycvip/AppDownload/releases/download/hongguotv-v2.3.8/HongguoTV-2.3.8.apk)
+- [下载正式版 APK](https://github.com/xycvip/AppDownload/releases/download/hongguotv-v2.3.8/HongGuoTV-2.3.8.apk)
 - [查看正式版 2.3.8 发布说明](https://github.com/xycvip/AppDownload/releases/tag/hongguotv-v2.3.8)
 <!-- OFFICIAL_RELEASE_INFO_END -->
 
@@ -162,7 +162,7 @@
 <!-- TEST_RELEASE_INFO_START -->
 - **当前版本：0.0.169**（versionCode：169）
 - **包名：** `com.x.hongguotv.bate`
-- [下载测试版 APK](https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.169/HongguoTV-0.0.169.apk)
+- [下载测试版 APK](https://github.com/xycvip/HongGuoTV/releases/download/hongguotv-bate-v0.0.169/HongGuoTV-0.0.169.apk)
 - [查看测试版 0.0.169 发布说明](https://github.com/xycvip/HongGuoTV/releases/tag/hongguotv-bate-v0.0.169)
 <!-- TEST_RELEASE_INFO_END -->
 
