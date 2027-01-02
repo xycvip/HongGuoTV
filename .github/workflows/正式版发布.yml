@@ -508,13 +508,13 @@ jobs:
           download_url = f"https://github.com/xycvip/AppDownload/releases/download/{tag}/{apk}"
           release_url = f"https://github.com/xycvip/AppDownload/releases/tag/{tag}"
           content, download_count = re.subn(
-              r'href="https://github\\.com/xycvip/AppDownload/releases/download/hongguotv-v[^/]+/HongGuoTV-[^"]+\\.apk"',
+              r'href="https://github\.com/xycvip/AppDownload/releases/download/hongguotv-v[^/]+/HongGuoTV-[^"]+\.apk"',
               f'href="{download_url}"',
               content,
               count=1
           )
           content, release_count = re.subn(
-              r'href="https://github\\.com/xycvip/AppDownload/releases/tag/hongguotv-v[^"]+"(?=>查看更新说明)',
+              r'href="https://github\.com/xycvip/AppDownload/releases/tag/hongguotv-v[^"]+"(?=>查看更新说明)',
               f'href="{release_url}"',
               content,
               count=1
