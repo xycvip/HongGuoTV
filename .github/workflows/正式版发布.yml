@@ -479,83 +479,62 @@ jobs:
 
           # 保留AppDownload中的全部历史正式版Release，不自动删除旧版本。
 
-      - name: 更新仓库总说明中的正式版版本与下载链接
-        # README属于辅助说明；即使并发提交导致更新失败，也不能阻断正式版分发。
-        continue-on-error: true
+      - name: 同步主 README 正式版下载信息
         shell: bash
         env:
           VERSION_NAME: ${{ steps.version.outputs.version_name }}
           VERSION_CODE: ${{ steps.version.outputs.version_code }}
           RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          APK_SIZE: ${{ steps.apk.outputs.size }}
+          MIN_SDK: ${{ steps.apk.outputs.min_sdk }}
         run: |
           set -euo pipefail
-          python3 - <<'PY'
+          for attempt in 1 2 3 4 5; do
+            echo "README 正式版同步：第 $attempt/5 次尝试"
+            git fetch origin main
+            git reset --hard origin/main
+            python3 - <<'PY'
           import os, re
           from pathlib import Path
-
           path = Path("README.md")
           content = path.read_text(encoding="utf-8")
           version = os.environ["VERSION_NAME"]
           code = os.environ["VERSION_CODE"]
           tag = os.environ["RELEASE_TAG"]
-          apk = "HongguoTV-" + version + ".apk"
-
-          def replace_block(text, start, end, body):
-              pattern = re.escape(start) + r".*?" + re.escape(end)
-              replacement = start + "\n" + body + "\n" + end
-              updated, count = re.subn(pattern, lambda _: replacement, text, count=1, flags=re.S)
-              if count != 1:
-                  raise SystemExit(f"README 标记缺失或重复：{start}")
-              return updated
-
-          links = "\n".join([
-              "<p>",
-              f'  <a href="https://github.com/xycvip/AppDownload/releases/download/{tag}/{apk}">📥 下载正式版</a>',
-              "  ·",
-              f'  <a href="https://github.com/xycvip/AppDownload/releases/tag/{tag}">查看更新说明</a>',
-              "  ·",
-              '  <a href="https://github.com/xycvip/HongGuoTV/issues">反馈问题</a>',
-              "</p>"
-          ])
-          content = replace_block(content, "<!-- OFFICIAL_RELEASE_LINKS_START -->", "<!-- OFFICIAL_RELEASE_LINKS_END -->", links)
-
-          info = "\n".join([
+          size_mb = round(int(os.environ["APK_SIZE"]) / 1024 / 1024, 1)
+          min_sdk = int(os.environ["MIN_SDK"])
+          apk = f"HongguoTV-{version}.apk"
+          body = "\n".join([
               f"- **当前版本：{version}**（versionCode：{code}）",
-              "- **适用系统：Android 6.0 及以上**",
-              "- **安装包：约 7.3 MB**",
+              f"- **适用系统：Android {min_sdk}.0 及以上**",
+              f"- **安装包：约 {size_mb} MB**",
               "- **包名：** `com.x.hongguotv`",
               f"- [下载正式版 APK](https://github.com/xycvip/AppDownload/releases/download/{tag}/{apk})",
               f"- [查看正式版 {version} 发布说明](https://github.com/xycvip/AppDownload/releases/tag/{tag})"
           ])
-          content = replace_block(content, "<!-- OFFICIAL_RELEASE_INFO_START -->", "<!-- OFFICIAL_RELEASE_INFO_END -->", info)
-          path.write_text(content, encoding="utf-8")
+          pattern = r"<!-- OFFICIAL_RELEASE_INFO_START -->.*?<!-- OFFICIAL_RELEASE_INFO_END -->"
+          replacement = "<!-- OFFICIAL_RELEASE_INFO_START -->\n" + body + "\n<!-- OFFICIAL_RELEASE_INFO_END -->"
+          updated, count = re.subn(pattern, lambda _: replacement, content, count=1, flags=re.S)
+          if count != 1:
+              raise SystemExit("README 正式版信息标记缺失或重复，拒绝写入")
+          path.write_text(updated, encoding="utf-8")
           PY
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add README.md
-          if git diff --cached --quiet; then
-            echo "README 正式版信息已经是最新，无需提交"
-            exit 0
-          fi
-          git commit -m "更新正式版 $VERSION_NAME 下载信息"
-
-          # 测试版工作流也会更新 main；正式版与测试版并发时，push可能发生竞态。
-          # 每次推送前重新同步 main，遇到非快进拒绝则自动重试，避免偶发发布中断。
-          for attempt in 1 2 3 4 5; do
-            git fetch origin main
-            if ! git rebase origin/main; then
-              git rebase --abort || true
-              echo "::error::README更新遇到无法自动合并的冲突，请检查 main 分支"
-              exit 1
-            fi
-            if git push origin HEAD:main; then
-              echo "源码仓库正式版下载信息已更新"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add README.md
+            if git diff --cached --quiet; then
+              echo "README 正式版信息已经是最新"
               exit 0
             fi
-            echo "::warning::README推送发生并发冲突，第 $attempt/5 次重试"
+            git commit -m "更新正式版 $VERSION_NAME 下载信息"
+            if git push origin HEAD:main; then
+              echo "README 正式版信息已同步：$VERSION_NAME"
+              exit 0
+            fi
+            echo "::warning::README 正式版同步推送冲突，第 $attempt/5 次重试"
             sleep 2
           done
-          echo "::error::README推送连续5次失败；正式版分发仍继续执行"
+          echo "::error::正式版已发布，但 README 同步连续5次失败，请检查本步骤日志"
           exit 1
 
       - name: 发布成功后归档更新说明
