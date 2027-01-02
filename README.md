@@ -149,12 +149,12 @@
 ### 正式版
 
 <!-- OFFICIAL_RELEASE_INFO_START -->
-- **当前版本：2.3.7**（versionCode：2027010101）
+- **当前版本：2.3.8**（versionCode：2027010201）
 - **适用系统：Android 6.0 及以上**
-- **安装包：约 7.3 MB**
+- **安装包：约 7.4 MB**
 - **包名：** `com.x.hongguotv`
-- [下载正式版 APK](https://github.com/xycvip/AppDownload/releases/download/hongguotv-v2.3.7/HongguoTV-2.3.7.apk)
-- [查看正式版 2.3.7 发布说明](https://github.com/xycvip/AppDownload/releases/tag/hongguotv-v2.3.7)
+- [下载正式版 APK](https://github.com/xycvip/AppDownload/releases/download/hongguotv-v2.3.8/HongguoTV-2.3.8.apk)
+- [查看正式版 2.3.8 发布说明](https://github.com/xycvip/AppDownload/releases/tag/hongguotv-v2.3.8)
 <!-- OFFICIAL_RELEASE_INFO_END -->
 
 ### 测试版
