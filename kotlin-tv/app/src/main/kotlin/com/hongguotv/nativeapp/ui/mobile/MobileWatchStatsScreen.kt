@@ -50,6 +50,8 @@ import com.hongguotv.core.Series
 import com.hongguotv.core.WatchState
 import com.hongguotv.nativeapp.WatchProgress
 import com.hongguotv.nativeapp.WatchTimeStore
+import com.hongguotv.nativeapp.ui.screens.watchStatsToday
+import com.hongguotv.nativeapp.ui.screens.watchStatsZone
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -90,8 +92,10 @@ fun MobileWatchStatsScreen(
     onBack: () -> Unit,
     onOpenSeries: (Series) -> Unit,
 ) {
-    val zone = remember { ZoneId.of("Asia/Shanghai") }
-    val today = remember { LocalDate.now(zone) }
+    // 与电视端、账本保持一致：都按设备当前时区划分自然日，跨时区时两端统计口径才相同。
+    // 页面一次组合内固定时区与「今天」，避免重组过程中时区与已固定的 today 口径错位。
+    val zone = remember { watchStatsZone() }
+    val today = remember { watchStatsToday(zone = zone) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var mode by remember { mutableIntStateOf(0) } // 0=日 1=周 2=月
@@ -1283,7 +1287,7 @@ private fun formatDuration(seconds: Long): String {
 
 private const val EXPORT_FOLDER = "红果TV"
 private val exportFileStamp: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")
-private val exportZone: ZoneId = ZoneId.of("Asia/Shanghai")
+private val exportZone: ZoneId get() = watchStatsZone()
 
 /** 把指定时间区间内的观看明细导出为 CSV，写入公共 Download/红果TV/ 目录。返回保存位置文本。 */
 private fun exportWatchTimeCsv(

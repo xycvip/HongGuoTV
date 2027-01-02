@@ -644,6 +644,8 @@ class PlayerSession(
         val greenDowngraded: Boolean = false,
         /** 解析并签发地址的时刻；超过 [PREPARED_STREAM_TTL_MS] 后命中即丢弃重解析，避免签名过期。 */
         val issuedAtElapsedMs: Long = SystemClock.elapsedRealtime(),
+        /** 取流时请求的档位；0=不限（离线/合并流）。用于晋升前校验是否仍符合当前期望档位。 */
+        val requestedQuality: Int = 0,
     )
 
     /** 预载流是否仍在签发有效期内。 */
@@ -667,6 +669,8 @@ class PlayerSession(
         var remote: RemoteVideo? = null
         var qualityLabel: String = ""
         var greenDowngraded: Boolean = false
+        /** 槽位内这条流取流时请求的档位；切换清晰度/弱网档位后与当前期望不一致的槽必须作废重备。 */
+        var requestedQuality: Int = 0
         var failed: Boolean = false
         /** 槽位所挂流的签发时刻，超 [PREPARED_STREAM_TTL_MS] 的冻结槽只清流重备、不重建播放器。 */
         var issuedAtElapsedMs: Long = 0L
@@ -899,10 +903,14 @@ class PlayerSession(
                         primaryPlayback = primaryPlayback, avoidUrl = avoidUrl,
                         aheadBytes = aheadBytes, firstChunkBytes = firstChunkBytes,
                         cancelCheck = cancelCheck, onVideoCreated = onVideoCreated,
-                    ).copy(greenDowngraded = true) // 无论主播放/预载都标记，供预载流切上来恢复调试标志。
+                    ).copy(
+                        greenDowngraded = true,
+                        // 绿屏降档只对这条流生效，记录原始期望档位，避免晋升校验把它误判成旧档位预载。
+                        requestedQuality = requestedQuality,
+                    )
                 }
             }
-            PreparedStream(video, info.quality)
+            PreparedStream(video, info.quality, requestedQuality = requestedQuality)
         } catch (failure: Throwable) {
             PlaybackDiagnostics.event("STREAM_PREPARE_FAILED", failure.toString(), mapOf(
                 "episodeId" to episodeId, "elapsedMs" to (SystemClock.elapsedRealtime() - startedAt),
@@ -1042,21 +1050,22 @@ class PlayerSession(
         WeakNetworkPolicy.effectiveQuality(qualityOverride ?: library.maxQuality, weakNetQualityCap)
 
     /**
-     * 邻集预载（预渲染槽 / 深集预取）的取流清晰度上限：跟随当前弱网档位；
-     * 尚未降档但网络受限或刚重缓冲过时至少压到 720，**弱网下绝不预载 1080P**。
+     * 下一集/邻集预载应使用的基准档位：只跟随用户设定与已生效的弱网档位，
+     * 不继承仅对当前集生效的 [qualityOverride]（解码降档下一集要重新尝试）。
+     *
+     * 不能再用瞬时带宽估计/慢首块/刚重缓冲把预载压到 720：预载流会被直接晋升为下一集，
+     * 那样即使固定 1080P 或自动，下一集也会被预载流静默降成 720P。
+     * 受限网络只通过减少预载路数、缩小首块字节数收敛，不篡改用户选择的画质。
      */
-    private fun auxPreloadCap(): Int {
-        val recentBuffer = weakNetLastMainBufferAtMs > 0L &&
-            SystemClock.elapsedRealtime() - weakNetLastMainBufferAtMs < AUX_SHRINK_WINDOW_AFTER_STALL_MS
-        return WeakNetworkPolicy.auxPreloadQualityCap(
-            weakNetQualityCap,
-            constrained = recentBuffer || constrainedNetwork(),
-        )
-    }
+    private val desiredQuality: Int get() =
+        WeakNetworkPolicy.effectiveQuality(library.maxQuality, weakNetQualityCap)
 
     /** 邻集预载实际取流档位（与 [auxCacheKey] 的缓存键口径必须一致）。 */
-    private val auxStreamQuality: Int get() =
-        WeakNetworkPolicy.effectiveQuality(qualityOverride ?: library.maxQuality, auxPreloadCap())
+    private val auxStreamQuality: Int get() = desiredQuality
+
+    /** 该预载流是否仍是当前期望档位；离线/合并等 0 视为不限档位。 */
+    private fun matchesDesiredQuality(requestedQuality: Int): Boolean =
+        requestedQuality == 0 || requestedQuality == auxStreamQuality
 
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -2518,7 +2527,23 @@ class PlayerSession(
                     runCatching {
                         if (inflight != null) {
                             PlaybackDiagnostics.event("QUEUE_TAKEOVER", "await inflight next-episode preload", mapOf("targetIndex" to targetIndex))
-                            inflight.await()
+                            val awaited = inflight.await()
+                            if (matchesDesiredQuality(awaited.requestedQuality)) {
+                                awaited
+                            } else {
+                                // 在途队列流按旧档位启动（如自动降档升回后），接管前必须作废并重新取流，
+                                // 否则下一集会直接播放旧的低档流。
+                                PlaybackDiagnostics.event("QUEUE_QUALITY_MISMATCH", "inflight preload quality stale", mapOf(
+                                    "targetIndex" to targetIndex, "requestedQuality" to awaited.requestedQuality,
+                                    "desiredQuality" to desiredQuality,
+                                ))
+                                closeRemote(awaited.video)
+                                createPreparedStream(
+                                    repository.http, episodeId, primaryPlayback = true, avoidUrl = avoidForThis,
+                                    cancelCheck = { selfJob?.isActive == false },
+                                    onVideoCreated = { creating.set(it) },
+                                )
+                            }
                         } else if (ready != null) {
                             PlaybackDiagnostics.event("STREAM_CACHE_HIT", "take prefetched neighbor stream", mapOf(
                                 "targetIndex" to targetIndex, "episodeId" to episodeId,
@@ -2849,6 +2874,7 @@ class PlayerSession(
         fun slotValidFor(slot: PreloadSlot, target: Int): Boolean {
             val id = episodes[target]
             return slot.episodeIndex == target && slot.episodeId == id && !slot.failed && slot.isFresh() &&
+                matchesDesiredQuality(slot.requestedQuality) &&
                 slot.exo.playerError == null && (slot.remote != null || slot.job?.isActive == true)
         }
         fun priorityOf(idx: Int): Int = targets.indexOf(idx).let { if (it >= 0) it else Int.MAX_VALUE }
@@ -2856,6 +2882,11 @@ class PlayerSession(
         //    已解出首帧的槽是冻结态零带宽资产，先保留（槽位不够时下面再回收）。
         val now = SystemClock.elapsedRealtime()
         for (slot in auxSlots) {
+            // 档位与当前期望不符（用户换清晰度/弱网档位变化）：旧档位流一律作废，避免晋升时降档。
+            if (slot.episodeIndex >= 0 && !matchesDesiredQuality(slot.requestedQuality)) {
+                clearAuxSlot(slot)
+                continue
+            }
             // 冻结槽（已出首帧）零带宽保留，但流地址同样有签发有效期：超期只清内容与 remote、
             // 复用同一个 ExoPlayer/SurfaceView 错峰重备，不重建播放器、不抢解码器。
             if (slot.remote != null && slot.issuedAtElapsedMs > 0L &&
@@ -2983,6 +3014,7 @@ class PlayerSession(
         slot.episodeId = ""
         slot.qualityLabel = ""
         slot.greenDowngraded = false
+        slot.requestedQuality = 0
         slot.failed = false
         slot.issuedAtElapsedMs = 0L
         val oldRemote = slot.remote
@@ -3405,11 +3437,7 @@ class PlayerSession(
         // 防止旧槽后台继续拉高清首块与主路新流抢带宽，或切下一集时晋升旧高清流绕过新上限。
         // 同时把新预载暂停 15s，主路出画并稳定后由心跳再补 1 路受限档位邻槽。
         auxPreloadPausedUntilMs = SystemClock.elapsedRealtime() + AUX_PAUSE_AFTER_QUALITY_CHANGE_MS
-        clearAllAuxSlots()
-        refreshPagePlayers()
-        clearAuxPreparedCache()
-        clearSharePool()
-        discardQueue()
+        clearPreparedStreamsForQualityChange()
         prepare(index, resumeAt, forceNormal = true)
         // prepare 会清空观察标记，因此在其后登记：本档位重新起流后，等 STATE_READY 记录实测分辨率。
         weakNetObserveNextReadyCap = cap
@@ -3499,6 +3527,7 @@ class PlayerSession(
         slot.remote = prepared.video
         slot.qualityLabel = prepared.quality
         slot.greenDowngraded = prepared.greenDowngraded
+        slot.requestedQuality = prepared.requestedQuality
         slot.issuedAtElapsedMs = prepared.issuedAtElapsedMs
         try {
             // 槽位只负责首帧：不铺预读窗口；晋升为主路时再扩窗。
@@ -3542,6 +3571,7 @@ class PlayerSession(
         val generation = slot.generation
         slot.episodeIndex = target
         slot.episodeId = id
+        slot.requestedQuality = auxStreamQuality
         refreshPagePlayers()
         PlaybackDiagnostics.event("AUX_LOAD_BEGIN", "preload neighbor episode", mapOf(
             "targetIndex" to target, "episodeId" to id, "staggerMs" to staggerMs,
@@ -3711,8 +3741,10 @@ class PlayerSession(
     /** 目标集的预渲染槽是否已挂上流但首帧尚未解出（弱网下不能立刻晋升）。 */
     private fun auxSlotAwaitingFirstFrame(targetIndex: Int): Boolean {
         val id = episodes.getOrNull(targetIndex) ?: return false
+        // 档位与当前期望不符的挂起槽必须提前排除，避免无谓进入等待分支。
         return auxSlots.any {
             it.episodeIndex == targetIndex && it.episodeId == id && !it.failed &&
+                matchesDesiredQuality(it.requestedQuality) &&
                 it.remote != null && it.exo.currentMediaItem?.mediaId == id &&
                 renderedFirstFrame[it.exo] != true
         }
@@ -3735,6 +3767,7 @@ class PlayerSession(
         val slot = auxSlots.firstOrNull { slot ->
             slot.episodeIndex == targetIndex && slot.episodeId == id && !slot.failed &&
                 slot.exo.playerError == null &&
+                matchesDesiredQuality(slot.requestedQuality) &&
                 (awaitFirstFrame || slot.exo.currentMediaItem?.mediaId != id) &&
                 (slot.job?.isActive == true || slot.remote != null)
         } ?: return false
@@ -3909,7 +3942,8 @@ class PlayerSession(
         val id = episodes[targetIndex]
         // 优先晋升已真正解出首帧的槽（多路池里目标集若有多个候选，出画的那个最稳）。
         val promoted = auxSlots.filter {
-            it.episodeIndex == targetIndex && it.episodeId == id && !it.failed && it.isFresh()
+            it.episodeIndex == targetIndex && it.episodeId == id && !it.failed && it.isFresh() &&
+                matchesDesiredQuality(it.requestedQuality)
         }.maxByOrNull { if (renderedFirstFrame[it.exo] == true) 1 else 0 } ?: return false
         val newExo = promoted.exo
         if (newExo.playerError != null) return false
@@ -4297,13 +4331,14 @@ class PlayerSession(
                     val cacheId = episodeKey(targetId)
                     val deadline = SystemClock.elapsedRealtime() + QUEUE_CACHE_WAIT_MS
                     while (isActive && SystemClock.elapsedRealtime() < deadline &&
-                        HongguoJsStreamSource.peek(cacheId, effectiveQuality) == null
+                        HongguoJsStreamSource.peek(cacheId, desiredQuality) == null
                     ) {
                         delay(60L)
                     }
                     runCatching {
                         createPreparedStream(
                             repository.http, targetId, aheadBytes = preloadAheadBytes(),
+                            qualityHint = desiredQuality,
                             cancelCheck = { selfJob?.isActive == false },
                             onVideoCreated = { creating.set(it) },
                         )
@@ -4390,7 +4425,7 @@ class PlayerSession(
             // 让 +1 与当前集先拿资源，再短候上一集地址落缓存。
             delay(200L)
             while (isActive && SystemClock.elapsedRealtime() < deadline &&
-                HongguoJsStreamSource.peek(cacheId, effectiveQuality) == null
+                HongguoJsStreamSource.peek(cacheId, desiredQuality) == null
             ) {
                 delay(60L)
             }
@@ -4398,6 +4433,7 @@ class PlayerSession(
                 runCatching {
                     createPreparedStream(
                         repository.http, targetId, aheadBytes = PRELOAD_AHEAD_DEFAULT_BYTES,
+                        qualityHint = desiredQuality,
                         cancelCheck = { selfJob?.isActive == false },
                         onVideoCreated = { creating.set(it) },
                     )
@@ -4452,6 +4488,12 @@ class PlayerSession(
         remote = prepared.video
         qualityLabel = prepared.quality
         nonAlignedDowngraded = prepared.greenDowngraded
+        // 新集重新给降档机会：上一集的解码降档/失败提示/重试计数绝不跨集残留。
+        autoDowngraded = false
+        qualityOverride = null
+        failedQualityLabel = ""
+        decodeRetries = 0
+        sourceRetries = 0
         previous?.let(::releaseSoon)
         applyPlaylistPolicy(exo)
         attach(prepared.video, targetIndex, 0L)
@@ -4473,11 +4515,21 @@ class PlayerSession(
                 releaseSoon(prepared.video)
                 return false
             }
+            if (!matchesDesiredQuality(prepared.requestedQuality)) {
+                PlaybackDiagnostics.event("PREVIOUS_QUALITY_MISMATCH", "previous preload quality stale", mapOf("targetIndex" to targetIndex))
+                releaseSoon(prepared.video)
+                return false
+            }
             return attachPreparedStream(prepared, targetIndex)
         }
         val currentQueued = queuedStream ?: return false
         if (!isStreamFresh(currentQueued)) {
             PlaybackDiagnostics.event("QUEUE_STALE", "next episode preload expired", mapOf("targetIndex" to targetIndex))
+            discardQueue()
+            return false
+        }
+        if (!matchesDesiredQuality(currentQueued.requestedQuality)) {
+            PlaybackDiagnostics.event("QUEUE_QUALITY_MISMATCH", "queued preload quality stale", mapOf("targetIndex" to targetIndex))
             discardQueue()
             return false
         }
@@ -4541,6 +4593,13 @@ class PlayerSession(
             queuedAppended = false
         }
         if (queued == null) remote = null
+        // 每集重新给降档机会：上一集的解码降档/重试计数不能沿用到新集，否则后续每集都会被锁在 720。
+        autoDowngraded = false
+        qualityOverride = null
+        failedQualityLabel = ""
+        decodeRetries = 0
+        sourceRetries = 0
+        errorKind = ""
         previous?.let(::releaseSoon)
         val exo = player
         if (exo != null && exo.playbackState == Player.STATE_READY) {
@@ -5806,8 +5865,19 @@ class PlayerSession(
         resetWeakNetworkRuntime()
         resetWeakNetworkSample()
         pendingPrepareLabel = "正在切换到 ${PlaybackQuality.label(value)}"
-        clearAuxPreparedCache()
+        // 旧档位的邻集预载/队列/已播池全部作废，否则下一集会直接晋升旧档位流，把用户选择顶掉。
+        clearPreparedStreamsForQualityChange()
         prepare(index, position)
+    }
+
+    /** 清晰度变化后丢弃所有按旧档位准备的流，并解除所有页面与旧槽位的绑定。 */
+    private fun clearPreparedStreamsForQualityChange() {
+        // discardQueue 内已包含 discardPrevious()，无需重复调用。
+        discardQueue()
+        clearAllAuxSlots()
+        clearAuxPreparedCache()
+        clearSharePool()
+        refreshPagePlayers()
     }
 
     fun changeFrameMode(mode: VideoFrameMode) {

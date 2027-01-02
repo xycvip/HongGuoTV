@@ -150,14 +150,19 @@ internal data class WatchStatsData(
 )
 
 /**
- * 设备时区的「今天」。
+ * 观看统计统一使用的设备时区。
  *
- * 必须与 [WatchTimeStore] 内部 `ZoneId.systemDefault()` 一致；不能像手机端统计页那样写死
- * Asia/Shanghai，否则跨时区设备的今日/周/90 天边界会与账本落盘的自然日错位。
+ * 必须与 [WatchTimeStore] 内部 `ZoneId.systemDefault()` 一致；手机端和电视端都从这里取，
+ * 不能写死 Asia/Shanghai，否则跨时区设备的今日/周/90 天边界会与账本落盘的自然日错位。
+ */
+internal fun watchStatsZone(): ZoneId = ZoneId.systemDefault()
+
+/**
+ * 设备时区的「今天」。
  */
 internal fun watchStatsToday(
     instant: Instant = Instant.now(),
-    zone: ZoneId = ZoneId.systemDefault(),
+    zone: ZoneId = watchStatsZone(),
 ): LocalDate = instant.atZone(zone).toLocalDate()
 
 private val TYPE_ORDER = listOf("short", "comic", "ai")

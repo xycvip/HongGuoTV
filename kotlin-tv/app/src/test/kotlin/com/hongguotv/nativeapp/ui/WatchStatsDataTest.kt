@@ -25,6 +25,7 @@ import com.hongguotv.nativeapp.ui.screens.watchStatsHourLabelX
 import com.hongguotv.nativeapp.ui.screens.watchStatsRankingFor
 import com.hongguotv.nativeapp.ui.screens.watchStatsRankingScopeLabel
 import com.hongguotv.nativeapp.ui.screens.watchStatsToday
+import com.hongguotv.nativeapp.ui.screens.watchStatsZone
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -265,8 +266,11 @@ class WatchStatsDataTest {
             val instant = Instant.parse("2025-03-01T16:30:00Z")
             TimeZone.setDefault(TimeZone.getTimeZone("Asia/Shanghai"))
             assertEquals(LocalDate.of(2025, 3, 2), watchStatsToday(instant))
+            assertEquals(ZoneId.of("Asia/Shanghai"), watchStatsZone())
             TimeZone.setDefault(TimeZone.getTimeZone("America/New_York"))
             assertEquals(LocalDate.of(2025, 3, 1), watchStatsToday(instant))
+            // 两端统计页与导出共用设备时区（不能写死 Asia/Shanghai）
+            assertEquals(ZoneId.of("America/New_York"), watchStatsZone())
             // 默认参数读取设备当前时区（而非固定时区）
             assertEquals(LocalDate.now(ZoneId.systemDefault()), watchStatsToday())
         } finally {

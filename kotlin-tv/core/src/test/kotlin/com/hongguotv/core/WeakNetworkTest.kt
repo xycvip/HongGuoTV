@@ -332,7 +332,7 @@ class WeakNetworkTest {
         assertEquals("持续强网稳定后应恢复不限档", 0, finalCap)
     }
 
-    @Test fun `弱网档位收敛邻集预载并发并跟随当前档位不预载1080P`() {
+    @Test fun `弱网档位收敛邻集预载并发但预载档位只跟随已生效弱网档位`() {
         // 并发：未降档 0（不按弱网收敛），720 档 2 路，≤540 档 1 路
         assertEquals(0, WeakNetworkPolicy.auxPreloadSlotLimit(0))
         assertEquals(2, WeakNetworkPolicy.auxPreloadSlotLimit(720))
@@ -340,15 +340,22 @@ class WeakNetworkTest {
         assertEquals(1, WeakNetworkPolicy.auxPreloadSlotLimit(480))
         assertEquals(1, WeakNetworkPolicy.auxPreloadSlotLimit(360))
 
-        // 预载档位上限：未降档不限制；受限（带宽低/刚重缓冲）至少压到 720；已降档跟随当前档
+        // 预载档位上限：只跟随已生效弱网档位；瞬时受限/刚重缓冲不再把预载压到 720，
+        // 避免预载流晋升为下一集时把固定 1080P 或自动静默降档。
         assertEquals(0, WeakNetworkPolicy.auxPreloadQualityCap(0, constrained = false))
-        assertEquals(720, WeakNetworkPolicy.auxPreloadQualityCap(0, constrained = true))
+        assertEquals(0, WeakNetworkPolicy.auxPreloadQualityCap(0, constrained = true))
         assertEquals(720, WeakNetworkPolicy.auxPreloadQualityCap(720, constrained = true))
         assertEquals(540, WeakNetworkPolicy.auxPreloadQualityCap(540, constrained = false))
         assertEquals(360, WeakNetworkPolicy.auxPreloadQualityCap(360, constrained = true))
 
-        // 叠加用户基准档位后，弱网/受限下预载请求不会落到 1080P
-        assertEquals(720, WeakNetworkPolicy.effectiveQuality(PlaybackQuality.AUTO_HIGH, WeakNetworkPolicy.auxPreloadQualityCap(0, constrained = true)))
+        // 受限但未降档时：固定 1080P 仍是 1080P，自动仍保持自动，不因受限判断被压到 720
+        assertEquals(1080, WeakNetworkPolicy.effectiveQuality(1080, WeakNetworkPolicy.auxPreloadQualityCap(0, constrained = true)))
+        assertEquals(
+            PlaybackQuality.AUTO_HIGH,
+            WeakNetworkPolicy.effectiveQuality(PlaybackQuality.AUTO_HIGH, WeakNetworkPolicy.auxPreloadQualityCap(0, constrained = true)),
+        )
+        // 已生效弱网档位仍会限制预载档位
+        assertEquals(720, WeakNetworkPolicy.effectiveQuality(PlaybackQuality.AUTO_HIGH, WeakNetworkPolicy.auxPreloadQualityCap(720, constrained = true)))
         assertEquals(540, WeakNetworkPolicy.effectiveQuality(PlaybackQuality.AUTO_HIGH, WeakNetworkPolicy.auxPreloadQualityCap(540, constrained = true)))
         // 用户手动固定 360 时仍保持 360，绝不上调
         assertEquals(360, WeakNetworkPolicy.effectiveQuality(360, WeakNetworkPolicy.auxPreloadQualityCap(0, constrained = true)))

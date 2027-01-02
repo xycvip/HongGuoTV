@@ -128,14 +128,15 @@ object WeakNetworkPolicy {
     }
 
     /**
-     * 邻集预载取流档位上限：已降档时跟随当前弱网档位；尚未降档但网络受限（带宽低或刚重缓冲）
-     * 时至少压到 720，弱网下绝不预载 1080P；其余返回 [CAP_NONE] 不额外限制。
+     * 邻集预载取流档位上限：只跟随已生效的弱网档位（经过真实重缓冲确认）。
+     *
+     * 不因瞬时带宽估计/慢首块/刚重缓冲就把预载压到 720：预载流会被直接晋升为下一集，
+     * 那会让固定 1080P 或自动在下一集都被静默降档。受限网络只收敛预载路数与首块字节数，
+     * 不改用户选择的画质。旧签名仍保留 [constrained] 参数以兼容调用方，但不再降低档位。
      */
-    fun auxPreloadQualityCap(weakCap: Int, constrained: Boolean): Int = when {
-        weakCap > CAP_NONE -> weakCap
-        constrained -> 720
-        else -> CAP_NONE
-    }
+    @Suppress("UNUSED_PARAMETER")
+    fun auxPreloadQualityCap(weakCap: Int, constrained: Boolean = false): Int =
+        if (weakCap > CAP_NONE) weakCap else CAP_NONE
 
     /**
      * 用户基准档位叠加弱网上限后的实际取流档位。
